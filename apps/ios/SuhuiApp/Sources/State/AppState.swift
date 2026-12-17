@@ -311,10 +311,19 @@ final class AppState {
     private func probeAndSwitchEndpointIfNeeded(force: Bool) async -> Bool {
         if let existing = endpointProbeTask { return await existing.value }
         guard !isChangingConnection, isOnline, !authenticationExpired, let creds = credentials else { return false }
-        if !force && creds.alternateURLs.isEmpty { return false }
-        if !force, let lastFailed = lastAutoProbeFailedAt, Date().timeIntervalSince(lastFailed) < 3 { return false }
+        let canDiscoverLocal = creds.serverId != nil
+            || creds.token != nil
+            || ServerEndpointURL.isPrivateLANAddress(creds.baseURL)
+        if !force && isConnected && creds.alternateURLs.isEmpty && !canDiscoverLocal { return false }
+        if !force, let lastFailed = lastAutoProbeFailedAt, Date().timeIntervalSince(lastFailed) < 5 { return false }
 
         let session = sessionID
+        let discover: (@Sendable () -> AsyncStream<[URL]>)?
+        if canDiscoverLocal {
+            discover = { Self.discoverLocalServerURLs() }
+        } else {
+            discover = nil
+        }
         let task = Task {
             isSwitchingEndpoint = true
             defer {
@@ -322,12 +331,24 @@ final class AppState {
                 endpointProbeTask = nil
             }
             let result = await SuhuiAPIClient.resolveReachableEndpoint(
-                candidates: creds.allURLs, token: creds.token, expectedServerId: creds.serverId
+                candidates: creds.allURLs, token: creds.token, expectedServerId: creds.serverId,
+                timeout: 6.0, discoverLocalURLs: discover
             )
             guard !Task.isCancelled, session == sessionID, !isChangingConnection,
                   let current = credentials else { return false }
-            if let result, current.allURLs.contains(result.url),
-               current.serverId == nil || result.capabilities.serverId == current.serverId {
+            let isAccepted: Bool
+            if let result {
+                if let expectedId = current.serverId {
+                    isAccepted = result.capabilities.serverId == expectedId
+                } else {
+                    isAccepted = current.allURLs.contains(result.url)
+                        || current.token != nil
+                        || ServerEndpointURL.isPrivateLANAddress(current.baseURL)
+                }
+            } else {
+                isAccepted = false
+            }
+            if let result, isAccepted {
                 lastAutoProbeFailedAt = nil
                 do {
                     try applyEndpointSwitch(to: result.url, capabilities: result.capabilities)
@@ -342,6 +363,18 @@ final class AppState {
         }
         endpointProbeTask = task
         return await task.value
+    }
+
+    private nonisolated static func discoverLocalServerURLs() -> AsyncStream<[URL]> {
+        AsyncStream { continuation in
+            let browserTask = Task {
+                for await servers in LocalServerBrowser().discover() {
+                    continuation.yield(servers.map(\.url))
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in browserTask.cancel() }
+        }
     }
 
     func isKnownSameServer(url: URL) -> Bool {
@@ -367,7 +400,7 @@ final class AppState {
         let client = SuhuiAPIClient(baseURL: url, tokenProvider: { creds.token })
         let caps: ServerCapabilities?
         do {
-            caps = try await client.capabilities(timeout: 3)
+            caps = try await client.capabilities(timeout: 6)
         } catch SuhuiAPIError.networkError {
             caps = nil
         }
@@ -408,7 +441,7 @@ final class AppState {
         guard let creds = credentials, !isChangingConnection else { throw AppError.disconnected }
         let session = sessionID
         let client = SuhuiAPIClient(baseURL: url, tokenProvider: { creds.token })
-        let caps = try await client.capabilities(timeout: 5)
+        let caps = try await client.capabilities(timeout: 8)
         guard session == sessionID, let current = credentials, !isChangingConnection else { throw AppError.disconnected }
         if let expectedId = current.serverId, caps.serverId != expectedId { throw AppError.mismatchedServer }
         endpointProbeTask?.cancel()
@@ -547,12 +580,14 @@ final class AppState {
                     }
                     try Task.checkCancellation()
                     try await reloadSnapshot()
-                    if didRequest && isOnline && !authenticationExpired { isConnected = true }
+                    if didRequest && isOnline && !authenticationExpired {
+                        isConnected = true
+                        errorBanner = nil
+                    }
                 } catch {
                     guard session == sessionID, !Task.isCancelled else { return false }
                     if case SuhuiAPIError.networkError = error,
-                       !hasAttemptedFailover, isOnline, !authenticationExpired,
-                       !(credentials?.alternateURLs.isEmpty ?? true) {
+                       !hasAttemptedFailover, isOnline, !authenticationExpired, credentials != nil {
                         hasAttemptedFailover = true
                         let reachable = await probeAndSwitchEndpointIfNeeded(force: true)
                         guard session == sessionID, !Task.isCancelled else { return false }
@@ -953,10 +988,11 @@ final class AppState {
         let hadBackgroundNetworkChange = networkChangedWhileInactive
         networkChangedWhileInactive = false
         guard !isBootstrapping else { return }
-        if isOnline && !authenticationExpired
-            && (!isConnected || hadBackgroundNetworkChange || wasAway)
-            && !(credentials?.alternateURLs.isEmpty ?? true) {
-            _ = await probeAndSwitchEndpointIfNeeded(force: hadBackgroundNetworkChange)
+        if isOnline && !authenticationExpired, let creds = credentials {
+            let canRoam = !creds.alternateURLs.isEmpty || ServerEndpointURL.isPrivateLANAddress(creds.baseURL)
+            if !isConnected || hadBackgroundNetworkChange || (wasAway && canRoam) {
+                _ = await probeAndSwitchEndpointIfNeeded(force: hadBackgroundNetworkChange || !isConnected)
+            }
         }
         startSSE()
         _ = await syncNow(prefetchOffline: true)
@@ -999,9 +1035,7 @@ final class AppState {
             stopSSE()
             _ = await running?.value
             guard !Task.isCancelled else { return }
-            if !(credentials?.alternateURLs.isEmpty ?? true) {
-                _ = await probeAndSwitchEndpointIfNeeded(force: true)
-            }
+            _ = await probeAndSwitchEndpointIfNeeded(force: true)
             guard !Task.isCancelled else { return }
             startSSE()
             _ = await syncNow()
@@ -1020,8 +1054,7 @@ final class AppState {
                     guard let self, session == self.sessionID, self.credentials?.baseURL == credentials.baseURL,
                           self.sseTask != nil else { return }
                     self.sseConnected = false
-                    if self.isActive && self.isOnline && !self.authenticationExpired
-                        && !(self.credentials?.alternateURLs.isEmpty ?? true) {
+                    if self.isActive && self.isOnline && !self.authenticationExpired {
                         _ = await self.probeAndSwitchEndpointIfNeeded(force: false)
                     }
                 }
@@ -1055,9 +1088,7 @@ final class AppState {
             heartbeatTask = Task {
                 do { try await Task.sleep(for: .seconds(35)) } catch { return }
                 sseConnected = false
-                if !(credentials?.alternateURLs.isEmpty ?? true) {
-                    _ = await probeAndSwitchEndpointIfNeeded(force: false)
-                }
+                _ = await probeAndSwitchEndpointIfNeeded(force: false)
             }
             if event == .ready { scheduleEventSync() }
         case let .entriesUpdated(data):

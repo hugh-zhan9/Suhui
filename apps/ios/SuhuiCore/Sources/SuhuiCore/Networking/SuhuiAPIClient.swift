@@ -66,10 +66,12 @@ public struct SuhuiAPIClient: Sendable {
 
     public static func resolveReachableEndpoint(
         candidates: [URL], token: String?, expectedServerId: String?,
-        timeout: TimeInterval = 3.0, session: URLSession? = nil
+        timeout: TimeInterval = 6.0, session: URLSession? = nil,
+        bonjourDelay: Duration = .milliseconds(350),
+        discoverLocalURLs: (@Sendable () -> AsyncStream<[URL]>)? = nil
     ) async -> EndpointProbeResult? {
         let urls = ServerEndpointURL.deduplicate(candidates)
-        guard !urls.isEmpty else { return nil }
+        guard !urls.isEmpty || discoverLocalURLs != nil else { return nil }
 
         let probeSession: URLSession
         if let session {
@@ -93,10 +95,84 @@ public struct SuhuiAPIClient: Sendable {
                     return EndpointProbeResult(url: url, capabilities: capabilities)
                 }
             }
+            if let discoverLocalURLs {
+                group.addTask {
+                    if !urls.isEmpty {
+                        do { try await Task.sleep(for: bonjourDelay) } catch { return nil }
+                    }
+                    guard !Task.isCancelled else { return nil }
+                    return await Self.probeDiscoveredEndpoints(
+                        excluding: Set(urls), token: token, expectedServerId: expectedServerId,
+                        timeout: timeout, session: probeSession, discoverLocalURLs: discoverLocalURLs
+                    )
+                }
+            }
             for await result in group {
                 if let result {
                     group.cancelAll()
                     return result
+                }
+            }
+            return nil
+        }
+    }
+
+    private enum DiscoveryOutcome: Sendable {
+        case found(EndpointProbeResult)
+        case timedOut
+    }
+
+    private static func probeDiscoveredEndpoints(
+        excluding existingURLs: Set<URL>, token: String?, expectedServerId: String?,
+        timeout: TimeInterval, session: URLSession,
+        discoverLocalURLs: @escaping @Sendable () -> AsyncStream<[URL]>
+    ) async -> EndpointProbeResult? {
+        let discoveredResults = AsyncStream<EndpointProbeResult> { continuation in
+            let feeder = Task {
+                var seen = existingURLs
+                var tasks: [Task<Void, Never>] = []
+                defer {
+                    tasks.forEach { $0.cancel() }
+                    continuation.finish()
+                }
+                for await batch in discoverLocalURLs() {
+                    guard !Task.isCancelled else { break }
+                    for candidate in ServerEndpointURL.deduplicate(batch) where seen.insert(candidate).inserted {
+                        tasks.append(Task {
+                            let client = SuhuiAPIClient(baseURL: candidate, tokenProvider: { token }, session: session)
+                            guard let caps = try? await client.capabilities(timeout: timeout),
+                                  expectedServerId == nil || caps.serverId == expectedServerId else { return }
+                            continuation.yield(EndpointProbeResult(url: candidate, capabilities: caps))
+                        })
+                    }
+                }
+                if !Task.isCancelled {
+                    for task in tasks { await task.value }
+                }
+            }
+            continuation.onTermination = { _ in feeder.cancel() }
+        }
+
+        let discoveryTimeout = min(timeout, 4.0)
+        return await withTaskGroup(of: DiscoveryOutcome?.self) { group in
+            group.addTask {
+                for await hit in discoveredResults { return .found(hit) }
+                return nil
+            }
+            group.addTask {
+                do { try await Task.sleep(for: .seconds(discoveryTimeout)) } catch { return nil }
+                return .timedOut
+            }
+            for await outcome in group {
+                switch outcome {
+                case let .found(hit)?:
+                    group.cancelAll()
+                    return hit
+                case .timedOut?:
+                    group.cancelAll()
+                    return nil
+                case nil:
+                    continue
                 }
             }
             return nil

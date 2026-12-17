@@ -124,6 +124,42 @@ final class APIClientTests: XCTestCase {
         XCTAssertNil(result)
     }
 
+    func testEndpointProbeFallsBackToLocalDiscoveryWhenSavedEndpointIsDead() async throws {
+        let stale = mockHTTP { _ in throw URLError(.cannotConnectToHost) }
+        let caps = probeCapabilities(serverId: "same-server", endpoints: ["http://192.168.1.22:41595", "http://100.64.10.20:41595"])
+        let discovered = mockHTTP { request in
+            XCTAssertEqual(request.url?.path, "/api/capabilities")
+            return (200, try envelope(caps))
+        }
+        let result = await SuhuiAPIClient.resolveReachableEndpoint(
+            candidates: [stale.url], token: nil, expectedServerId: "same-server",
+            timeout: 2.0, session: stale.session, bonjourDelay: .milliseconds(10),
+            discoverLocalURLs: {
+                AsyncStream { continuation in
+                    continuation.yield([discovered.url])
+                    continuation.finish()
+                }
+            }
+        )
+        XCTAssertEqual(result, EndpointProbeResult(url: discovered.url, capabilities: caps))
+    }
+
+    func testEndpointProbeSkipsLocalDiscoveryWhenSavedEndpointSucceedsFast() async throws {
+        let caps = probeCapabilities(serverId: "same-server")
+        let healthy = mockHTTP { _ in (200, try envelope(caps)) }
+        let discoveryStarted = Locked(false)
+        let result = await SuhuiAPIClient.resolveReachableEndpoint(
+            candidates: [healthy.url], token: nil, expectedServerId: "same-server",
+            timeout: 2.0, session: healthy.session, bonjourDelay: .milliseconds(300),
+            discoverLocalURLs: {
+                discoveryStarted.withValue { $0 = true }
+                return AsyncStream { _ in }
+            }
+        )
+        XCTAssertEqual(result, EndpointProbeResult(url: healthy.url, capabilities: caps))
+        XCTAssertFalse(discoveryStarted.withValue { $0 })
+    }
+
     private func probeCapabilities(serverId: String? = "same-server", endpoints: [String]? = nil) -> ServerCapabilities {
         .init(auth: "bearer", passwordLogin: true, search: true, translation: true, annotationsLibrary: true,
               offlineSync: true, feedHistory: true, desktopHosted: false, pdfExport: false,
