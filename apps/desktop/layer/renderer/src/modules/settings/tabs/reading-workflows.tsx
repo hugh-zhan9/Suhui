@@ -57,6 +57,9 @@ export function SettingReadingWorkflows() {
 
   useEffect(() => {
     void refresh()
+    const onQueueUpdated = () => void refresh()
+    window.addEventListener("suhui:reading-queue-updated", onQueueUpdated)
+    return () => window.removeEventListener("suhui:reading-queue-updated", onQueueUpdated)
   }, [])
 
   const createRule = async () => {

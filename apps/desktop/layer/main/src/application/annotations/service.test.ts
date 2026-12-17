@@ -6,14 +6,16 @@ const {
   getEntryMany,
   getHighlights,
   upsertHighlight,
-  upsertNote,
+  createNote,
+  getNote,
   runTrackedOperation,
   listLibrary,
 } = vi.hoisted(() => ({
   getEntryMany: vi.fn(),
   getHighlights: vi.fn(),
   upsertHighlight: vi.fn(),
-  upsertNote: vi.fn(),
+  createNote: vi.fn(async (note) => note),
+  getNote: vi.fn(),
   listLibrary: vi.fn(),
   runTrackedOperation: vi.fn((operation: () => Promise<unknown>) => operation()),
 }))
@@ -24,7 +26,8 @@ vi.mock("@suhui/database/services/entry-annotation", () => ({
     getNotes: vi.fn(),
     getHighlights,
     upsertHighlight,
-    upsertNote,
+    createNote,
+    getNote,
     listLibrary,
   },
 }))
@@ -80,6 +83,15 @@ describe("AnnotationApplicationService relocation", () => {
     await service.createNote("entry-1", "note")
 
     expect(runTrackedOperation).toHaveBeenCalledOnce()
+  })
+
+  it("returns an existing note for the same client ID and entry", async () => {
+    const id = "0a28e536-be1b-45d7-ab34-936ee4bdaeda"
+    const existing = { id, entryId: "entry-1", content: "original", deletedAt: null }
+    getNote.mockResolvedValueOnce(existing)
+    const service = new AnnotationApplicationService()
+    await expect(service.createNote("entry-1", "retry", id)).resolves.toEqual(existing)
+    expect(createNote).not.toHaveBeenCalled()
   })
 
   it("marks highlights orphaned when their source disappeared and continues other sources", async () => {

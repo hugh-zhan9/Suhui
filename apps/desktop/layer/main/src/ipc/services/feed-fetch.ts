@@ -1,5 +1,4 @@
-import type { Session } from "electron"
-import { session } from "electron"
+import { getMainRuntime } from "~/runtime/registry"
 
 import { resolveHttpErrorMessage } from "./rss-http-error"
 
@@ -34,9 +33,6 @@ const TRANSIENT_NETWORK_ERROR =
 /** Failures Chromium attributes to the proxy hop rather than to the origin. */
 const PROXY_HOP_ERROR = /ERR_PROXY_CONNECTION_FAILED|ERR_TUNNEL_CONNECTION_FAILED/
 
-/** In-memory session for the direct attempt; it must not inherit the system proxy. */
-const DIRECT_PARTITION = "suhui-direct-fetch"
-
 const isTransientNetworkError = (error: Error) => TRANSIENT_NETWORK_ERROR.test(error.message)
 
 /**
@@ -55,21 +51,10 @@ const isRedirectCancelledError = (error: Error) => {
   return error.message.toLowerCase().includes("redirect was cancelled")
 }
 
-let directSessionPromise: Promise<Session> | null = null
-
-const getDirectSession = () => {
-  directSessionPromise ??= (async () => {
-    const directSession = session.fromPartition(DIRECT_PARTITION)
-    await directSession.setProxy({ mode: "direct" })
-    return directSession
-  })()
-  return directSessionPromise
-}
-
 /** False when the url already leaves the machine directly, so a second route buys nothing. */
 const usesProxy = async (url: string) => {
   try {
-    const route = await session.defaultSession.resolveProxy(url)
+    const route = await getMainRuntime().resolveProxy(url)
     return !!route && !route.startsWith("DIRECT")
   } catch {
     return false
@@ -123,7 +108,7 @@ export async function fetchFeedUrl(
     requestUrl: string,
     redirectChain: string[],
     redirectVisited: Set<string>,
-    fetchSession: Session,
+    direct: boolean,
   ): Promise<FeedFetchResult> => {
     if (redirectChain.length > maxRedirects) {
       throw new Error("Too many redirects")
@@ -131,9 +116,10 @@ export async function fetchFeedUrl(
 
     try {
       const response = await fetchWithTimeout(timeoutMs, "Feed request", (controller) =>
-        fetchSession.fetch(requestUrl, {
+        getMainRuntime().fetchFeed(requestUrl, {
           headers,
           redirect: "manual",
+          direct,
           signal: controller.signal,
         }),
       )
@@ -153,12 +139,7 @@ export async function fetchFeedUrl(
         const nextVisited = new Set(redirectVisited)
         nextVisited.add(resolvedLocation)
 
-        return visit(
-          resolvedLocation,
-          [...redirectChain, resolvedLocation],
-          nextVisited,
-          fetchSession,
-        )
+        return visit(resolvedLocation, [...redirectChain, resolvedLocation], nextVisited, direct)
       }
 
       if (response.status >= 400) {
@@ -178,9 +159,10 @@ export async function fetchFeedUrl(
       if (redirectChain.length === 0 && isRedirectCancelledError(normalizedError)) {
         try {
           const response = await fetchWithTimeout(timeoutMs, "Feed request", (controller) =>
-            fetchSession.fetch(requestUrl, {
+            getMainRuntime().fetchFeed(requestUrl, {
               headers,
               redirect: "follow",
+              direct,
               signal: controller.signal,
             }),
           )
@@ -217,13 +199,13 @@ export async function fetchFeedUrl(
 
   const fetchThroughSystemRoute = async () => {
     try {
-      return await visit(url, [], new Set<string>(), session.defaultSession)
+      return await visit(url, [], new Set<string>(), false)
     } catch (error) {
       const normalizedError = toError(error)
       if (!isTransientNetworkError(normalizedError)) throw normalizedError
 
       await delay(TRANSIENT_RETRY_DELAY_MS)
-      return visit(url, [], new Set<string>(), session.defaultSession)
+      return visit(url, [], new Set<string>(), false)
     }
   }
 
@@ -238,7 +220,7 @@ export async function fetchFeedUrl(
     if (!isSuspectedProxyFailure(routedError) || !(await usesProxy(url))) throw routedError
 
     try {
-      return await visit(url, [], new Set<string>(), await getDirectSession())
+      return await visit(url, [], new Set<string>(), true)
     } catch {
       throw routedError
     }

@@ -9,6 +9,8 @@ import { DBManager } from "~/manager/db"
 
 import { articleText, createHighlightAnchor, relocateHighlightAnchor } from "./anchor"
 
+const annotationIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+
 export class AnnotationApplicationService {
   listLibrary(input: AnnotationLibraryQuery = {}) {
     const { kind, cursor, limit = 50 } = input
@@ -38,25 +40,35 @@ export class AnnotationApplicationService {
     return { notes, highlights }
   }
 
-  async createNote(entryId: string, content: string) {
-    return DBManager.runTrackedOperation(() => this.createNoteUnlocked(entryId, content))
+  async createNote(entryId: string, content: string, id?: string) {
+    return DBManager.runTrackedOperation(() => this.createNoteUnlocked(entryId, content, id))
   }
 
-  private async createNoteUnlocked(entryId: string, content: string) {
+  private async createNoteUnlocked(entryId: string, content: string, id?: string) {
+    if (id !== undefined) {
+      if (typeof id !== "string" || !annotationIdPattern.test(id)) {
+        throw new Error("Invalid annotation ID")
+      }
+      const existing = await EntryAnnotationService.getNote(id)
+      if (existing?.entryId === entryId) return existing
+    }
     await this.getEntry(entryId)
     const normalized = content.trim()
     if (!normalized) throw new Error("Note content is empty")
     const now = Date.now()
     const note = {
-      id: randomUUID(),
+      id: id ?? randomUUID(),
       entryId,
       content: normalized,
       createdAt: now,
       updatedAt: now,
       deletedAt: null,
     }
-    await EntryAnnotationService.upsertNote(note)
-    return note
+    const created = await EntryAnnotationService.createNote(note)
+    if (created) return created
+    const existing = await EntryAnnotationService.getNote(note.id)
+    if (existing?.entryId === entryId) return existing
+    throw new Error("Note ID is already in use")
   }
 
   async updateNote(id: string, content: string, expectedUpdatedAt: number) {
@@ -66,14 +78,18 @@ export class AnnotationApplicationService {
   }
 
   private async updateNoteUnlocked(id: string, content: string, expectedUpdatedAt: number) {
-    const current = await EntryAnnotationService.getNote(id)
-    if (!current) throw new Error("Note not found")
-    if (current.updatedAt !== expectedUpdatedAt) throw new Error("Note was changed by another edit")
     const normalized = content.trim()
     if (!normalized) throw new Error("Note content is empty")
-    const note = { ...current, content: normalized, updatedAt: Date.now() }
-    await EntryAnnotationService.upsertNote(note)
-    return note
+    const nextUpdatedAt = Math.max(Date.now(), expectedUpdatedAt + 1)
+    const updated = await EntryAnnotationService.updateNoteIfUnchanged(
+      id,
+      normalized,
+      expectedUpdatedAt,
+      nextUpdatedAt,
+    )
+    if (updated) return updated
+    if (!(await EntryAnnotationService.getNote(id))) throw new Error("Note not found")
+    throw new Error("Note was changed by another edit")
   }
 
   deleteNote(id: string) {
@@ -81,6 +97,7 @@ export class AnnotationApplicationService {
   }
 
   async createHighlight(input: {
+    id?: string
     entryId: string
     source: "rss" | "readability"
     quote: string
@@ -93,6 +110,7 @@ export class AnnotationApplicationService {
   }
 
   private async createHighlightUnlocked(input: {
+    id?: string
     entryId: string
     source: "rss" | "readability"
     quote: string
@@ -101,12 +119,19 @@ export class AnnotationApplicationService {
     startOffset?: number | null
     endOffset?: number | null
   }) {
+    if (input.id !== undefined) {
+      if (typeof input.id !== "string" || !annotationIdPattern.test(input.id)) {
+        throw new Error("Invalid annotation ID")
+      }
+      const existing = await EntryAnnotationService.getHighlight(input.id)
+      if (existing?.entryId === input.entryId) return existing
+    }
     const entry = await this.getEntry(input.entryId)
     const text = this.getSourceText(entry, input.source)
     const anchor = createHighlightAnchor(text, input)
     const now = Date.now()
     const highlight = {
-      id: randomUUID(),
+      id: input.id ?? randomUUID(),
       entryId: input.entryId,
       source: input.source,
       ...anchor,
@@ -114,8 +139,11 @@ export class AnnotationApplicationService {
       updatedAt: now,
       deletedAt: null,
     }
-    await EntryAnnotationService.upsertHighlight(highlight)
-    return highlight
+    const created = await EntryAnnotationService.createHighlight(highlight)
+    if (created) return created
+    const existing = await EntryAnnotationService.getHighlight(highlight.id)
+    if (existing?.entryId === input.entryId) return existing
+    throw new Error("Highlight ID is already in use")
   }
 
   deleteHighlight(id: string) {

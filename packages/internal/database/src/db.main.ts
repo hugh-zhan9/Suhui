@@ -3,8 +3,8 @@ import { createRequire } from "node:module"
 import { drizzle as drizzleSqlite } from "drizzle-orm/better-sqlite3"
 import type { NodePgDatabase } from "drizzle-orm/node-postgres"
 import { drizzle as drizzlePg } from "drizzle-orm/node-postgres"
-import type { PoolClient, PoolConfig } from "pg"
-import { Pool } from "pg"
+import type { Pool, PoolClient, PoolConfig } from "pg"
+import * as pgModule from "pg"
 
 import { sqliteMigrations } from "./drizzle/sqlite-baseline"
 import * as schema from "./schemas"
@@ -31,6 +31,7 @@ export type MainDbHandles =
 
 export let db: MainDb
 let activeHandles: MainDbHandles | null = null
+let sqliteTxTail = Promise.resolve()
 
 const nodeRequire = createRequire(import.meta.url)
 
@@ -67,7 +68,10 @@ export function createMainDBHandles(
     }
   }
 
-  const nextPool = new Pool(input.config)
+  const PoolCtor =
+    pgModule.Pool ?? (pgModule as unknown as { default?: { Pool?: typeof Pool } }).default?.Pool
+  if (!PoolCtor) throw new Error("pg.Pool constructor is unavailable")
+  const nextPool = new PoolCtor(input.config)
   nextPool.on("error", (error: Error, client: PoolClient) => {
     console.warn("[DB] Postgres pool idle client error", {
       error: error.message,
@@ -93,6 +97,7 @@ export function getActiveMainDBHandles() {
 }
 
 export async function closeMainDBHandles(handles: MainDbHandles) {
+  if (handles === activeHandles) activeHandles = null
   if (handles.type === "sqlite") {
     handles.sqlite.close()
     return
@@ -108,8 +113,8 @@ export function initializeMainDB(
 }
 
 export function getMainDB() {
-  if (!db) throw new Error("Database not initialized")
-  return db
+  if (!activeHandles) throw new Error("Database not initialized")
+  return activeHandles.db
 }
 
 export type RawSqlMethod = "run" | "all" | "get" | "values"
@@ -152,22 +157,29 @@ export async function runInMainTransaction<T>(fn: (tx: MainDb) => Promise<T> | T
   if (!activeHandles) throw new Error("Database not initialized")
 
   if (activeHandles.type === "sqlite") {
-    const { sqlite } = activeHandles
-    sqlite.exec("BEGIN")
-    try {
-      const result = await fn(activeHandles.db)
-      sqlite.exec("COMMIT")
-      return result
-    } catch (error) {
+    const { sqlite, db } = activeHandles
+    const transaction = sqliteTxTail.then(async () => {
+      sqlite.exec("BEGIN")
       try {
-        sqlite.exec("ROLLBACK")
-      } catch (rollbackError) {
-        console.warn("[DB] sqlite rollback failed", {
-          error: rollbackError instanceof Error ? rollbackError.message : String(rollbackError),
-        })
+        const result = await fn(db)
+        sqlite.exec("COMMIT")
+        return result
+      } catch (error) {
+        try {
+          sqlite.exec("ROLLBACK")
+        } catch (rollbackError) {
+          console.warn("[DB] sqlite rollback failed", {
+            error: rollbackError instanceof Error ? rollbackError.message : String(rollbackError),
+          })
+        }
+        throw error
       }
-      throw error
-    }
+    })
+    sqliteTxTail = transaction.then(
+      () => undefined,
+      () => undefined,
+    )
+    return transaction
   }
 
   return activeHandles.db.transaction(async (tx) => fn(tx as unknown as MainDb))

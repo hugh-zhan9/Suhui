@@ -50,3 +50,7 @@ apps/desktop/resources/rsshub/logs/
 /issue.md
 /progress.md
 /task_plan.md
+
+# Xcode 个人用户状态
+**/xcuserdata/
+*.xcuserstate

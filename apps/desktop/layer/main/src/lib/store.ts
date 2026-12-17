@@ -1,50 +1,16 @@
-import type { Credentials } from "@eneris/push-receiver/dist/types"
-import Store from "electron-store"
+import { getMainRuntime } from "../runtime/registry"
+import type { RuntimeStore } from "../runtime/types"
 
-type DbConfigOverride = {
-  dbConn: string
-  dbPassword?: string | null
-  dbUser?: string | null
-}
+export type { StoredTranslationProviderConfig } from "../runtime/types"
 
-export type StoredTranslationProviderConfig = {
-  provider: "deepl" | "openai-compatible"
-  deepl: {
-    baseUrl: string
-    encryptedApiKey?: string | null
-  }
-  openAICompatible: {
-    baseUrl: string
-    encryptedApiKey?: string | null
-    model: string
-    apiProtocol?: "chat-completions" | "responses"
-  }
+export const store: RuntimeStore = {
+  get store() {
+    return getMainRuntime().store.store
+  },
+  get: (key) => getMainRuntime().store.get(key),
+  set: (key, value) => getMainRuntime().store.set(key, value),
+  delete: (key) => getMainRuntime().store.delete(key),
 }
-
-// @keep-sorted
-type StoreData = {
-  dbConfigOverride?: DbConfigOverride | null
-  "notifications-credentials"?: Credentials | null
-  "notifications-persistent-ids"?: string[] | null
-  appearance?: "light" | "dark" | "system" | null
-  cacheSizeLimit?: number | null
-  minimizeToTray?: boolean | null
-  proxy?: string | null
-  qbittorrentSID?: string | null
-  rsshubAutoStart?: boolean | null
-  rsshubCustomUrl?: string | null
-  rsshubRuntimeMode?: "lite" | "official" | null
-  rsshubTwitterCookie?: string | null
-  translationProviderConfig?: StoredTranslationProviderConfig | null
-  user?: string | null
-  windowState?: {
-    height: number
-    width: number
-    x: number
-    y: number
-  } | null
-}
-export const store = new Store<StoreData>({ name: "db" })
 
 export enum StoreKey {
   CacheSizeLimit = "cacheSizeLimit",

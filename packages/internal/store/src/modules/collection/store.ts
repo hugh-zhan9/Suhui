@@ -82,7 +82,7 @@ class CollectionSyncService {
 class CollectionActions implements Hydratable, Resetable {
   async hydrate() {
     const collections = await CollectionService.getCollectionAll()
-    collectionActions.upsertManyInSession(collections)
+    collectionActions.upsertManyInSession(collections, { reset: true })
   }
 
   upsertManyInSession(collections: CollectionSchema[], options?: { reset?: boolean }) {

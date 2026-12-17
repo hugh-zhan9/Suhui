@@ -1,6 +1,7 @@
 packages:
   - apps/cli
   - apps/desktop
+  - apps/server
   - packages/**/*
   - apps/desktop/layer/*
   - "!**/example"

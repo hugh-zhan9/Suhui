@@ -25,6 +25,7 @@ import type { DbType } from "~/manager/db-config"
 import { broadcastLocalFeedRefreshCompleted } from "~/manager/local-feed-refresh-events"
 import { appendRefreshAuditTrace } from "~/manager/refresh-audit-log"
 import { drainPendingOps } from "~/manager/sync-applier"
+import { RemoteServerManager } from "~/remote/manager"
 import { debugStartupReadTrace } from "~/startup-read-trace"
 
 import { mapExecuteResult } from "./db-execute-result"
@@ -442,6 +443,18 @@ export class DbService extends IpcService {
       (message, data) => logger.info(message, data),
     )
     await entryApplicationService.updateReadStatus(payload)
+    RemoteServerManager.broadcast(
+      "entries.updated",
+      createEntryChangeEventV1({
+        batchId: randomUUID(),
+        reason: "read",
+        source: "desktop",
+        scope: "all",
+        feedIds: [],
+        entryIds,
+        completedAt: Date.now(),
+      }),
+    )
     console.info(`[DbService] Updated read=${read} for ${entryIds.length} entries`)
   }
 
@@ -494,6 +507,17 @@ export class DbService extends IpcService {
         customTitle: form.title || null,
       })
       const result = await subscriptionApplicationService.createSubscription(form)
+      RemoteServerManager.broadcast(
+        "subscriptions.updated",
+        createEntryChangeEventV1({
+          batchId: randomUUID(),
+          reason: "subscription",
+          source: "desktop",
+          scope: "all",
+          feedIds: (result as any)?.feed?.id ? [(result as any).feed.id] : [],
+          completedAt: Date.now(),
+        }),
+      )
       refreshLog("info", trace, "add.completed", {
         feedId: (result as any)?.feed?.id || null,
         title: (result as any)?.feed?.title || null,
@@ -520,23 +544,57 @@ export class DbService extends IpcService {
   async repairFeed(_context: IpcContext, feedId: string) {
     await this.waitForDatabase()
     const result = await feedRepairService.repair(feedId)
-    broadcastLocalFeedRefreshCompleted(
-      createEntryChangeEventV1({
-        batchId: randomUUID(),
-        reason: "refresh",
-        source: "manual-repair",
-        scope: "feeds",
-        feedIds: [feedId],
-        completedAt: Date.now(),
-      }),
-    )
+    const changeSet = createEntryChangeEventV1({
+      batchId: randomUUID(),
+      reason: "refresh",
+      source: "manual-repair",
+      scope: "feeds",
+      feedIds: [feedId],
+      completedAt: Date.now(),
+    })
+    broadcastLocalFeedRefreshCompleted(changeSet)
+    if (result.added > 0 || result.url !== result.previousUrl) {
+      RemoteServerManager.broadcast("entries.updated", changeSet)
+    }
     return result
   }
 
   @IpcMethod()
   async loadFeedHistory(_context: IpcContext, feedId: string) {
     await this.waitForDatabase()
-    return feedHistoryService.loadMore(feedId)
+    const result = await feedHistoryService.loadMore(feedId)
+    if (result.added > 0) {
+      RemoteServerManager.broadcast(
+        "entries.updated",
+        createEntryChangeEventV1({
+          batchId: randomUUID(),
+          reason: "refresh",
+          source: "desktop",
+          scope: "feeds",
+          feedIds: [feedId],
+          completedAt: Date.now(),
+        }),
+      )
+    }
+    return result
+  }
+
+  @IpcMethod()
+  async notifyBulkReadChanged(_context: IpcContext, feedIds: string[]) {
+    const normalizedFeedIds = Array.isArray(feedIds)
+      ? feedIds.map((id) => (typeof id === "string" ? id.trim() : "")).filter(Boolean)
+      : []
+    RemoteServerManager.broadcast(
+      "entries.updated",
+      createEntryChangeEventV1({
+        batchId: randomUUID(),
+        reason: "read",
+        source: "desktop",
+        scope: normalizedFeedIds.length > 0 ? "feeds" : "all",
+        feedIds: normalizedFeedIds,
+        completedAt: Date.now(),
+      }),
+    )
   }
 
   private async refreshFeedUnlocked(feedId: string, meta?: RefreshInvocationMeta) {
@@ -631,7 +689,10 @@ export class DbService extends IpcService {
           reusedEntryCount,
           newEntryCount: Math.max(entriesToSave.length - reusedEntryCount, 0),
         })
-        await EntryService.upsertMany(entriesToSave as any, { preserveReadability: true })
+        await EntryService.upsertMany(entriesToSave as any, {
+          preserveReadability: true,
+          preserveRead: true,
+        })
         const newEntryIds = entriesToSave
           .filter((entry) => !existingReuseIndex.readById.has(entry.id))
           .map((entry) => entry.id)
@@ -667,6 +728,7 @@ export class DbService extends IpcService {
         feedId,
       })
       broadcastLocalFeedRefreshCompleted(changeSet)
+      RemoteServerManager.broadcast("entries.updated", changeSet)
       recordRefreshBatchEventCount(changeSet.batchId, 1)
       return {
         ...refreshResult,
@@ -869,6 +931,7 @@ export class DbService extends IpcService {
     })
     if (refreshBatchEventCount === 1) {
       broadcastLocalFeedRefreshCompleted(changeSet)
+      RemoteServerManager.broadcast("entries.updated", changeSet)
     }
     recordRefreshBatchEventCount(changeSet.batchId, refreshBatchEventCount)
     return {
@@ -893,6 +956,17 @@ export class DbService extends IpcService {
     console.info(`[DbService] Deleting subscriptions, targets=${totalTargets}`)
     try {
       await subscriptionApplicationService.deleteSubscriptionsByTargets(targets)
+      RemoteServerManager.broadcast(
+        "subscriptions.updated",
+        createEntryChangeEventV1({
+          batchId: randomUUID(),
+          reason: "subscription",
+          source: "desktop",
+          scope: "all",
+          feedIds: targets.feedIds ?? [],
+          completedAt: Date.now(),
+        }),
+      )
       return
     } catch (e: any) {
       console.error("[DbService] deleteSubscriptionByTargets error:", e)
@@ -907,7 +981,19 @@ export class DbService extends IpcService {
     payload: { title?: string | null; category?: string | null; view?: number },
   ) {
     await this.waitForDatabase()
-    return subscriptionApplicationService.updateSubscription(subscriptionId, payload)
+    const updated = await subscriptionApplicationService.updateSubscription(subscriptionId, payload)
+    RemoteServerManager.broadcast(
+      "subscriptions.updated",
+      createEntryChangeEventV1({
+        batchId: randomUUID(),
+        reason: "subscription",
+        source: "desktop",
+        scope: "all",
+        feedIds: [],
+        completedAt: Date.now(),
+      }),
+    )
+    return updated
   }
 
   @IpcMethod()
@@ -917,5 +1003,16 @@ export class DbService extends IpcService {
   ) {
     await this.waitForDatabase()
     await subscriptionApplicationService.batchUpdateSubscriptions(payload)
+    RemoteServerManager.broadcast(
+      "subscriptions.updated",
+      createEntryChangeEventV1({
+        batchId: randomUUID(),
+        reason: "subscription",
+        source: "desktop",
+        scope: "all",
+        feedIds: payload.feedIds ?? [],
+        completedAt: Date.now(),
+      }),
+    )
   }
 }

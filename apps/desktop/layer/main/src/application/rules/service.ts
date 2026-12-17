@@ -9,7 +9,7 @@ import {
   entryTagsTable,
   entryUserStateTable,
   readingQueueTable,
-} from "@suhui/database/schemas/postgres"
+} from "@suhui/database/schemas/index"
 import { EntryService } from "@suhui/database/services/entry"
 import { EntryRuleService } from "@suhui/database/services/entry-rule"
 import { and, asc, eq, gt, isNull, lte, sql } from "drizzle-orm"

@@ -79,7 +79,7 @@ vi.mock("~/manager/db", () => ({
 }))
 
 vi.mock("~/manager/sync-applier", () => ({
-  drainPendingOps: vi.fn().mockResolvedValue(undefined),
+  drainPendingOps: vi.fn(async () => {}),
 }))
 
 vi.mock("~/manager/sync-logger", () => ({
@@ -109,11 +109,17 @@ vi.mock("~/application/entry/query-service", () => ({
   },
 }))
 
-import { beforeEach, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it } from "vitest"
+
+import { feedHistoryService } from "~/application/feed/history-service"
+import { feedRepairService } from "~/application/feed/repair-service"
+import { RemoteServerManager } from "~/remote/manager"
 
 import { DbService } from "./db"
 
 describe("DbService", () => {
+  afterEach(() => vi.restoreAllMocks())
+
   beforeEach(() => {
     waitUntilUsable.mockReset()
     waitUntilUsable.mockResolvedValue(undefined)
@@ -128,6 +134,57 @@ describe("DbService", () => {
     feedUpsertMany.mockResolvedValue(undefined)
     entryUpsertMany.mockReset()
     entryUpsertMany.mockResolvedValue(undefined)
+  })
+
+  it.each([
+    [["feed-1", "feed-2"], "feeds"],
+    [[], "all"],
+  ])("broadcasts bulk read updates for %j", async (feedIds, scope) => {
+    const broadcast = vi.spyOn(RemoteServerManager, "broadcast")
+    await new DbService().notifyBulkReadChanged({} as any, feedIds)
+    expect(broadcast).toHaveBeenCalledExactlyOnceWith(
+      "entries.updated",
+      expect.objectContaining({ version: 1, reason: "read", source: "desktop", scope, feedIds }),
+    )
+  })
+
+  it("broadcasts repairs that add articles or change the source URL", async () => {
+    const broadcast = vi.spyOn(RemoteServerManager, "broadcast")
+    const service = new DbService()
+    const oldUrl = "https://example.com/feed"
+    const repair = vi.spyOn(feedRepairService, "repair")
+    for (const [added, url, changed] of [
+      [0, oldUrl, false],
+      [0, "https://example.com/new", true],
+      [1, oldUrl, true],
+    ] as const) {
+      broadcast.mockClear()
+      repair.mockResolvedValueOnce({ feedId: "feed-1", previousUrl: oldUrl, url, added })
+      await service.repairFeed({} as any, "feed-1")
+      expect(broadcast).toHaveBeenCalledTimes(Number(changed))
+      if (changed) {
+        expect(broadcast).toHaveBeenCalledWith(
+          "entries.updated",
+          expect.objectContaining({ reason: "refresh", scope: "feeds", feedIds: ["feed-1"] }),
+        )
+      }
+    }
+  })
+
+  it("broadcasts history loads only when articles are added", async () => {
+    const broadcast = vi.spyOn(RemoteServerManager, "broadcast")
+    const empty = { added: 0, hasMore: false, status: "complete", scannedPages: 1 } as const
+    const service = new DbService()
+    vi.spyOn(feedHistoryService, "loadMore")
+      .mockResolvedValueOnce(empty)
+      .mockResolvedValueOnce({ ...empty, added: 1 })
+    await expect(service.loadFeedHistory({} as any, "feed-1")).resolves.toEqual(empty)
+    expect(broadcast).not.toHaveBeenCalled()
+    await expect(service.loadFeedHistory({} as any, "feed-1")).resolves.toMatchObject({ added: 1 })
+    expect(broadcast).toHaveBeenCalledExactlyOnceWith(
+      "entries.updated",
+      expect.objectContaining({ reason: "refresh", scope: "feeds", feedIds: ["feed-1"] }),
+    )
   })
 
   it("maps db.listEntries directly and keeps deprecated getEntries bounded", async () => {

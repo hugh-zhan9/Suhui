@@ -1,0 +1,22 @@
+services:
+  suhui-server:
+    build:
+      context: .
+      dockerfile: Dockerfile.server
+    restart: unless-stopped
+    ports:
+      - "41595:41595"
+    volumes:
+      # Use a dedicated volume for this server instance.
+      - suhui_server_data:/data
+    environment:
+      SUHUI_PASSWORD: ${SUHUI_PASSWORD:-}
+      SUHUI_PUBLIC_URL: ${SUHUI_PUBLIC_URL:-}
+      # For an existing Postgres service on the Compose network:
+      # DB_TYPE: postgres
+      # DB_CONN: postgres:5432/suhui
+      # DB_USER: postgres
+      # DB_PASSWORD: ${SUHUI_POSTGRES_PASSWORD}
+
+volumes:
+  suhui_server_data:

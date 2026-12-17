@@ -4,12 +4,62 @@ import { parseRssFeed } from "./rss-parser"
 
 describe("rss parser", () => {
   it.each([
+    ["RSS", "<rss><channel>", "item", "description", "</channel></rss>"],
+    ["Atom", "<feed>", "entry", "summary", "</feed>"],
+  ])(
+    "generates stable %s GUIDs from the title and body when both IDs and links are missing",
+    (_, start, tag, bodyTag, end) => {
+      const parseItem = (body: string) =>
+        parseRssFeed(
+          `${start}<${tag}><title>Article</title><${bodyTag}>${body}</${bodyTag}></${tag}>${end}`,
+        ).items[0]!
+      const { guid } = parseItem("First body")
+      expect(guid).toMatch(/^hash:[0-9a-f]{40}$/)
+      expect(parseItem("First body").guid).toBe(guid)
+      expect(parseItem("Second body").guid).not.toBe(guid)
+    },
+  )
+
+  it("decodes XML entities in RSS site and article links", () => {
+    const parsed = parseRssFeed(
+      "<rss><channel><link>https://example.com/?a=1&amp;b=2</link><item><link>https://example.com/post?a=1&amp;b=2</link></item></channel></rss>",
+    )
+    expect(parsed.siteUrl).toBe("https://example.com/?a=1&b=2")
+    expect(parsed.items[0]).toMatchObject({
+      url: "https://example.com/post?a=1&b=2",
+      guid: "https://example.com/post?a=1&b=2",
+    })
+  })
+
+  it("preserves escaped code inside CDATA HTML", () => {
+    const content = "<p><code>&lt;div&gt;X&lt;/div&gt;</code></p>"
+    const parsed = parseRssFeed(
+      `<rss><channel><item><content:encoded><![CDATA[${content}]]></content:encoded></item></channel></rss>`,
+    )
+    expect(parsed.items[0]).toMatchObject({ content, description: "<div>X</div>" })
+  })
+
+  it.each([
     ["rss", "<rss><channel>", "</channel></rss>"],
     ["atom", "<feed>", "</feed>"],
   ])("decodes %s feed titles", (_, start, end) => {
     const parsed = parseRssFeed(`${start}<title><![CDATA[Lynan&amp;#39;s Page]]></title>${end}`)
     expect(parsed.title).toBe("Lynan's Page")
     expect(parsed.items).toEqual([])
+  })
+
+  it("decodes numeric and double-escaped entities in RSS and Atom item titles and authors", () => {
+    const rss = parseRssFeed(
+      `<rss><channel><title>Blog</title><item><title>&#x4ece; 0 &#x5230; 1 &amp;#39;Agent&#39;</title><author>&#x9752;&#x96f2;</author><link>https://example.com/1</link></item></channel></rss>`,
+    )
+    expect(rss.items[0]?.title).toBe("从 0 到 1 'Agent'")
+    expect(rss.items[0]?.author).toBe("青雲")
+
+    const atom = parseRssFeed(
+      `<feed><title>Blog</title><entry><title>&#x642d;&#x5efa; &amp;amp; Test</title><author><name>&#x9752;&#x96f2;</name></author><id>1</id></entry></feed>`,
+    )
+    expect(atom.items[0]?.title).toBe("搭建 & Test")
+    expect(atom.items[0]?.author).toBe("青雲")
   })
 
   it("应去除描述中重复标题与 HTML 噪音", () => {

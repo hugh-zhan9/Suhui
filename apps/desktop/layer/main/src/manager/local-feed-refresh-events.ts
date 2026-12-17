@@ -1,6 +1,6 @@
-import { BrowserWindow } from "electron"
-
 import { parseEntryChangeEventV1 } from "@suhui/shared/entry-change"
+
+import { getMainRuntime } from "../runtime/registry"
 
 type BatchRefreshResult = {
   refreshed?: number
@@ -32,10 +32,7 @@ export const broadcastLocalFeedRefreshCompleted = (input: unknown) => {
   const payload = parseEntryChangeEventV1(input)
   if (!payload || payload.reason !== "refresh" || payload.feedIds.length === 0) return 0
 
-  for (const window of BrowserWindow.getAllWindows()) {
-    if (window.isDestroyed()) continue
-    window.webContents.send(LOCAL_FEED_REFRESH_COMPLETED_CHANNEL, payload)
-  }
+  getMainRuntime().broadcastFeedRefresh(payload)
   console.info(
     "[PerformanceMetric]",
     JSON.stringify({

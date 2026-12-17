@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto"
+
+import { createEntryChangeEventV1 } from "@suhui/shared/entry-change"
 import { app } from "electron"
 import type { IpcContext } from "electron-ipc-decorator"
 import { IpcMethod, IpcService } from "electron-ipc-decorator"
@@ -10,6 +13,7 @@ import { compactSnapshot, importFromSnapshot } from "~/manager/sync-snapshot"
 import { dbSyncApplier } from "~/manager/sync-applier"
 import { syncLogger } from "~/manager/sync-logger"
 import { DBManager } from "~/manager/db"
+import { RemoteServerManager } from "~/remote/manager"
 
 export class SyncService extends IpcService {
   static override readonly groupName = "sync"
@@ -38,6 +42,20 @@ export class SyncService extends IpcService {
       entityId,
       payload,
     })
+    if (opType === "collection.add" || opType === "collection.remove") {
+      RemoteServerManager.broadcast(
+        "entries.updated",
+        createEntryChangeEventV1({
+          batchId: randomUUID(),
+          reason: "collection",
+          source: "desktop",
+          scope: "all",
+          feedIds: [],
+          entryIds: [entityId],
+          completedAt: Date.now(),
+        }),
+      )
+    }
   }
 
   @IpcMethod()

@@ -1,9 +1,25 @@
 import { FeedViewType } from "@suhui/constants"
-import { describe, expect, it } from "vitest"
+import { CollectionService } from "@suhui/database/services/collection"
+import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { getCollectionEntryIds } from "./hooks"
+import { collectionActions, useCollectionStore } from "./store"
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  useCollectionStore.setState({ collections: {} })
+})
 
 describe("collection hooks", () => {
+  it("drops cached collections that were removed from the database", async () => {
+    collectionActions.upsertManyInSession([
+      { entryId: "removed", feedId: "feed", view: FeedViewType.Articles, createdAt: "2026-12-16" },
+    ])
+    vi.spyOn(CollectionService, "getCollectionAll").mockResolvedValue([])
+    await collectionActions.hydrate()
+    expect(useCollectionStore.getState().collections).toEqual({})
+  })
+
   it("收藏列表应返回全部收藏，不受当前 view 过滤", () => {
     const ids = getCollectionEntryIds(
       {

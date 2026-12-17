@@ -6,25 +6,26 @@ import type {
   EntryTranslationProgress,
   GeneratedEntryTranslation,
   GenerateEntryTranslationInput,
+  SupportedActionLanguage,
   TranslateTextInput,
   TranslateTextResult,
   TranslationProviderConfigInput,
   TranslationProviderConfigView,
 } from "@suhui/shared"
-import type { Session } from "electron"
-import { safeStorage, session } from "electron"
 
 import type { StoredTranslationProviderConfig } from "~/lib/store"
 import { store } from "~/lib/store"
 import { DBManager } from "~/manager/db"
+import { getMainRuntime } from "~/runtime/registry"
 
 import type { TranslationTrace } from "./diagnostics"
 import { createTranslationTrace, logTranslation, translationErrorKind } from "./diagnostics"
-import { splitTranslationParagraph } from "./html"
+import { createHtmlTranslationPlan, splitTranslationParagraph } from "./html"
 import type { TranslationProviderRuntimeConfig } from "./provider"
 import { translateTexts } from "./provider"
 import { ReaderTranslationSession, TRANSLATION_PLAN_VERSION } from "./reader-session"
 import { TranslationRequestPool } from "./request-pool"
+import { computeTranslationSourceHash } from "./source-hash"
 
 const DEFAULT_CONFIG: StoredTranslationProviderConfig = {
   provider: "deepl",
@@ -39,48 +40,8 @@ const DEFAULT_CONFIG: StoredTranslationProviderConfig = {
 }
 
 const SUPPORTED_LANGUAGES = new Set(["en", "ja", "zh-CN", "zh-TW", "fr-FR"])
-const TRANSLATION_SESSION_PARTITION_PREFIX = "suhui-translation"
-const TRANSLATION_PROXY_BYPASS_RULES = "<local>"
-
-type Fetch = typeof globalThis.fetch
-
-const translationSessions = new Map<string, Promise<Session>>()
-
-const getTranslationSession = () => {
-  const proxyUri = store.get("proxy") ?? undefined
-  const sessionKey = proxyUri ? createHash("sha256").update(proxyUri).digest("hex") : "system"
-  const cachedSession = translationSessions.get(sessionKey)
-  if (cachedSession) return cachedSession
-
-  // A proxy configuration gets its own in-memory session. This prevents a proxy change from
-  // racing an in-flight request or reusing a connection opened through the previous route.
-  const translationSession = session.fromPartition(
-    `${TRANSLATION_SESSION_PARTITION_PREFIX}-${sessionKey}`,
-    { cache: false },
-  )
-  const proxyConfig = proxyUri
-    ? {
-        proxyRules: `${proxyUri},direct://`,
-        proxyBypassRules: TRANSLATION_PROXY_BYPASS_RULES,
-      }
-    : { mode: "system" as const }
-  const sessionPromise = translationSession.setProxy(proxyConfig).then(() => translationSession)
-  translationSessions.set(sessionKey, sessionPromise)
-  void sessionPromise.catch(() => {
-    if (translationSessions.get(sessionKey) === sessionPromise) {
-      translationSessions.delete(sessionKey)
-    }
-  })
-  return sessionPromise
-}
-
-const electronSessionFetch: Fetch = async (input, init) => {
-  const translationSession = await getTranslationSession()
-  return translationSession.fetch(input instanceof URL ? input.toString() : input, {
-    ...init,
-    credentials: "omit",
-  })
-}
+const fetchTranslation: typeof globalThis.fetch = (input, init) =>
+  getMainRuntime().fetchTranslation(input, init)
 
 const isLoopbackHostname = (hostname: string) => {
   const normalized = hostname.toLowerCase().replace(/\.$/, "")
@@ -93,15 +54,20 @@ const isLoopbackHostname = (hostname: string) => {
 }
 
 const normalizeBaseUrl = (value: string) => {
-  const url = new URL(value.trim())
+  let url: URL
+  try {
+    url = new URL(value.trim())
+  } catch {
+    throw new TranslationInputError("翻译服务 Base URL 无效")
+  }
   if (url.protocol !== "https:" && url.protocol !== "http:") {
-    throw new Error("翻译服务 Base URL 必须使用 HTTP 或 HTTPS")
+    throw new TranslationInputError("翻译服务 Base URL 必须使用 HTTP 或 HTTPS")
   }
   if (url.protocol === "http:" && !isLoopbackHostname(url.hostname)) {
-    throw new Error("在线翻译服务必须使用 HTTPS；HTTP 仅允许本机回环地址")
+    throw new TranslationInputError("在线翻译服务必须使用 HTTPS；HTTP 仅允许本机回环地址")
   }
   if (url.username || url.password) {
-    throw new Error("翻译服务 Base URL 不得包含用户名或密码")
+    throw new TranslationInputError("翻译服务 Base URL 不得包含用户名或密码")
   }
   url.hash = ""
   url.search = ""
@@ -109,18 +75,18 @@ const normalizeBaseUrl = (value: string) => {
 }
 
 const encrypt = (value: string) => {
-  if (!safeStorage.isEncryptionAvailable()) {
+  if (!getMainRuntime().isSecretEncryptionAvailable()) {
     throw new Error("当前系统无法安全保存翻译服务 API Key")
   }
-  return safeStorage.encryptString(value).toString("base64")
+  return getMainRuntime().encryptSecret(value)
 }
 
 const decrypt = (value?: string | null) => {
   if (!value) return ""
-  if (!safeStorage.isEncryptionAvailable()) {
+  if (!getMainRuntime().isSecretEncryptionAvailable()) {
     throw new Error("当前系统无法读取翻译服务 API Key")
   }
-  return safeStorage.decryptString(Buffer.from(value, "base64"))
+  return getMainRuntime().decryptSecret(value)
 }
 
 const getStoredConfig = (): StoredTranslationProviderConfig => {
@@ -137,18 +103,9 @@ const getStoredConfig = (): StoredTranslationProviderConfig => {
 
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex")
 
-const sourceHash = (entry: {
-  title?: string | null
-  description?: string | null
-  content?: string | null
-  readabilityContent?: string | null
-}) =>
-  hash([
-    entry.title ?? null,
-    entry.description ?? null,
-    entry.content ?? null,
-    entry.readabilityContent ?? null,
-  ])
+const sourceHash = computeTranslationSourceHash
+
+export { computeTranslationSourceHash }
 
 const configHash = (config: StoredTranslationProviderConfig) =>
   config.provider === "deepl"
@@ -198,6 +155,11 @@ const runtimeConfig = (
 
 type TranslationProgressCallback = (progress: EntryTranslationProgress) => void
 
+export class TranslationInputError extends Error {
+  readonly statusCode = 400
+  readonly code = "INVALID_TRANSLATION_PAYLOAD"
+}
+
 export class EntryTranslationApplicationService {
   private queues = new Map<string, Promise<GeneratedEntryTranslation>>()
   private retryJobs = new Map<string, Set<Promise<GeneratedEntryTranslation>>>()
@@ -237,19 +199,81 @@ export class EntryTranslationApplicationService {
     return toView(getStoredConfig())
   }
 
+  async getPersistedTranslation(
+    entryId: string,
+    language: SupportedActionLanguage,
+    target: "content" | "readabilityContent" = "content",
+  ) {
+    return DBManager.runTrackedOperation(async () => {
+      if (!SUPPORTED_LANGUAGES.has(language)) throw new TranslationInputError("不支持的目标语言")
+      const [entry] = await EntryService.getEntryMany([entryId])
+      if (!entry) return null
+
+      const currentSourceHash = sourceHash(entry)
+      const row = await TranslationService.getTranslation(entryId, language)
+      const cached = row?.sourceHash === currentSourceHash ? row : undefined
+      const result = {
+        entryId,
+        language,
+        title: cached?.title ?? null,
+        description: cached?.description ?? null,
+        content: cached?.content ?? null,
+        readabilityContent: cached?.readabilityContent ?? null,
+      }
+      if (cached && (cached[target] || (!entry[target] && cached.title))) {
+        const totalBatches = createHtmlTranslationPlan(entry[target] ?? "").batches.length
+        return { ...result, complete: true, completedBatches: totalBatches, totalBatches }
+      }
+
+      const saved = await TranslationService.getBatches(
+        entryId,
+        language,
+        currentSourceHash,
+        TRANSLATION_PLAN_VERSION,
+      )
+      if (saved.length === 0) {
+        if (!cached) return null
+        const totalBatches = createHtmlTranslationPlan(entry[target] ?? "").batches.length
+        return { ...result, complete: false, completedBatches: 0, totalBatches }
+      }
+
+      const session = new ReaderTranslationSession(
+        "",
+        { entryId, language, target },
+        currentSourceHash,
+        "",
+        entry,
+        result,
+        saved,
+        async () => {},
+        new TranslationRequestPool(),
+      )
+      const { batchState: _batchState, ...fields } = session.snapshot()
+      const { completedBatches, totalBatches } = session.state
+      return { ...fields, complete: false, completedBatches, totalBatches }
+    })
+  }
+
   async setConfig(input: TranslationProviderConfigInput): Promise<TranslationProviderConfigView> {
-    if (!input || !input.deepl || !input.openAICompatible) {
-      throw new Error("翻译服务配置不完整")
+    if (
+      typeof input?.deepl?.baseUrl !== "string" ||
+      typeof input.openAICompatible?.baseUrl !== "string" ||
+      typeof input.openAICompatible.model !== "string" ||
+      (input.deepl.apiKey !== undefined && typeof input.deepl.apiKey !== "string") ||
+      (input.openAICompatible.apiKey !== undefined &&
+        typeof input.openAICompatible.apiKey !== "string")
+    ) {
+      throw new TranslationInputError("翻译服务配置不完整")
     }
     if (input.provider !== "deepl" && input.provider !== "openai-compatible") {
-      throw new Error("不支持的翻译服务")
+      throw new TranslationInputError("不支持的翻译服务")
     }
     if (
       input.openAICompatible.apiProtocol !== undefined &&
       input.openAICompatible.apiProtocol !== "chat-completions" &&
       input.openAICompatible.apiProtocol !== "responses"
     ) {
-      throw new Error("不支持的在线 AI API 协议")
+      throw new TranslationInputError("不支持的在线 AI API 协议")
     }
     const activeJobs = this.activeJobs()
     const update = this.configurationBarrier.then(async () => {
@@ -283,7 +307,7 @@ export class EntryTranslationApplicationService {
         },
       }
       if (next.provider === "openai-compatible" && !next.openAICompatible.model) {
-        throw new Error("在线 AI 模型不能为空")
+        throw new TranslationInputError("在线 AI 模型不能为空")
       }
       store.set("translationProviderConfig", next)
       return next
@@ -300,21 +324,25 @@ export class EntryTranslationApplicationService {
       runtimeConfig(getStoredConfig()),
       ["Hello"],
       "zh-CN",
-      electronSessionFetch,
+      fetchTranslation,
       createTranslationTrace("config-test"),
     )
     return { translatedText: translated[0] ?? "" }
   }
 
   async translateText(input: TranslateTextInput): Promise<TranslateTextResult> {
-    if (!input?.text?.trim()) throw new Error("待翻译文本不能为空")
-    if (input.text.length > 20_000) throw new Error("待翻译文本不能超过 20,000 个字符")
-    if (!SUPPORTED_LANGUAGES.has(input.language)) throw new Error("不支持的目标语言")
+    if (typeof input?.text !== "string" || !input.text.trim()) {
+      throw new TranslationInputError("待翻译文本不能为空")
+    }
+    if (input.text.length > 20_000)
+      throw new TranslationInputError("待翻译文本不能超过 20,000 个字符")
+    if (!SUPPORTED_LANGUAGES.has(input.language))
+      throw new TranslationInputError("不支持的目标语言")
     const translated = await translateTexts(
       runtimeConfig(getStoredConfig()),
       [input.text],
       input.language,
-      electronSessionFetch,
+      fetchTranslation,
       createTranslationTrace("selection"),
     )
     return { translatedText: translated[0] ?? "" }
@@ -325,33 +353,38 @@ export class EntryTranslationApplicationService {
     onProgress?: TranslationProgressCallback,
   ): Promise<GeneratedEntryTranslation> {
     if (this.pauses) throw new Error("数据库维护中，请稍后继续翻译")
-    if (
-      input?.force !== undefined &&
-      (typeof input.force !== "boolean" || !input.withContent || input.retry)
-    )
-      throw new Error("重新翻译参数无效")
-    if (!input?.entryId?.trim()) throw new Error("待翻译文章 ID 不能为空")
+    if (input?.withContent !== undefined && typeof input.withContent !== "boolean") {
+      throw new TranslationInputError("翻译正文选项必须为布尔值")
+    }
+    if (input?.force !== undefined && typeof input.force !== "boolean")
+      throw new TranslationInputError("重新翻译参数无效")
+    if (input?.force === true && (!input.withContent || input.retry))
+      throw new TranslationInputError("重新翻译参数无效")
+    if (typeof input?.entryId !== "string" || !input.entryId.trim()) {
+      throw new TranslationInputError("待翻译文章 ID 不能为空")
+    }
     if (
       input.requestId !== undefined &&
       (typeof input.requestId !== "string" ||
         !input.requestId.trim() ||
         input.requestId.length > 128)
     ) {
-      throw new Error("翻译 requestId 无效")
+      throw new TranslationInputError("翻译 requestId 无效")
     }
-    if (!SUPPORTED_LANGUAGES.has(input.language)) throw new Error("不支持的目标语言")
+    if (!SUPPORTED_LANGUAGES.has(input.language))
+      throw new TranslationInputError("不支持的目标语言")
     if (input.target !== "content" && input.target !== "readabilityContent") {
-      throw new Error("不支持的翻译正文类型")
+      throw new TranslationInputError("不支持的翻译正文类型")
     }
     if (
-      input.retry &&
+      input.retry !== undefined &&
       (!input.withContent ||
-        typeof input.retry.sessionId !== "string" ||
+        typeof input.retry?.sessionId !== "string" ||
         !/^[a-f0-9-]{36}$/.test(input.retry.sessionId) ||
         typeof input.retry.batchId !== "string" ||
         !/^(?:title|content|readabilityContent):[1-9]\d*$/.test(input.retry.batchId))
     ) {
-      throw new Error("翻译重试参数无效")
+      throw new TranslationInputError("翻译重试参数无效")
     }
     const { configurationBarrier } = this
     const trace: TranslationTrace = {
@@ -390,7 +423,8 @@ export class EntryTranslationApplicationService {
           errorKind: translationErrorKind(error),
         })
         if (error instanceof Error && !error.message.includes(trace.traceId)) {
-          throw new Error(`${error.message}\n诊断 ID：${trace.traceId}`, { cause: error })
+          const ErrorType = error instanceof TranslationInputError ? TranslationInputError : Error
+          throw new ErrorType(`${error.message}\n诊断 ID：${trace.traceId}`, { cause: error })
         }
         throw error
       })
@@ -425,7 +459,7 @@ export class EntryTranslationApplicationService {
   ): Promise<GeneratedEntryTranslation> {
     logTranslation(trace, "source.loading")
     const [entry] = await EntryService.getEntryMany([input.entryId])
-    if (!entry) throw new Error("待翻译文章不存在")
+    if (!entry) throw new TranslationInputError("待翻译文章不存在")
 
     const storedConfig = getStoredConfig()
     const currentSourceHash = sourceHash(entry)
@@ -513,13 +547,12 @@ export class EntryTranslationApplicationService {
           }
           const source = part.trim()
           const textStart = part.indexOf(source)
-          const [text] = await translateTexts(
-            config,
-            [source],
-            input.language,
-            electronSessionFetch,
-            { ...trace, target: field, batchIndex: ++batchIndex, totalBatches },
-          )
+          const [text] = await translateTexts(config, [source], input.language, fetchTranslation, {
+            ...trace,
+            target: field,
+            batchIndex: ++batchIndex,
+            totalBatches,
+          })
           translated.push(
             `${part.slice(0, textStart)}${text}${part.slice(textStart + source.length)}`,
           )
@@ -556,7 +589,13 @@ export class EntryTranslationApplicationService {
         checkpoint.input.target !== input.target ||
         checkpoint.sourceHash !== currentSourceHash)
     ) {
-      throw new Error("翻译会话已过期或原文已变化，请重新打开文章继续翻译")
+      throw new TranslationInputError("翻译会话已过期或原文已变化，请重新打开文章继续翻译")
+    }
+    if (
+      input.retry &&
+      !checkpoint!.state.failedBatches.some(({ id }) => id === input.retry!.batchId)
+    ) {
+      throw new TranslationInputError("该批次已完成或不属于此翻译会话")
     }
     const key = `${input.entryId}:${input.language}`
     let pool = this.pools.get(key)
@@ -609,7 +648,7 @@ export class EntryTranslationApplicationService {
       this.readerSessions.delete(this.readerSessions.keys().next().value!)
     const result = await checkpoint.run(
       () => runtimeConfig(storedConfig),
-      electronSessionFetch,
+      fetchTranslation,
       trace,
       (translation) => {
         if (!input.requestId) return

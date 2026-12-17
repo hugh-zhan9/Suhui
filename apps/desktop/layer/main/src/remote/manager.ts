@@ -1,7 +1,11 @@
 import { randomUUID, timingSafeEqual } from "node:crypto"
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
-import type { AddressInfo } from "node:net"
+import { isIP, type AddressInfo } from "node:net"
 
+import { EntryAnnotationService } from "@suhui/database/services/entry-annotation"
+import type { GenerateEntryTranslationInput, SupportedActionLanguage } from "@suhui/shared"
+import type { AnnotationLibraryCursor } from "@suhui/shared/annotations"
+import { ACTION_LANGUAGE_KEYS } from "@suhui/shared/language"
 import {
   createEntryChangeEventV1,
   type EntryChangeEventV1,
@@ -29,21 +33,41 @@ import type {
 } from "~/application/agent/types"
 import { collectionApplicationService } from "~/application/collection/service"
 import { discoverApplicationService } from "~/application/discover/service"
+import { feedHistoryService } from "~/application/feed/history-service"
 import { feedApplicationService } from "~/application/feed/service"
 import { importExportApplicationService } from "~/application/import-export/service"
 import { opmlApplicationService } from "~/application/opml/service"
 import { pdfApplicationService } from "~/application/pdf/service"
 import type { EntryPdfInput } from "~/application/pdf/service"
 import { rsshubApplicationService } from "~/application/rsshub/service"
-import { settingsApplicationService, type RemoteSettings } from "~/application/settings/service"
+import type { RemoteSettings, RemoteSettingsUpdate } from "~/application/settings/service"
+import { settingsApplicationService } from "~/application/settings/service"
 import { subscriptionApplicationService } from "~/application/subscription/service"
 import { readingQueueApplicationService } from "~/application/reading-queue/service"
 import { ruleApplicationService } from "~/application/rules/service"
+import {
+  SearchQueryError,
+  searchApplicationService,
+  type SearchScope,
+} from "~/application/search/service"
+import {
+  RemoteSyncError,
+  remoteSyncApplicationService,
+} from "~/application/sync/remote-sync-service"
+import type { entryTranslationApplicationService } from "~/application/translation/service"
 import { broadcastLocalFeedRefreshCompleted } from "~/manager/local-feed-refresh-events"
 import { DBManager } from "~/manager/db"
+import { getMainRuntime, hasMainRuntime } from "~/runtime/registry"
 
+import { RemoteAuthError, remoteAuthService } from "./auth"
+import {
+  resolveAdvertisedEndpoints,
+  resolveLanAdvertiseUrl,
+  startBonjourAdvertiser,
+} from "./bonjour"
 import { getRemoteClientAsset, getRemoteClientHtml, isRemotePwaAssetPath } from "./client"
 import { REMOTE_SERVER_DEFAULT_HOST, REMOTE_SERVER_DEFAULT_PORT } from "./config"
+import { renderQrSvg } from "./qr"
 import { getRemoteShellHtml, getRemoteShellScript } from "./shell"
 
 type SubscriptionRecord = Awaited<
@@ -67,12 +91,30 @@ type RemoteBootstrapPayload = {
 }
 
 type EntryRecord = any
+type RemoteTranslationInput = GenerateEntryTranslationInput & { batchKey?: string }
 
 type RemoteServerDependencies = {
+  searchEntries: typeof searchApplicationService.searchEntries
+  listAnnotationLibrary: typeof annotationApplicationService.listLibrary
+  loadFeedHistory: typeof feedHistoryService.loadMore
+  getTranslationConfig: () => Promise<
+    ReturnType<typeof entryTranslationApplicationService.getConfig>
+  >
+  setTranslationConfig: typeof entryTranslationApplicationService.setConfig
+  testTranslationConfig: typeof entryTranslationApplicationService.testConfig
+  translateSelection: typeof entryTranslationApplicationService.translateText
+  getPersistedTranslation: typeof entryTranslationApplicationService.getPersistedTranslation
+  generateTranslation: (
+    input: RemoteTranslationInput,
+    onProgress: Parameters<typeof entryTranslationApplicationService.generate>[1],
+  ) => ReturnType<typeof entryTranslationApplicationService.generate>
+  getSyncDelta: typeof remoteSyncApplicationService.getDelta
+  getSyncReadStates: typeof remoteSyncApplicationService.getReadStates
+  getSyncBatchContent: typeof remoteSyncApplicationService.getBatchContent
   getBootstrap: () => Promise<RemoteBootstrapPayload>
   getCapabilities: () => Promise<unknown> | unknown
   getSettings: () => Promise<RemoteSettings> | RemoteSettings
-  updateSettings: (payload: Partial<RemoteSettings>) => Promise<RemoteSettings> | RemoteSettings
+  updateSettings: (payload: RemoteSettingsUpdate) => Promise<RemoteSettings> | RemoteSettings
   getSubscriptions: () => Promise<SubscriptionRecord[]>
   listEntries: (query: EntryListQuery) => Promise<EntrySummaryPage>
   getEntry: (entryId: string) => Promise<EntryRecord | null>
@@ -145,15 +187,21 @@ type RemoteServerDependencies = {
   }) => Promise<unknown>
   splitClusterMember: (payload: { clusterId: string; entryId: string }) => Promise<unknown>
   listAnnotations: (entryId: string) => Promise<unknown>
-  createNote: (payload: { entryId: string; content: string }) => Promise<unknown>
+  createNote: (payload: {
+    entryId: string
+    content: string
+    id?: string
+  }) => Promise<{ entryId: string }>
   updateNote: (payload: {
     id: string
     content: string
     expectedUpdatedAt: number
-  }) => Promise<unknown>
-  deleteNote: (id: string) => Promise<unknown>
-  createHighlight: (payload: any) => Promise<unknown>
-  deleteHighlight: (id: string) => Promise<unknown>
+  }) => Promise<{ entryId: string }>
+  deleteNote: (id: string) => Promise<string | void>
+  createHighlight: (
+    payload: Parameters<typeof annotationApplicationService.createHighlight>[0],
+  ) => Promise<{ entryId: string }>
+  deleteHighlight: (id: string) => Promise<string | void>
   relocateHighlights: (entryId: string) => Promise<unknown>
   listReadingQueue: (status: "pending" | "completed", limit?: number) => Promise<unknown>
   addToReadingQueue: (entryId: string) => Promise<unknown>
@@ -190,7 +238,14 @@ type StoppedServerStatus = {
 type RemoteServerStatus = RunningServerStatus | StoppedServerStatus
 
 type StartResult = RunningServerStatus
-type RemoteEventName = "ready" | "ping" | "entries.updated" | "subscriptions.updated"
+type RemoteEventName =
+  | "ready"
+  | "ping"
+  | "entries.updated"
+  | "subscriptions.updated"
+  | "translation.progress"
+  | "annotations.updated"
+  | "reading-queue.updated"
 type RemoteEventPayload = Record<string, unknown>
 type RemoteMutationEventName = Extract<RemoteEventName, "entries.updated" | "subscriptions.updated">
 
@@ -240,6 +295,9 @@ const completeRemoteMutation = async <T>({
   })
   if (changeSet.reason !== "refresh" || changeSet.feedIds.length > 0) {
     broadcast(event, changeSet)
+    if (hasMainRuntime()) {
+      getMainRuntime().broadcastFeedRefresh(changeSet)
+    }
   }
   return { result, batchId, changeSet }
 }
@@ -277,6 +335,14 @@ const json = (response: ServerResponse, statusCode: number, payload: unknown) =>
   response.setHeader("Content-Type", "application/json; charset=utf-8")
   response.end(JSON.stringify(payload))
 }
+
+const requireRemoteAuth = (response: ServerResponse) => {
+  response.setHeader("WWW-Authenticate", "Bearer")
+  json(response, 401, { error: "REMOTE_AUTH_REQUIRED" })
+}
+
+const parseOptionalInteger = (value: string | null) =>
+  value === null ? undefined : /^-?\d+$/.test(value) ? Number(value) : NaN
 
 const jsonEntryList = (response: ServerResponse, payload: unknown) => {
   const serialized = JSON.stringify(payload)
@@ -319,10 +385,13 @@ const binary = (
   response.end(payload)
 }
 
-const getBaseUrl = (host: string, port: number) => `http://${host}:${port}`
+const getBaseUrl = (host: string, port: number) =>
+  `http://${isIP(host) === 6 ? `[${host}]` : host}:${port}`
+const annotationIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 const readJsonBody = async <T>(
   request: IncomingMessage,
   maxBytes = 2 * 1024 * 1024,
+  emptyBody?: T,
 ): Promise<T> => {
   const chunks: Buffer[] = []
   let receivedBytes = 0
@@ -340,6 +409,7 @@ const readJsonBody = async <T>(
   }
 
   const raw = Buffer.concat(chunks).toString("utf8")
+  if (!raw && emptyBody !== undefined) return emptyBody
   try {
     return JSON.parse(raw) as T
   } catch {
@@ -608,6 +678,18 @@ export const isLocalPeerRequest = (request: IncomingMessage) =>
   isLoopbackPeer(request.socket.remoteAddress) &&
   !FORWARDING_HEADERS.some((header) => request.headers[header] !== undefined)
 
+const isLocalBrowserSafeRequest = (request: IncomingMessage) =>
+  isLocalPeerRequest(request) &&
+  /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(request.headers.host ?? "")
+
+const canUseTranslation = (request: IncomingMessage) => {
+  if (remoteAuthService.isAuthEnabled()) return remoteAuthService.authenticateRequest(request).ok
+  if (!isLocalBrowserSafeRequest(request)) return false
+  const { origin, host } = request.headers
+  if (request.method === "GET" || request.method === "HEAD" || origin === undefined) return true
+  return URL.canParse(origin) && new URL(origin).host.toLowerCase() === (host ?? "").toLowerCase()
+}
+
 export const isPrivateLocalReadingRoute = (pathname: string) =>
   pathname === "/api/rules" ||
   pathname.startsWith("/api/rules/") ||
@@ -641,12 +723,25 @@ const isAuthorizedPerformanceHarnessRequest = (request: IncomingMessage) => {
   )
 }
 
+type SseClient = {
+  response: ServerResponse<IncomingMessage>
+  allowTranslation: boolean
+  sessionId?: string
+}
+
+function getAdvertisedEndpoints(status: RemoteServerStatus): string[] {
+  return status.running
+    ? resolveAdvertisedEndpoints(status.host, status.port, process.env.SUHUI_PUBLIC_URL)
+    : []
+}
+
 const createRequestHandler =
   (
     deps: RemoteServerDependencies,
     getStatus: () => RemoteServerStatus,
-    onSseConnect: (request: IncomingMessage, response: ServerResponse<IncomingMessage>) => void,
-    broadcast: (event: RemoteMutationEventName, changeSet: EntryChangeEventV1) => void,
+    onSseConnect: (request: IncomingMessage, client: SseClient) => void,
+    broadcast: (event: RemoteEventName, payload: RemoteEventPayload) => void,
+    disconnectSession: (sessionId: string) => void,
   ) =>
   async (request: IncomingMessage, response: ServerResponse) => {
     const method = request.method || "GET"
@@ -656,12 +751,6 @@ const createRequestHandler =
       json(response, 200, { ok: true })
       return
     }
-
-    // Notes, highlights, rules and the reading queue used to be loopback-only,
-    // because remote has no authentication and the reader binds to 0.0.0.0.
-    // The owner has opted to reach them from their own phone instead, so every
-    // peer that can reach this server can now read and write them. Restoring
-    // the boundary means gating this on isLocalPeerRequest again.
 
     if (method === "POST" && url.pathname === "/__performance__/refresh-event") {
       if (
@@ -727,8 +816,191 @@ const createRequestHandler =
       }
     }
 
+    if (method === "GET" && url.pathname === "/api/auth/status") {
+      json(response, 200, { data: remoteAuthService.getAuthStatus(request) })
+      return
+    }
+
+    if (method === "POST" && url.pathname === "/api/auth/login") {
+      const payload = await readJsonBody<{ password?: unknown; deviceName?: unknown } | null>(
+        request,
+      )
+      if (typeof payload?.password !== "string" || !payload.password.trim()) {
+        json(response, 400, {
+          error: { code: "INVALID_AUTH_PAYLOAD", message: "password is required" },
+        })
+        return
+      }
+      if (payload.deviceName !== undefined && typeof payload.deviceName !== "string") {
+        json(response, 400, {
+          error: { code: "INVALID_AUTH_PAYLOAD", message: "deviceName must be a string" },
+        })
+        return
+      }
+      const data = remoteAuthService.loginWithPassword({
+        password: payload.password,
+        deviceName: payload.deviceName,
+        clientKey: request.socket.remoteAddress || "unknown",
+      })
+      json(response, 200, { data })
+      return
+    }
+
+    if (method === "POST" && url.pathname === "/api/auth/pair/claim") {
+      const payload = await readJsonBody<{ code?: unknown; deviceName?: unknown } | null>(request)
+      if (typeof payload?.code !== "string" || !payload.code.trim()) {
+        json(response, 400, {
+          error: { code: "INVALID_AUTH_PAYLOAD", message: "code is required" },
+        })
+        return
+      }
+      if (payload.deviceName !== undefined && typeof payload.deviceName !== "string") {
+        json(response, 400, {
+          error: { code: "INVALID_AUTH_PAYLOAD", message: "deviceName must be a string" },
+        })
+        return
+      }
+      const data = remoteAuthService.claimPairingCode({
+        code: payload.code,
+        deviceName: payload.deviceName,
+        clientKey: request.socket.remoteAddress || "unknown",
+      })
+      response.setHeader("Cache-Control", "no-store")
+      json(response, 200, { data })
+      return
+    }
+
+    const isPairPage = method === "GET" && url.pathname === "/pair"
+    if (isPairPage || (method === "POST" && url.pathname === "/api/auth/pair/create")) {
+      if (
+        !isLocalBrowserSafeRequest(request) &&
+        (isPairPage ||
+          !remoteAuthService.isAuthEnabled() ||
+          !remoteAuthService.authenticateRequest(request).ok)
+      ) {
+        json(response, 403, { error: "REMOTE_PAIR_CREATE_FORBIDDEN" })
+        return
+      }
+
+      const payload = isPairPage
+        ? undefined
+        : await readJsonBody<{ publicUrl?: unknown }>(request, undefined, {})
+      if (payload?.publicUrl !== undefined && typeof payload.publicUrl !== "string") {
+        json(response, 400, {
+          error: { code: "INVALID_AUTH_PAYLOAD", message: "publicUrl must be a string" },
+        })
+        return
+      }
+      const status = getStatus() as RunningServerStatus
+      const serverUrl = resolveLanAdvertiseUrl(
+        status.host,
+        status.port,
+        payload?.publicUrl || process.env.SUHUI_PUBLIC_URL,
+      )
+      const { code, expiresAt } = remoteAuthService.issuePairingCode()
+      const pairUri = `suhui://pair?url=${encodeURIComponent(serverUrl)}&code=${encodeURIComponent(code)}`
+      response.setHeader("Cache-Control", "no-store")
+      if (Buffer.byteLength(pairUri, "utf8") > 271) {
+        json(response, 400, {
+          error: {
+            code: "PAIR_URI_TOO_LONG",
+            message: "Pairing URL is too long to encode as a QR code",
+          },
+        })
+        return
+      }
+      if (!isPairPage) {
+        json(response, 200, { data: { code, expiresAt, url: serverUrl, pairUri } })
+        return
+      }
+
+      const address = serverUrl
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+      response.setHeader(
+        "Content-Security-Policy",
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'",
+      )
+      text(
+        response,
+        200,
+        `<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pair with Suhui</title>
+<style>
+  body { margin: 3rem auto; padding: 0 1rem; max-width: 35rem; font: 16px system-ui; text-align: center; }
+  svg { display: block; margin: 1rem auto; max-width: 100%; height: auto; }
+  code { overflow-wrap: anywhere; }
+  button { font: inherit; padding: .5rem 1rem; cursor: pointer; }
+</style>
+<h1>Pair with Suhui iOS</h1>
+<code>${address}</code>
+${renderQrSvg(pairUri)}
+<p id="expiry">Expires in 120s</p>
+<button type="button" id="refresh">Refresh QR code</button>
+<script>
+  const expiry = document.getElementById("expiry");
+  const update = () => {
+    const seconds = Math.ceil((${expiresAt} - Date.now()) / 1000);
+    expiry.textContent = seconds > 0 ? "Expires in " + seconds + "s" : "Code expired";
+  };
+  document.getElementById("refresh").onclick = () => location.reload();
+  update();
+  setInterval(update, 1000);
+</script>
+</html>`,
+        "text/html; charset=utf-8",
+      )
+      return
+    }
+
+    const authResult = remoteAuthService.authenticateRequest(request)
     if (method === "GET" && url.pathname === "/events") {
-      onSseConnect(request, response)
+      const ticket = url.searchParams.get("ticket")
+      const eventAuth =
+        !authResult.ok && ticket !== null ? remoteAuthService.consumeSseTicket(ticket) : authResult
+      if (!eventAuth.ok) {
+        requireRemoteAuth(response)
+        return
+      }
+      onSseConnect(request, {
+        response,
+        allowTranslation: remoteAuthService.isAuthEnabled() ? true : canUseTranslation(request),
+        sessionId: eventAuth.sessionId,
+      })
+      return
+    }
+
+    if ((url.pathname === "/status" || url.pathname.startsWith("/api/")) && !authResult.ok) {
+      requireRemoteAuth(response)
+      return
+    }
+
+    if (method === "POST" && url.pathname === "/api/auth/logout") {
+      const token = remoteAuthService.extractBearerToken(request)
+      const { revoked, sessionId } =
+        token === null ? { revoked: false } : remoteAuthService.logoutByTokenWithSession(token)
+      if (revoked && sessionId) disconnectSession(sessionId)
+      json(response, 200, { ok: true, revoked })
+      return
+    }
+
+    if (method === "POST" && url.pathname === "/api/auth/sse-ticket") {
+      json(response, 200, {
+        data: remoteAuthService.issueSseTicket(authResult.ok ? authResult.sessionId : undefined),
+      })
+      return
+    }
+
+    const entryTranslationRoute = /^\/api\/entries\/[^/]+\/translation$/.test(url.pathname)
+    if (
+      (entryTranslationRoute || url.pathname.startsWith("/api/translation/")) &&
+      !canUseTranslation(request)
+    ) {
+      json(response, 403, { error: "REMOTE_AUTH_REQUIRED_FOR_TRANSLATION" })
       return
     }
 
@@ -741,18 +1013,205 @@ const createRequestHandler =
       await DBManager.waitUntilUsable()
     }
 
+    if (method === "GET" && url.pathname === "/api/search") {
+      const data = await deps.searchEntries({
+        q: url.searchParams.get("q") ?? "",
+        scope: (url.searchParams.get("scope") ?? undefined) as SearchScope | undefined,
+        feedId: url.searchParams.get("feedId") ?? undefined,
+        limit: parseOptionalInteger(url.searchParams.get("limit")),
+        cursor: url.searchParams.get("cursor") ?? undefined,
+      })
+      json(response, 200, { data })
+      return
+    }
+
+    if (method === "GET" && url.pathname === "/api/annotations") {
+      const kind = url.searchParams.get("kind") ?? undefined
+      const limit = parseOptionalInteger(url.searchParams.get("limit"))
+      if (
+        (kind !== undefined && kind !== "note" && kind !== "highlight") ||
+        (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 100))
+      ) {
+        json(response, 400, {
+          error: { code: "INVALID_ANNOTATIONS_QUERY", message: "Invalid annotation kind or limit" },
+        })
+        return
+      }
+      const encodedCursor = url.searchParams.get("cursor")
+      let cursor: AnnotationLibraryCursor | undefined
+      if (encodedCursor !== null) {
+        try {
+          const bytes = Buffer.from(encodedCursor, "base64url")
+          const decoded = JSON.parse(bytes.toString("utf8")) as AnnotationLibraryCursor | null
+          if (
+            bytes.toString("base64url") === encodedCursor &&
+            decoded &&
+            Number.isSafeInteger(decoded.updatedAt) &&
+            typeof decoded.id === "string" &&
+            decoded.id.trim() &&
+            (decoded.kind === "note" || decoded.kind === "highlight")
+          ) {
+            cursor = decoded
+          }
+        } catch {
+          // Invalid cursor encodings and fields share the same response.
+        }
+        if (!cursor) {
+          json(response, 400, {
+            error: { code: "INVALID_ANNOTATIONS_CURSOR", message: "Invalid annotation cursor" },
+          })
+          return
+        }
+      }
+      json(response, 200, { data: await deps.listAnnotationLibrary({ kind, limit, cursor }) })
+      return
+    }
+
+    if (method === "GET" && url.pathname === "/api/sync/delta") {
+      const data = await deps.getSyncDelta({
+        since: parseOptionalInteger(url.searchParams.get("since")),
+        entryLimit: parseOptionalInteger(url.searchParams.get("entryLimit")),
+        entryCursor: url.searchParams.get("entryCursor") ?? undefined,
+      })
+      json(response, 200, { data })
+      return
+    }
+
+    if (method === "POST" && url.pathname === "/api/sync/read-states") {
+      const payload = await readJsonBody<{ entryIds: string[] } | null>(request)
+      if (!Array.isArray(payload?.entryIds)) {
+        throw new RemoteSyncError("SUHUI_INVALID_ENTRY_IDS", "entryIds must be an array")
+      }
+      json(response, 200, { data: await deps.getSyncReadStates(payload.entryIds) })
+      return
+    }
+
+    if (method === "POST" && url.pathname === "/api/sync/batch-content") {
+      const payload = await readJsonBody<
+        Parameters<RemoteServerDependencies["getSyncBatchContent"]>[0] | null
+      >(request)
+      if (payload?.translationLanguage !== undefined && !canUseTranslation(request)) {
+        json(response, 403, { error: "REMOTE_AUTH_REQUIRED_FOR_TRANSLATION" })
+        return
+      }
+      if (!Array.isArray(payload?.entryIds)) {
+        throw new RemoteSyncError("SUHUI_INVALID_ENTRY_IDS", "entryIds must be an array")
+      }
+      const { entryIds, translationLanguage } = payload
+      if (
+        translationLanguage !== undefined &&
+        !ACTION_LANGUAGE_KEYS.includes(translationLanguage)
+      ) {
+        throw new RemoteSyncError(
+          "SUHUI_INVALID_TRANSLATION_LANGUAGE",
+          "translationLanguage is unsupported",
+        )
+      }
+      json(response, 200, {
+        data: await deps.getSyncBatchContent({ entryIds, translationLanguage }),
+      })
+      return
+    }
+
+    if (entryTranslationRoute || url.pathname.startsWith("/api/translation/")) {
+      const { TranslationInputError } = await import("~/application/translation/service")
+      try {
+        if (method === "GET" && url.pathname === "/api/translation/config") {
+          json(response, 200, { data: await deps.getTranslationConfig() })
+          return
+        }
+
+        if (method === "PUT" && url.pathname === "/api/translation/config") {
+          json(response, 200, {
+            data: await deps.setTranslationConfig(await readJsonBody(request)),
+          })
+          return
+        }
+
+        if (method === "POST" && url.pathname === "/api/translation/test") {
+          json(response, 200, { data: await deps.testTranslationConfig() })
+          return
+        }
+
+        if (method === "POST" && url.pathname === "/api/translation/selection") {
+          json(response, 200, { data: await deps.translateSelection(await readJsonBody(request)) })
+          return
+        }
+
+        if (entryTranslationRoute && method === "GET") {
+          const entryId = decodeURIComponent(url.pathname.split("/")[3]!)
+          const language = url.searchParams.get("lang") as SupportedActionLanguage | null
+          const target = url.searchParams.get("target") ?? "content"
+          if (!language) throw new TranslationInputError("lang is required")
+          if (target !== "content" && target !== "readabilityContent") {
+            throw new TranslationInputError("target must be content or readabilityContent")
+          }
+          json(response, 200, {
+            data: await deps.getPersistedTranslation(entryId, language, target),
+          })
+          return
+        }
+
+        if (entryTranslationRoute && method === "POST") {
+          const entryId = decodeURIComponent(url.pathname.split("/")[3]!)
+          const payload = await readJsonBody<Omit<RemoteTranslationInput, "entryId"> | null>(
+            request,
+          )
+          if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+            throw new TranslationInputError("Translation payload must be an object")
+          }
+          const {
+            language,
+            withContent,
+            target = "content",
+            force,
+            retry,
+            batchKey,
+            requestId,
+          } = payload
+          const data = await deps.generateTranslation(
+            {
+              entryId,
+              language,
+              withContent,
+              target,
+              force,
+              retry,
+              batchKey,
+              requestId: requestId === undefined ? randomUUID() : requestId,
+            },
+            (progress) => broadcast("translation.progress", { ...progress }),
+          )
+          json(response, 200, { data })
+          return
+        }
+      } catch (error) {
+        if (!(error instanceof TranslationInputError)) throw error
+        json(response, error.statusCode, { error: { code: error.code, message: error.message } })
+        return
+      }
+    }
+
     if (method === "GET" && url.pathname === "/api/bootstrap") {
       try {
         const bootstrap = await deps.getBootstrap()
+        const endpoints = getAdvertisedEndpoints(getStatus())
         const baseCapabilities =
           bootstrap.capabilities && typeof bootstrap.capabilities === "object"
-            ? bootstrap.capabilities
+            ? (bootstrap.capabilities as Record<string, unknown>)
             : {}
         json(response, 200, {
           data: {
             ...bootstrap,
             capabilities: {
               ...baseCapabilities,
+              ...(endpoints.length > 0 ? { endpoints } : {}),
+              ...(baseCapabilities.translation !== undefined
+                ? {
+                    translation:
+                      Boolean(baseCapabilities.translation) && canUseTranslation(request),
+                  }
+                : {}),
               // Opened to every peer along with the routes themselves.
               privateLocalReading: true,
             },
@@ -766,7 +1225,15 @@ const createRequestHandler =
     }
 
     if (method === "GET" && url.pathname === "/api/capabilities") {
-      json(response, 200, { data: await deps.getCapabilities() })
+      const base = (await deps.getCapabilities()) as Record<string, unknown>
+      const endpoints = getAdvertisedEndpoints(getStatus())
+      json(response, 200, {
+        data: {
+          ...base,
+          ...(endpoints.length > 0 ? { endpoints } : {}),
+          translation: base.translation && canUseTranslation(request),
+        },
+      })
       return
     }
 
@@ -776,8 +1243,11 @@ const createRequestHandler =
     }
 
     if (method === "PATCH" && url.pathname === "/api/settings") {
-      const payload = await readJsonBody<Partial<RemoteSettings>>(request)
+      const payload = await readJsonBody<RemoteSettingsUpdate>(request)
       json(response, 200, { data: await deps.updateSettings(payload) })
+      if (payload.feedReadability !== undefined && hasMainRuntime()) {
+        getMainRuntime().broadcastRemoteEvent?.("settings.updated", {})
+      }
       return
     }
 
@@ -1056,7 +1526,15 @@ const createRequestHandler =
     }
 
     if (method === "POST" && url.pathname === "/api/entries/read") {
-      const payload = await readJsonBody<{ entryIds: string[]; read: boolean }>(request)
+      const payload = await readJsonBody<{ entryIds: string[]; read: boolean } | null>(request)
+      if (
+        !Array.isArray(payload?.entryIds) ||
+        !payload.entryIds.every((id) => typeof id === "string") ||
+        typeof payload.read !== "boolean"
+      ) {
+        json(response, 400, { error: "INVALID_READ_STATUS_PAYLOAD" })
+        return
+      }
       const mutation = await completeRemoteMutation({
         operation: () => deps.updateReadStatus(payload),
         buildChange: () => ({
@@ -1090,6 +1568,30 @@ const createRequestHandler =
         broadcast,
       })
       json(response, 200, { ok: true, batchId: mutation.batchId, changeSet: mutation.changeSet })
+      return
+    }
+
+    if (method === "POST" && /^\/api\/feeds\/[^/]+\/history$/.test(url.pathname)) {
+      const feedId = decodeURIComponent(url.pathname.split("/")[3]!)
+      const data = await deps.loadFeedHistory(feedId)
+      if (data.added > 0) {
+        const changeSet = createEntryChangeEventV1({
+          batchId: randomUUID(),
+          source: "remote",
+          completedAt: Date.now(),
+          reason: "refresh",
+          scope: "feeds",
+          feedIds: [feedId],
+          refreshed: 1,
+          failed: 0,
+          feedId,
+        })
+        broadcast("entries.updated", changeSet)
+        if (hasMainRuntime()) {
+          getMainRuntime().broadcastFeedRefresh(changeSet)
+        }
+      }
+      json(response, 200, { data })
       return
     }
 
@@ -1261,7 +1763,7 @@ const createRequestHandler =
     if (method === "PATCH" && url.pathname.match(/^\/api\/entries\/[^/]+\/tags$/)) {
       const entryId = decodeURIComponent(url.pathname.split("/")[3]!)
       const payload = await readJsonBody<{ add?: string[]; remove?: string[] }>(request)
-      json(response, 200, { data: await deps.updateEntryTags({ entryId, ...payload }) })
+      json(response, 200, { data: await deps.updateEntryTags({ ...payload, entryId }) })
       return
     }
 
@@ -1274,37 +1776,103 @@ const createRequestHandler =
     }
 
     if (method === "POST" && url.pathname === "/api/notes") {
-      json(response, 200, { data: await deps.createNote(await readJsonBody(request)) })
+      const payload =
+        await readJsonBody<Parameters<RemoteServerDependencies["createNote"]>[0]>(request)
+      if (
+        payload?.id !== undefined &&
+        (typeof payload.id !== "string" || !annotationIdPattern.test(payload.id))
+      ) {
+        json(response, 400, { error: "INVALID_ANNOTATION_ID" })
+        return
+      }
+      try {
+        const data = await deps.createNote(payload)
+        broadcast("annotations.updated", { entryId: data.entryId })
+        json(response, 200, { data })
+      } catch (error) {
+        if (error instanceof Error && error.message === "Note ID is already in use") {
+          json(response, 409, { error: { code: "NOTE_CONFLICT", message: error.message } })
+          return
+        }
+        throw error
+      }
       return
     }
 
     if (method === "PATCH" && url.pathname.startsWith("/api/notes/")) {
       const id = decodeURIComponent(url.pathname.replace("/api/notes/", ""))
       const payload = await readJsonBody<{ content: string; expectedUpdatedAt: number }>(request)
-      json(response, 200, { data: await deps.updateNote({ id, ...payload }) })
+      try {
+        const data = await deps.updateNote({ ...payload, id })
+        broadcast("annotations.updated", { entryId: data.entryId })
+        json(response, 200, { data })
+      } catch (error) {
+        if (error instanceof Error) {
+          if (error.message === "Note was changed by another edit") {
+            json(response, 409, { error: { code: "NOTE_CONFLICT", message: error.message } })
+            return
+          }
+          if (error.message === "Note not found") {
+            json(response, 404, { error: { code: "NOTE_NOT_FOUND", message: error.message } })
+            return
+          }
+          if (error.message === "Note content is empty") {
+            json(response, 400, { error: { code: "INVALID_NOTE_CONTENT", message: error.message } })
+            return
+          }
+        }
+        throw error
+      }
       return
     }
 
     if (method === "DELETE" && url.pathname.startsWith("/api/notes/")) {
-      await deps.deleteNote(decodeURIComponent(url.pathname.replace("/api/notes/", "")))
+      const entryId = await deps.deleteNote(
+        decodeURIComponent(url.pathname.replace("/api/notes/", "")),
+      )
+      if (entryId !== undefined) broadcast("annotations.updated", { entryId })
       json(response, 200, { ok: true })
       return
     }
 
     if (method === "POST" && url.pathname === "/api/highlights") {
-      json(response, 200, { data: await deps.createHighlight(await readJsonBody(request)) })
+      const payload =
+        await readJsonBody<Parameters<RemoteServerDependencies["createHighlight"]>[0]>(request)
+      if (
+        payload?.id !== undefined &&
+        (typeof payload.id !== "string" || !annotationIdPattern.test(payload.id))
+      ) {
+        json(response, 400, { error: "INVALID_ANNOTATION_ID" })
+        return
+      }
+      try {
+        const data = await deps.createHighlight(payload)
+        broadcast("annotations.updated", { entryId: data.entryId })
+        json(response, 200, { data })
+      } catch (error) {
+        if (error instanceof Error && error.message === "Highlight ID is already in use") {
+          json(response, 409, { error: { code: "HIGHLIGHT_CONFLICT", message: error.message } })
+          return
+        }
+        throw error
+      }
       return
     }
 
     if (method === "DELETE" && url.pathname.startsWith("/api/highlights/")) {
-      await deps.deleteHighlight(decodeURIComponent(url.pathname.replace("/api/highlights/", "")))
+      const entryId = await deps.deleteHighlight(
+        decodeURIComponent(url.pathname.replace("/api/highlights/", "")),
+      )
+      if (entryId !== undefined) broadcast("annotations.updated", { entryId })
       json(response, 200, { ok: true })
       return
     }
 
     if (method === "POST" && url.pathname.match(/^\/api\/entries\/[^/]+\/highlights\/relocate$/)) {
       const entryId = decodeURIComponent(url.pathname.split("/")[3]!)
-      json(response, 200, { data: await deps.relocateHighlights(entryId) })
+      const data = await deps.relocateHighlights(entryId)
+      broadcast("annotations.updated", { entryId })
+      json(response, 200, { data })
       return
     }
 
@@ -1324,19 +1892,32 @@ const createRequestHandler =
 
     if (method === "PUT" && url.pathname.match(/^\/api\/reading-queue\/[^/]+$/)) {
       const entryId = decodeURIComponent(url.pathname.replace("/api/reading-queue/", ""))
-      json(response, 200, { data: await deps.addToReadingQueue(entryId) })
+      const data = await deps.addToReadingQueue(entryId)
+      broadcast("reading-queue.updated", { entryId })
+      json(response, 200, { data })
       return
     }
 
     if (method === "POST" && url.pathname.match(/^\/api\/reading-queue\/[^/]+\/complete$/)) {
       const entryId = decodeURIComponent(url.pathname.split("/")[3]!)
-      json(response, 200, { data: await deps.completeReadingQueue(entryId) })
+      try {
+        const data = await deps.completeReadingQueue(entryId)
+        broadcast("reading-queue.updated", { entryId })
+        json(response, 200, { data })
+      } catch (error) {
+        if (!(error instanceof Error) || error.message !== "Reading queue item not found")
+          throw error
+        json(response, 404, {
+          error: { code: "READING_QUEUE_ITEM_NOT_FOUND", message: error.message },
+        })
+      }
       return
     }
 
     if (method === "DELETE" && url.pathname.startsWith("/api/reading-queue/")) {
       const entryId = decodeURIComponent(url.pathname.replace("/api/reading-queue/", ""))
       await deps.removeFromReadingQueue(entryId)
+      broadcast("reading-queue.updated", { entryId })
       json(response, 200, { ok: true })
       return
     }
@@ -1346,7 +1927,9 @@ const createRequestHandler =
 
 class RemoteServerManagerStatic {
   private server: ReturnType<typeof createServer> | null = null
-  private sseClients = new Set<ServerResponse<IncomingMessage>>()
+  private startPromise: Promise<StartResult> | undefined
+  private bonjour: ReturnType<typeof startBonjourAdvertiser> | undefined
+  private sseClients = new Set<SseClient>()
   private sseHeartbeats = new Map<ServerResponse<IncomingMessage>, ReturnType<typeof setInterval>>()
   private status: RemoteServerStatus = {
     running: false,
@@ -1357,6 +1940,36 @@ class RemoteServerManagerStatic {
 
   private createDefaultDependencies(): RemoteServerDependencies {
     return {
+      searchEntries: (query) => searchApplicationService.searchEntries(query),
+      listAnnotationLibrary: (query) => annotationApplicationService.listLibrary(query),
+      loadFeedHistory: (feedId) => feedHistoryService.loadMore(feedId),
+      getTranslationConfig: async () =>
+        (
+          await import("~/application/translation/service")
+        ).entryTranslationApplicationService.getConfig(),
+      setTranslationConfig: async (payload) =>
+        (
+          await import("~/application/translation/service")
+        ).entryTranslationApplicationService.setConfig(payload),
+      testTranslationConfig: async () =>
+        (
+          await import("~/application/translation/service")
+        ).entryTranslationApplicationService.testConfig(),
+      translateSelection: async (payload) =>
+        (
+          await import("~/application/translation/service")
+        ).entryTranslationApplicationService.translateText(payload),
+      getPersistedTranslation: async (entryId, language, target) =>
+        (
+          await import("~/application/translation/service")
+        ).entryTranslationApplicationService.getPersistedTranslation(entryId, language, target),
+      generateTranslation: async (payload, onProgress) =>
+        (
+          await import("~/application/translation/service")
+        ).entryTranslationApplicationService.generate(payload, onProgress),
+      getSyncDelta: (query) => remoteSyncApplicationService.getDelta(query),
+      getSyncReadStates: (entryIds) => remoteSyncApplicationService.getReadStates(entryIds),
+      getSyncBatchContent: (payload) => remoteSyncApplicationService.getBatchContent(payload),
       getCapabilities: () => settingsApplicationService.getCapabilities(),
       getSettings: () => settingsApplicationService.getSettings(),
       updateSettings: (payload) => settingsApplicationService.updateSettings(payload),
@@ -1462,16 +2075,26 @@ class RemoteServerManagerStatic {
         dedupApplicationService.splitMember(payload.clusterId, payload.entryId),
       listAnnotations: (entryId) => annotationApplicationService.list(entryId),
       createNote: (payload) =>
-        annotationApplicationService.createNote(payload.entryId, payload.content),
+        annotationApplicationService.createNote(payload.entryId, payload.content, payload.id),
       updateNote: (payload) =>
         annotationApplicationService.updateNote(
           payload.id,
           payload.content,
           payload.expectedUpdatedAt,
         ),
-      deleteNote: (id) => annotationApplicationService.deleteNote(id),
+      deleteNote: (id) =>
+        DBManager.runTrackedOperation(async () => {
+          const note = await EntryAnnotationService.getNote(id)
+          await annotationApplicationService.deleteNote(id)
+          return note?.entryId
+        }),
       createHighlight: (payload) => annotationApplicationService.createHighlight(payload),
-      deleteHighlight: (id) => annotationApplicationService.deleteHighlight(id),
+      deleteHighlight: (id) =>
+        DBManager.runTrackedOperation(async () => {
+          const highlight = await EntryAnnotationService.getHighlight(id)
+          await annotationApplicationService.deleteHighlight(id)
+          return highlight?.entryId
+        }),
       relocateHighlights: (entryId) => annotationApplicationService.relocate(entryId),
       listReadingQueue: (status, limit) => readingQueueApplicationService.list(status, limit),
       addToReadingQueue: (entryId) => readingQueueApplicationService.add(entryId),
@@ -1486,15 +2109,42 @@ class RemoteServerManagerStatic {
 
   private deps: RemoteServerDependencies = this.createDefaultDependencies()
 
-  async start(options?: StartOptions): Promise<StartResult> {
-    if (this.server) {
-      return this.status as RunningServerStatus
-    }
+  start(options?: StartOptions): Promise<StartResult> {
+    if (this.startPromise) return this.startPromise
+    if (this.server) return Promise.resolve(this.status as RunningServerStatus)
+    this.startPromise = this.startListening(options).finally(() => {
+      this.startPromise = undefined
+    })
+    return this.startPromise
+  }
 
+  private async startListening(options?: StartOptions): Promise<StartResult> {
     const host = options?.host || REMOTE_SERVER_DEFAULT_HOST
     const port = options?.port ?? REMOTE_SERVER_DEFAULT_PORT
     this.deps = {
       ...this.createDefaultDependencies(),
+      ...(options?.searchEntries ? { searchEntries: options.searchEntries } : {}),
+      ...(options?.listAnnotationLibrary
+        ? { listAnnotationLibrary: options.listAnnotationLibrary }
+        : {}),
+      ...(options?.loadFeedHistory ? { loadFeedHistory: options.loadFeedHistory } : {}),
+      ...(options?.getTranslationConfig
+        ? { getTranslationConfig: options.getTranslationConfig }
+        : {}),
+      ...(options?.setTranslationConfig
+        ? { setTranslationConfig: options.setTranslationConfig }
+        : {}),
+      ...(options?.testTranslationConfig
+        ? { testTranslationConfig: options.testTranslationConfig }
+        : {}),
+      ...(options?.translateSelection ? { translateSelection: options.translateSelection } : {}),
+      ...(options?.getPersistedTranslation
+        ? { getPersistedTranslation: options.getPersistedTranslation }
+        : {}),
+      ...(options?.generateTranslation ? { generateTranslation: options.generateTranslation } : {}),
+      ...(options?.getSyncDelta ? { getSyncDelta: options.getSyncDelta } : {}),
+      ...(options?.getSyncReadStates ? { getSyncReadStates: options.getSyncReadStates } : {}),
+      ...(options?.getSyncBatchContent ? { getSyncBatchContent: options.getSyncBatchContent } : {}),
       ...(options?.getBootstrap ? { getBootstrap: options.getBootstrap } : {}),
       ...(options?.getCapabilities ? { getCapabilities: options.getCapabilities } : {}),
       ...(options?.getSettings ? { getSettings: options.getSettings } : {}),
@@ -1572,18 +2222,30 @@ class RemoteServerManagerStatic {
       ...(options?.getRemoteAsset ? { getRemoteAsset: options.getRemoteAsset } : {}),
     }
 
-    this.server = createServer((request, response) => {
+    const server = createServer((request, response) => {
       void createRequestHandler(
         this.deps,
         () => this.getStatus(),
-        (incomingRequest, sseResponse) => this.handleSseConnect(incomingRequest, sseResponse),
+        (incomingRequest, client) => this.handleSseConnect(incomingRequest, client),
         (event, changeSet) => this.broadcast(event, changeSet),
+        (sessionId) => {
+          for (const client of this.sseClients) {
+            if (client.sessionId !== sessionId) continue
+            this.cleanupSseClient(client)
+            client.response.end()
+          }
+        },
       )(request, response).catch((error) => {
         if (response.headersSent) {
           response.end()
           return
         }
-        if (error instanceof AgentApplicationError) {
+        if (
+          error instanceof AgentApplicationError ||
+          error instanceof RemoteAuthError ||
+          error instanceof SearchQueryError ||
+          error instanceof RemoteSyncError
+        ) {
           json(response, error.statusCode, {
             error: { code: error.code, message: error.message },
           })
@@ -1595,46 +2257,54 @@ class RemoteServerManagerStatic {
     })
 
     await new Promise<void>((resolve, reject) => {
-      this.server!.once("error", reject)
-      this.server!.listen(port, host, () => {
-        this.server!.off("error", reject)
+      server.once("error", reject)
+      server.listen(port, host, () => {
+        server.off("error", reject)
         resolve()
       })
     })
 
-    const address = this.server.address() as AddressInfo
+    this.server = server
+    const address = server.address() as AddressInfo
     this.status = {
       running: true,
       host,
       port: address.port,
       baseUrl: getBaseUrl(host, address.port),
     }
+    if (!isLoopbackPeer(address.address) && host.toLowerCase() !== "localhost") {
+      this.bonjour = startBonjourAdvertiser({
+        serviceName: "Suhui",
+        port: address.port,
+        authRequired: remoteAuthService.isAuthEnabled(),
+      })
+    }
 
     return this.status
   }
 
   async stop() {
-    if (!this.server) {
-      this.deps = this.createDefaultDependencies()
-      return
-    }
-
+    if (this.startPromise) await this.startPromise.catch(() => undefined)
+    this.bonjour?.stop()
+    this.bonjour = undefined
     const currentServer = this.server
     this.server = null
     for (const client of this.sseClients) {
       this.cleanupSseClient(client)
-      client.end()
+      client.response.end()
     }
 
-    await new Promise<void>((resolve, reject) => {
-      currentServer.close((error) => {
-        if (error) {
-          reject(error)
-          return
-        }
-        resolve()
+    if (currentServer) {
+      await new Promise<void>((resolve, reject) => {
+        currentServer.close((error) => {
+          if (error) {
+            reject(error)
+            return
+          }
+          resolve()
+        })
       })
-    })
+    }
 
     this.status = {
       running: false,
@@ -1643,6 +2313,7 @@ class RemoteServerManagerStatic {
       baseUrl: null,
     }
     this.deps = this.createDefaultDependencies()
+    remoteAuthService.clearVolatileState()
   }
 
   getStatus(): RemoteServerStatus {
@@ -1650,18 +2321,27 @@ class RemoteServerManagerStatic {
   }
 
   broadcast(event: RemoteEventName, payload: RemoteEventPayload = {}) {
+    if (
+      (event === "annotations.updated" || event === "reading-queue.updated") &&
+      hasMainRuntime()
+    ) {
+      getMainRuntime().broadcastRemoteEvent?.(event, payload)
+    }
     for (const client of this.sseClients) {
-      writeSseEvent(client, event, payload)
+      if (event !== "translation.progress" || client.allowTranslation) {
+        writeSseEvent(client.response, event, payload)
+      }
     }
   }
 
-  private handleSseConnect(request: IncomingMessage, response: ServerResponse<IncomingMessage>) {
+  private handleSseConnect(request: IncomingMessage, client: SseClient) {
+    const { response } = client
     response.statusCode = 200
     response.setHeader("Content-Type", "text/event-stream; charset=utf-8")
     response.setHeader("Cache-Control", "no-cache, no-transform")
     response.setHeader("Connection", "keep-alive")
     response.setHeader("X-Accel-Buffering", "no")
-    this.sseClients.add(response)
+    this.sseClients.add(client)
     writeSseEvent(response, "ready", { connected: true })
 
     const heartbeat = setInterval(() => {
@@ -1670,19 +2350,20 @@ class RemoteServerManagerStatic {
     this.sseHeartbeats.set(response, heartbeat)
 
     request.on("close", () => {
-      this.cleanupSseClient(response)
+      this.cleanupSseClient(client)
       response.end()
     })
   }
 
-  private cleanupSseClient(response: ServerResponse<IncomingMessage>) {
+  private cleanupSseClient(client: SseClient) {
+    const { response } = client
     const heartbeat = this.sseHeartbeats.get(response)
     if (heartbeat) {
       clearInterval(heartbeat)
       this.sseHeartbeats.delete(response)
     }
 
-    this.sseClients.delete(response)
+    this.sseClients.delete(client)
   }
 }
 

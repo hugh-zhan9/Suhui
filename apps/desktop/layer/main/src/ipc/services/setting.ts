@@ -55,6 +55,19 @@ export class SettingService extends IpcService {
   }
 
   @IpcMethod()
+  getFeedReadability(_context: IpcContext): Record<string, boolean> {
+    return settingsApplicationService.getFeedReadability()
+  }
+
+  @IpcMethod()
+  setFeedReadability(
+    _context: IpcContext,
+    payload: { feedId: string; enabled: boolean | null },
+  ): void {
+    settingsApplicationService.setFeedReadability(payload.feedId, payload.enabled)
+  }
+
+  @IpcMethod()
   getMinimizeToTray(_context: IpcContext): boolean {
     return getTrayConfig()
   }

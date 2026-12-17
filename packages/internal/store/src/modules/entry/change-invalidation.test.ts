@@ -544,6 +544,41 @@ describe("entry change invalidation coordinator", () => {
     expect(withoutEntry).toMatchObject({ staleCount: 0, refetchCount: 0 })
   })
 
+  it("also invalidates unread-only queries on read changes so remote mark-unread refreshes them", async () => {
+    const unreadWithoutEntry = createQuery({
+      queryKey: entryQueryKey({ kind: "timeline" }, false),
+      data: entryPages({ id: "entry-b", feedId: "feed-a" }),
+      active: true,
+    })
+    const allWithoutEntry = createQuery({
+      queryKey: entryQueryKey({ kind: "feeds", feedIds: ["feed-a"] }),
+      data: entryPages({ id: "entry-b", feedId: "feed-a" }),
+      active: true,
+    })
+    const harness = createHarness([unreadWithoutEntry, allWithoutEntry])
+    harness.invalidateQueries.mockImplementationOnce(async (options) => {
+      const predicate = options.predicate as unknown as (query: FakeQuery) => boolean
+      for (const query of [unreadWithoutEntry, allWithoutEntry]) {
+        if (!predicate(query)) continue
+        query.staleCount++
+        if (query.isActive()) query.refetchCount++
+      }
+    })
+
+    await harness.coordinator.handle(
+      change({
+        batchId: "batch-remote-unread",
+        reason: "read",
+        source: "remote",
+        entryIds: ["entry-a"],
+      }),
+      "ipc",
+    )
+
+    expect(unreadWithoutEntry).toMatchObject({ staleCount: 1, refetchCount: 1 })
+    expect(allWithoutEntry).toMatchObject({ staleCount: 0, refetchCount: 0 })
+  })
+
   it.each(["subscription", "import"] as const)(
     "stales every bounded entry scope for %s and refetches only active queries",
     async (reason) => {

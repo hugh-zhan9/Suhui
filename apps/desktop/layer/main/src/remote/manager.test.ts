@@ -1,5 +1,9 @@
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { createServer, get } from "node:http"
+import type { AddressInfo } from "node:net"
 
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+
+import { remoteAuthService } from "./auth"
 import { isLocalPeerRequest, isLoopbackPeer, isPrivateLocalReadingRoute } from "./manager"
 
 describe("remote local-reading boundary", () => {
@@ -43,7 +47,9 @@ describe("remote local-reading boundary", () => {
 
 const bootstrapProviders = vi.hoisted(() => ({
   getCapabilities: vi.fn().mockReturnValue({ auth: "none" }),
-  getSettings: vi.fn().mockReturnValue({ appearance: "system", rsshubCustomUrl: "" }),
+  getSettings: vi
+    .fn()
+    .mockReturnValue({ appearance: "system", rsshubCustomUrl: "", feedReadability: {} }),
   listCollections: vi.fn().mockResolvedValue([]),
   listSubscriptions: vi.fn().mockResolvedValue([]),
   listUnreadCounts: vi.fn().mockResolvedValue([]),
@@ -51,9 +57,17 @@ const bootstrapProviders = vi.hoisted(() => ({
 
 const localFeedRefreshEvents = vi.hoisted(() => ({
   broadcastLocalFeedRefreshCompleted: vi.fn(),
+  getAllWindows: vi.fn(
+    () =>
+      [] as Array<{ isDestroyed: () => boolean; webContents: { send: ReturnType<typeof vi.fn> } }>,
+  ),
 }))
 
 vi.mock("electron", () => ({
+  BrowserWindow: {
+    getAllWindows: localFeedRefreshEvents.getAllWindows,
+  },
+  nativeTheme: { themeSource: "system" },
   session: {
     defaultSession: {
       resolveProxy: vi.fn(),
@@ -72,11 +86,21 @@ vi.mock("electron-ipc-decorator", () => ({
   IpcService: class {},
 }))
 
+const storeValues = vi.hoisted(() => new Map<string, unknown>())
+
+beforeEach(() => {
+  storeValues.clear()
+})
+
 vi.mock("~/lib/store", () => ({
   store: {
-    get: vi.fn(),
-    set: vi.fn(),
-    delete: vi.fn(),
+    get: vi.fn((key: string) => storeValues.get(key)),
+    set: vi.fn((key: string, value: unknown) => {
+      storeValues.set(key, value)
+    }),
+    delete: vi.fn((key: string) => {
+      storeValues.delete(key)
+    }),
   },
 }))
 
@@ -93,6 +117,8 @@ vi.mock("~/manager/db", () => ({
   DBManager: {
     waitUntilUsable: vi.fn().mockResolvedValue(undefined),
     beginMaintenance: vi.fn(),
+    registerCutoverParticipant: vi.fn(),
+    runTrackedOperation: (fn: () => unknown) => fn(),
     getDB: vi.fn(),
     getDialect: vi.fn(),
   },
@@ -113,6 +139,7 @@ vi.mock("~/manager/refresh-audit-log", () => ({
 }))
 
 vi.mock("~/manager/local-feed-refresh-events", () => ({
+  LOCAL_FEED_REFRESH_COMPLETED_CHANNEL: "local-feed-refresh-completed",
   broadcastLocalFeedRefreshCompleted: localFeedRefreshEvents.broadcastLocalFeedRefreshCompleted,
 }))
 
@@ -184,6 +211,7 @@ vi.mock("~/application/settings/service", () => ({
     updateSettings: vi.fn().mockImplementation((input) => ({
       appearance: input.appearance || "system",
       rsshubCustomUrl: input.rsshubCustomUrl || "",
+      feedReadability: {},
     })),
   },
 }))
@@ -263,6 +291,7 @@ import { encodeEntryCursor } from "~/application/entry/query-cursor"
 import { entryQueryService } from "~/application/entry/query-service"
 import type { EntryListQuery } from "~/application/entry/query-types"
 import { DbService } from "~/ipc/services/db"
+import { SyncService } from "~/ipc/services/sync"
 
 describe("RemoteServerManager", () => {
   const readChunkWithTimeout = async (
@@ -1304,6 +1333,10 @@ describe("RemoteServerManager", () => {
 
   it("updates read status through the injected provider", async () => {
     const updateReadStatus = vi.fn().mockResolvedValue(undefined)
+    const send = vi.fn()
+    localFeedRefreshEvents.getAllWindows.mockReturnValueOnce([
+      { isDestroyed: () => false, webContents: { send } },
+    ])
     const broadcast = vi.spyOn(RemoteServerManager, "broadcast")
     const server = await RemoteServerManager.start({
       host: "127.0.0.1",
@@ -1338,6 +1371,7 @@ describe("RemoteServerManager", () => {
     expect(responsePayload.batchId).toBe(responsePayload.changeSet.batchId)
     expect(broadcast).toHaveBeenCalledTimes(1)
     expect(broadcast).toHaveBeenCalledWith("entries.updated", responsePayload.changeSet)
+    expect(send).toHaveBeenCalledWith("local-feed-refresh-completed", responsePayload.changeSet)
     broadcast.mockRestore()
     expect(updateReadStatus).toHaveBeenCalledWith({
       entryIds: ["entry_1"],
@@ -1347,6 +1381,10 @@ describe("RemoteServerManager", () => {
 
   it("updates entry star state through the injected provider", async () => {
     const updateEntryStar = vi.fn().mockResolvedValue(undefined)
+    const send = vi.fn()
+    localFeedRefreshEvents.getAllWindows.mockReturnValueOnce([
+      { isDestroyed: () => false, webContents: { send } },
+    ])
     const broadcast = vi.spyOn(RemoteServerManager, "broadcast")
     const server = await RemoteServerManager.start({
       host: "127.0.0.1",
@@ -1381,6 +1419,7 @@ describe("RemoteServerManager", () => {
     expect(responsePayload.batchId).toBe(responsePayload.changeSet.batchId)
     expect(broadcast).toHaveBeenCalledTimes(1)
     expect(broadcast).toHaveBeenCalledWith("entries.updated", responsePayload.changeSet)
+    expect(send).toHaveBeenCalledWith("local-feed-refresh-completed", responsePayload.changeSet)
     broadcast.mockRestore()
     expect(updateEntryStar).toHaveBeenCalledWith({
       entryId: "entry_1",
@@ -1712,15 +1751,17 @@ describe("RemoteServerManager", () => {
       feeds: [],
       unread: [],
       collections: [],
-      settings: { appearance: "system", rsshubCustomUrl: "" },
+      settings: { appearance: "system", rsshubCustomUrl: "", feedReadability: {} },
       capabilities: { auth: "none", pdfExport: true },
     }
     const getBootstrap = vi.fn().mockResolvedValue(bootstrap)
     const getCapabilities = vi.fn().mockReturnValue({ auth: "none", pdfExport: true })
-    const getSettings = vi.fn().mockReturnValue({ appearance: "system", rsshubCustomUrl: "" })
-    const updateSettings = vi
-      .fn()
-      .mockReturnValue({ appearance: "dark", rsshubCustomUrl: "https://rsshub.example" })
+    const getSettings = vi.fn().mockReturnValue(bootstrap.settings)
+    const updateSettings = vi.fn().mockReturnValue({
+      appearance: "dark",
+      rsshubCustomUrl: "https://rsshub.example",
+      feedReadability: {},
+    })
     const server = await RemoteServerManager.start({
       host: "127.0.0.1",
       port: 0,
@@ -1751,12 +1792,69 @@ describe("RemoteServerManager", () => {
     })
     expect(response.status).toBe(200)
     await expect(response.json()).resolves.toEqual({
-      data: { appearance: "dark", rsshubCustomUrl: "https://rsshub.example" },
+      data: { appearance: "dark", rsshubCustomUrl: "https://rsshub.example", feedReadability: {} },
     })
     expect(updateSettings).toHaveBeenCalledWith({
       appearance: "dark",
       rsshubCustomUrl: "https://rsshub.example",
     })
+  })
+
+  it("persists feed readability patches and notifies desktop windows", async () => {
+    const { settingsApplicationService } = await vi.importActual<
+      typeof import("~/application/settings/service")
+    >("~/application/settings/service")
+    const send = vi.fn()
+    localFeedRefreshEvents.getAllWindows.mockReturnValue([
+      { isDestroyed: () => false, webContents: { send } },
+    ])
+    try {
+      const server = await RemoteServerManager.start({
+        host: "127.0.0.1",
+        port: 0,
+        getSettings: () => settingsApplicationService.getSettings(),
+        updateSettings: (payload) => settingsApplicationService.updateSettings(payload),
+      })
+      const url = `${server.baseUrl}/api/settings`
+      const patch = async (feedReadability: Record<string, boolean | null> | null) => {
+        const response = await fetch(url, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ feedReadability }),
+        })
+        expect(response.status).toBe(200)
+        return (await response.json()).data.feedReadability
+      }
+
+      await expect(fetch(url).then((res) => res.json())).resolves.toEqual({
+        data: { appearance: "system", rsshubCustomUrl: "", feedReadability: {} },
+      })
+      await expect(patch({ feed_1: true, feed_2: false })).resolves.toEqual({
+        feed_1: true,
+        feed_2: false,
+      })
+      await expect(patch({ feed_2: true, feed_3: false, "": true })).resolves.toEqual({
+        feed_1: true,
+        feed_2: true,
+        feed_3: false,
+      })
+      await expect(patch({ feed_1: null })).resolves.toEqual({ feed_2: true, feed_3: false })
+      await expect(fetch(url).then((res) => res.json())).resolves.toEqual({
+        data: {
+          appearance: "system",
+          rsshubCustomUrl: "",
+          feedReadability: { feed_2: true, feed_3: false },
+        },
+      })
+      await expect(patch(null)).resolves.toEqual({})
+      expect(storeValues.get("feedReadability")).toEqual({})
+      expect(send).toHaveBeenCalledTimes(4)
+      for (const args of send.mock.calls) {
+        expect(args).toEqual(["remote-data-updated", "settings.updated", {}])
+      }
+    } finally {
+      localFeedRefreshEvents.getAllWindows.mockReturnValue([])
+    }
   })
 
   it("assembles one complete bootstrap envelope from the default providers", async () => {
@@ -1782,6 +1880,7 @@ describe("RemoteServerManager", () => {
     bootstrapProviders.getSettings.mockReturnValueOnce({
       appearance: "system",
       rsshubCustomUrl: "",
+      feedReadability: {},
     })
     bootstrapProviders.getCapabilities.mockReturnValueOnce({
       auth: "none",
@@ -1798,7 +1897,7 @@ describe("RemoteServerManager", () => {
         feeds: [{ id: "feed_1", title: "Feed One", url: "" }],
         unread: [{ id: "feed_1", count: 3 }],
         collections: [{ entryId: "entry_1", feedId: "feed_1", view: 1 }],
-        settings: { appearance: "system", rsshubCustomUrl: "" },
+        settings: { appearance: "system", rsshubCustomUrl: "", feedReadability: {} },
         capabilities: { auth: "none", pdfExport: true, privateLocalReading: true },
       },
     })
@@ -1976,5 +2075,698 @@ describe("RemoteServerManager", () => {
     expect(response.status).toBe(422)
     await expect(response.json()).resolves.toEqual({ error: "REMOTE_ENTRY_CONTENT_EMPTY" })
     expect(renderEntryPdf).not.toHaveBeenCalled()
+  })
+})
+
+describe("Phase 2B remote routes", () => {
+  const listen = { host: "127.0.0.1", port: 0 }
+
+  afterEach(async () => {
+    await RemoteServerManager.stop()
+    remoteAuthService.resetVolatileStateForTest()
+    vi.unstubAllEnvs()
+    vi.restoreAllMocks()
+  })
+
+  it("advertises the public URL in capabilities and bootstrap", async () => {
+    vi.stubEnv("SUHUI_PUBLIC_URL", "https://suhui.example.test/")
+    const { baseUrl } = await RemoteServerManager.start(listen)
+    const endpoints = ["https://suhui.example.test"]
+
+    const capabilities = await fetch(baseUrl + "/api/capabilities")
+    expect(capabilities.status).toBe(200)
+    await expect(capabilities.json()).resolves.toMatchObject({ data: { endpoints } })
+
+    const bootstrap = await fetch(baseUrl + "/api/bootstrap")
+    expect(bootstrap.status).toBe(200)
+    await expect(bootstrap.json()).resolves.toMatchObject({
+      data: { capabilities: { endpoints } },
+    })
+  })
+
+  it.each(["collection.add", "collection.remove"])(
+    "broadcasts desktop %s operations",
+    async (opType) => {
+      const broadcast = vi.spyOn(RemoteServerManager, "broadcast")
+      await new SyncService().recordOp({} as any, opType, "collection", "entry")
+      expect(broadcast).toHaveBeenCalledExactlyOnceWith(
+        "entries.updated",
+        expect.objectContaining({
+          reason: "collection",
+          source: "desktop",
+          scope: "all",
+          feedIds: [],
+          entryIds: ["entry"],
+        }),
+      )
+    },
+  )
+
+  it("shares a pending start and can restart after a listen failure", async () => {
+    const blocker = createServer()
+    await new Promise<void>((resolve) => blocker.listen(0, listen.host, resolve))
+    try {
+      const port = (blocker.address() as AddressInfo).port
+      const first = RemoteServerManager.start({ ...listen, port })
+      expect(RemoteServerManager.start(listen)).toBe(first)
+      await expect(first).rejects.toMatchObject({ code: "EADDRINUSE" })
+      expect(RemoteServerManager.getStatus()).toEqual({
+        running: false,
+        host: null,
+        port: null,
+        baseUrl: null,
+      })
+
+      const retry = RemoteServerManager.start({ host: "::1", port: 0 })
+      expect(RemoteServerManager.start(listen)).toBe(retry)
+      const { baseUrl, port: actualPort } = await retry
+      expect(baseUrl).toBe(`http://[::1]:${actualPort}`)
+      expect((await fetch(baseUrl + "/health")).status).toBe(200)
+    } finally {
+      blocker.close()
+    }
+  })
+
+  it("ends only the logged-out session's streams and invalidates its outstanding tickets", async () => {
+    vi.stubEnv("SUHUI_PASSWORD", "test-password")
+    vi.stubEnv("SUHUI_AUTH_TOKEN", "static-test-token")
+    const { baseUrl } = await RemoteServerManager.start(listen)
+    const session = remoteAuthService.loginWithPassword({
+      password: "test-password",
+      clientKey: "session",
+    })
+    const headers = { Authorization: `Bearer ${session.token}` }
+    const issueTicket = async () => {
+      const result = await fetch(baseUrl + "/api/auth/sse-ticket", { method: "POST", headers })
+      expect(result.status).toBe(200)
+      const { data } = await result.json()
+      return data.ticket
+    }
+    const connect = async (path: string, headers?: HeadersInit) => {
+      const res = await fetch(baseUrl + path, { headers, signal: AbortSignal.timeout(2000) })
+      expect(res.status).toBe(200)
+      const reader = res.body!.getReader()
+      expect(new TextDecoder().decode((await reader.read()).value)).toContain("event: ready")
+      return reader
+    }
+    const bearerStream = await connect("/events", headers)
+    const ticketStream = await connect(`/events?ticket=${await issueTicket()}`)
+    const pendingTicket = await issueTicket()
+    const otherStream = await connect("/events", { Authorization: "Bearer static-test-token" })
+
+    const logout = await fetch(baseUrl + "/api/auth/logout", { method: "POST", headers })
+    expect(await logout.json()).toEqual({ ok: true, revoked: true })
+    expect((await bearerStream.read()).done).toBe(true)
+    expect((await ticketStream.read()).done).toBe(true)
+    expect((await fetch(`${baseUrl}/events?ticket=${pendingTicket}`)).status).toBe(401)
+    RemoteServerManager.broadcast("translation.progress", { entryId: "entry" })
+    expect(new TextDecoder().decode((await otherStream.read()).value)).toContain(
+      "event: translation.progress",
+    )
+    await otherStream.cancel()
+  })
+
+  it("clears tickets, pairing codes, and login failures when stopped", async () => {
+    vi.stubEnv("SUHUI_PASSWORD", "test-password")
+    await RemoteServerManager.start(listen)
+    const { ticket } = remoteAuthService.issueSseTicket()
+    const { code } = remoteAuthService.issuePairingCode()
+    const login = { password: "wrong", clientKey: "peer" }
+    for (let i = 0; i < 10; i++) expect(() => remoteAuthService.loginWithPassword(login)).toThrow()
+    expect(() => remoteAuthService.loginWithPassword(login)).toThrow(
+      expect.objectContaining({ statusCode: 429 }),
+    )
+    await RemoteServerManager.stop()
+    expect(remoteAuthService.consumeSseTicket(ticket)).toEqual({ ok: false })
+    expect(() => remoteAuthService.claimPairingCode({ code, clientKey: "peer" })).toThrow()
+    expect(
+      remoteAuthService.loginWithPassword({ ...login, password: "test-password" }).token,
+    ).toMatch(/^shs_/)
+  })
+
+  it("keeps the public routes open and requires credentials for status, APIs, and SSE", async () => {
+    vi.stubEnv("SUHUI_AUTH_TOKEN", "static-test-token")
+    vi.stubEnv("SUHUI_PASSWORD", undefined)
+    const { baseUrl } = await RemoteServerManager.start({
+      ...listen,
+      getRemoteAsset: vi.fn().mockResolvedValue({ content: "asset", contentType: "text/plain" }),
+    })
+    const get = (path: string) => fetch(baseUrl + path)
+    for (const path of [
+      "/status",
+      "/api/bootstrap",
+      "/events",
+      "/api/auth/logout",
+      "/api/auth/sse-ticket",
+    ]) {
+      const response = await fetch(baseUrl + path, {
+        method: path.startsWith("/api/auth/") ? "POST" : "GET",
+      })
+      expect(response.status, path).toBe(401)
+      expect(response.headers.get("WWW-Authenticate"), path).toBe("Bearer")
+      expect(await response.json(), path).toEqual({ error: "REMOTE_AUTH_REQUIRED" })
+    }
+    for (const path of [
+      "/health",
+      "/",
+      "/remote.js",
+      "/assets/main.js",
+      "/__remote_dev__/main.js",
+      "/remote-manifest.webmanifest",
+    ]) {
+      const response = await get(path)
+      expect(response.status, path).toBe(200)
+      await response.text()
+    }
+    expect(await (await get("/api/auth/status")).json()).toEqual({
+      data: { required: true, authenticated: false, passwordLogin: false, staticToken: true },
+    })
+  })
+
+  it("validates password login and limits attempts by socket peer", async () => {
+    vi.stubEnv("SUHUI_PASSWORD", "test-password")
+    const { baseUrl } = await RemoteServerManager.start(listen)
+    const login = (body: unknown, forwardedFor: string) =>
+      fetch(baseUrl + "/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Forwarded-For": forwardedFor },
+        body: JSON.stringify(body),
+      })
+    const malformed = await login({ password: 7 }, "192.0.2.1")
+    expect(malformed.status).toBe(400)
+    expect(await malformed.json()).toEqual({
+      error: { code: "INVALID_AUTH_PAYLOAD", message: "password is required" },
+    })
+    for (let i = 1; i <= 10; i++) {
+      const response = await login({ password: "wrong" }, `192.0.2.${i}`)
+      expect(response.status).toBe(401)
+      expect(await response.json()).toMatchObject({ error: { code: "AUTH_INVALID_CREDENTIALS" } })
+    }
+    const limited = await login({ password: "test-password" }, "192.0.2.11")
+    expect(limited.status).toBe(429)
+    expect(await limited.json()).toMatchObject({ error: { code: "AUTH_RATE_LIMITED" } })
+  })
+
+  it("allows local pairing creation and requires credentials for non-local peers", async () => {
+    vi.stubEnv("SUHUI_AUTH_TOKEN", undefined)
+    vi.stubEnv("SUHUI_PASSWORD", undefined)
+    vi.stubEnv("SUHUI_PUBLIC_URL", "https://suhui.example.test/")
+    const { baseUrl } = await RemoteServerManager.start(listen)
+    const create = (init?: RequestInit) =>
+      fetch(baseUrl + "/api/auth/pair/create", { method: "POST", ...init })
+    const local = await create()
+    expect(local.status).toBe(200)
+    const { data } = await local.json()
+    expect(data).toMatchObject({
+      code: expect.stringMatching(/^shp_[a-f0-9]{48}$/),
+      expiresAt: expect.any(Number),
+      url: "https://suhui.example.test",
+    })
+    expect(new URL(data.pairUri).searchParams.get("code")).toBe(data.code)
+
+    const headers = { "X-Forwarded-For": "192.0.2.1" }
+    const forbidden = await create({ headers })
+    expect(forbidden.status).toBe(403)
+    expect(await forbidden.json()).toEqual({ error: "REMOTE_PAIR_CREATE_FORBIDDEN" })
+
+    vi.stubEnv("SUHUI_AUTH_TOKEN", "static-test-token")
+    expect((await create({ headers })).status).toBe(403)
+    const authenticated = await create({
+      headers: { ...headers, Authorization: "Bearer static-test-token" },
+      body: JSON.stringify({ publicUrl: "https://override.example.test/" }),
+    })
+    expect(authenticated.status).toBe(200)
+    expect(await authenticated.json()).toMatchObject({
+      data: { url: "https://override.example.test" },
+    })
+  })
+
+  it("exchanges a pairing code over HTTP and rejects replay", async () => {
+    vi.stubEnv("SUHUI_AUTH_TOKEN", "static-test-token")
+    const { baseUrl } = await RemoteServerManager.start(listen)
+    const { code } = remoteAuthService.issuePairingCode()
+    const claim = (body: unknown) =>
+      fetch(baseUrl + "/api/auth/pair/claim", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      })
+    expect((await claim({ code: "" })).status).toBe(400)
+    expect((await claim({ code, deviceName: 42 })).status).toBe(400)
+    const response = await claim({ code, deviceName: "iPhone" })
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({
+      data: {
+        token: expect.stringMatching(/^shs_/),
+        sessionId: expect.any(String),
+        expiresAt: expect.any(Number),
+      },
+    })
+    const replay = await claim({ code })
+    expect(replay.status).toBe(401)
+    expect(await replay.json()).toMatchObject({ error: { code: "AUTH_INVALID_PAIRING_CODE" } })
+  })
+
+  it("serves the QR page only to direct local peers", async () => {
+    vi.stubEnv("SUHUI_AUTH_TOKEN", "static-test-token")
+    vi.stubEnv("SUHUI_PUBLIC_URL", "https://suhui.example.test/")
+    const { baseUrl } = await RemoteServerManager.start(listen)
+    const page = await fetch(baseUrl + "/pair")
+    expect(page.status).toBe(200)
+    expect(page.headers.get("content-type")).toContain("text/html")
+    expect(page.headers.get("cache-control")).toBe("no-store")
+    const html = await page.text()
+    expect(html).toContain("<svg ")
+    expect(html).toContain("https://suhui.example.test")
+    expect(html).toContain("Expires in 120s")
+    expect(html).toContain("Refresh QR code")
+
+    const proxied = await fetch(baseUrl + "/pair", {
+      headers: { "X-Forwarded-For": "192.0.2.1", Authorization: "Bearer static-test-token" },
+    })
+    expect(proxied.status).toBe(403)
+    const nonLocalHostStatus = await new Promise((resolve, reject) => {
+      get(baseUrl + "/pair", { headers: { Host: "non-local.example.test" } }, (response) => {
+        response.resume()
+        resolve(response.statusCode)
+      }).on("error", reject)
+    })
+    expect(nonLocalHostStatus).toBe(403)
+  })
+
+  it("returns 400 for oversized pairing QR payloads on both routes", async () => {
+    vi.stubEnv("SUHUI_PUBLIC_URL", `https://example.test/${"界".repeat(48)}`)
+    const { baseUrl } = await RemoteServerManager.start(listen)
+    for (const [path, method] of [
+      ["/pair", "GET"],
+      ["/api/auth/pair/create", "POST"],
+    ]) {
+      const res = await fetch(baseUrl + path, { method })
+      expect(res.status).toBe(400)
+      expect(await res.json()).toEqual({
+        error: {
+          code: "PAIR_URI_TOO_LONG",
+          message: "Pairing URL is too long to encode as a QR code",
+        },
+      })
+    }
+  })
+
+  it("allows translation for direct loopback or authenticated requests", async () => {
+    vi.stubEnv("SUHUI_PASSWORD", undefined)
+    vi.stubEnv("SUHUI_AUTH_TOKEN", undefined)
+    const getTranslationConfig = vi.fn().mockResolvedValue({ provider: "deepl" })
+    const getPersistedTranslation = vi.fn().mockResolvedValue(null)
+    const { baseUrl } = await RemoteServerManager.start({
+      ...listen,
+      getTranslationConfig,
+      getPersistedTranslation,
+    })
+    const headers = { "X-Forwarded-For": "192.0.2.1" }
+    const paths = ["/api/translation/config", "/api/entries/entry/translation?lang=ja"]
+    for (const path of paths) {
+      const proxied = await fetch(baseUrl + path, { headers })
+      expect(proxied.status).toBe(403)
+      expect(await proxied.json()).toEqual({ error: "REMOTE_AUTH_REQUIRED_FOR_TRANSLATION" })
+    }
+    expect(getTranslationConfig).not.toHaveBeenCalled()
+    expect(getPersistedTranslation).not.toHaveBeenCalled()
+
+    expect(await (await fetch(baseUrl + paths[0])).json()).toEqual({ data: { provider: "deepl" } })
+    expect(await (await fetch(baseUrl + paths[1])).json()).toEqual({ data: null })
+    expect(getPersistedTranslation).toHaveBeenCalledWith("entry", "ja", "content")
+
+    vi.stubEnv("SUHUI_AUTH_TOKEN", "static-test-token")
+    const allowed = await fetch(baseUrl + paths[0], {
+      headers: { ...headers, Authorization: "Bearer static-test-token" },
+    })
+    expect(allowed.status).toBe(200)
+    expect(await allowed.json()).toEqual({ data: { provider: "deepl" } })
+  })
+
+  it("applies local Host and Origin checks to translation, sync, capabilities, and events", async () => {
+    vi.stubEnv("SUHUI_PASSWORD", undefined)
+    vi.stubEnv("SUHUI_AUTH_TOKEN", undefined)
+    const getSyncBatchContent = vi.fn().mockResolvedValue({ items: [] })
+    const { baseUrl } = await RemoteServerManager.start({
+      ...listen,
+      getSyncBatchContent,
+      getCapabilities: () => ({ translation: true }),
+      getBootstrap: vi.fn().mockResolvedValue({ capabilities: { translation: true } }),
+    })
+    const headers = { "X-Forwarded-For": "192.0.2.1" }
+    const denied = await new Promise((resolve, reject) => {
+      get(
+        baseUrl + "/api/translation/config",
+        { headers: { Host: "non-local.example.test" } },
+        (res) => {
+          res.resume()
+          resolve(res.statusCode)
+        },
+      ).on("error", reject)
+    })
+    expect(denied).toBe(403)
+
+    const batchContent = (requestHeaders: HeadersInit) =>
+      fetch(baseUrl + "/api/sync/batch-content", {
+        method: "POST",
+        headers: requestHeaders,
+        body: JSON.stringify({ entryIds: ["entry"], translationLanguage: "ja" }),
+      })
+    for (const requestHeaders of [
+      headers,
+      { Origin: "https://different.example" },
+      { Origin: "null" },
+    ]) {
+      const res = await batchContent(requestHeaders)
+      expect(res.status).toBe(403)
+      expect(await res.json()).toEqual({ error: "REMOTE_AUTH_REQUIRED_FOR_TRANSLATION" })
+    }
+    expect(getSyncBatchContent).not.toHaveBeenCalled()
+    expect((await batchContent({ Origin: baseUrl })).status).toBe(200)
+
+    for (const path of ["/api/capabilities", "/api/bootstrap"]) {
+      for (const [translation, requestHeaders] of [
+        [true, {}],
+        [false, headers],
+      ] as const) {
+        const { data } = await (await fetch(baseUrl + path, { headers: requestHeaders })).json()
+        expect((path === "/api/bootstrap" ? data.capabilities : data).translation).toBe(translation)
+      }
+    }
+
+    const decoder = new TextDecoder()
+    for (const [allowed, requestHeaders] of [
+      [false, headers],
+      [true, {}],
+    ] as const) {
+      const res = await fetch(baseUrl + "/events", {
+        headers: requestHeaders,
+        signal: AbortSignal.timeout(2000),
+      })
+      const reader = res.body!.getReader()
+      expect(decoder.decode((await reader.read()).value)).toContain("event: ready")
+      RemoteServerManager.broadcast("translation.progress", {})
+      RemoteServerManager.broadcast("annotations.updated", {})
+      let events = ""
+      while (!events.includes("event: annotations.updated"))
+        events += decoder.decode((await reader.read()).value)
+      expect(events.includes("event: translation.progress")).toBe(allowed)
+      await reader.cancel()
+    }
+  })
+
+  it("routes searches, annotations, feed history, and sync to their injected services", async () => {
+    const searchEntries = vi.fn().mockResolvedValue({ items: [], nextCursor: null })
+    const listAnnotationLibrary = vi.fn().mockResolvedValue({ items: [], nextCursor: null })
+    const history = { added: 2, hasMore: true, status: "more", scannedPages: 1 }
+    const loadFeedHistory = vi
+      .fn()
+      .mockResolvedValueOnce(history)
+      .mockResolvedValue({ ...history, added: 0 })
+    const getSyncDelta = vi.fn().mockResolvedValue({ entries: [] })
+    const getSyncReadStates = vi.fn().mockResolvedValue({ states: {} })
+    const getSyncBatchContent = vi.fn().mockResolvedValue({ items: [] })
+    const broadcast = vi.spyOn(RemoteServerManager, "broadcast")
+    const { baseUrl } = await RemoteServerManager.start({
+      ...listen,
+      searchEntries,
+      listAnnotationLibrary,
+      loadFeedHistory,
+      getSyncDelta,
+      getSyncReadStates,
+      getSyncBatchContent,
+    })
+    const cursor = { updatedAt: 42, id: "annotation", kind: "note" }
+    const encodedCursor = Buffer.from(JSON.stringify(cursor)).toString("base64url")
+    const cases = [
+      [
+        "/api/search?q=hello&scope=title&feedId=feed&limit=7&cursor=opaque",
+        { items: [], nextCursor: null },
+      ],
+      [
+        `/api/annotations?kind=note&limit=5&cursor=${encodedCursor}`,
+        { items: [], nextCursor: null },
+      ],
+      ["/api/sync/delta?since=123&entryLimit=4&entryCursor=opaque", { entries: [] }],
+    ] as const
+    for (const [path, data] of cases) {
+      const response = await fetch(baseUrl + path)
+      expect(response.status).toBe(200)
+      expect(await response.json()).toEqual({ data })
+    }
+    const post = async (path: string, body?: unknown) => {
+      const response = await fetch(baseUrl + path, { method: "POST", body: JSON.stringify(body) })
+      expect(response.status).toBe(200)
+      return response.json()
+    }
+    expect(await post("/api/sync/read-states", { entryIds: ["entry"] })).toEqual({
+      data: { states: {} },
+    })
+    expect(
+      await post("/api/sync/batch-content", { entryIds: ["entry"], translationLanguage: "ja" }),
+    ).toEqual({ data: { items: [] } })
+    expect(await post("/api/feeds/feed/history")).toEqual({ data: history })
+    await post("/api/feeds/feed/history")
+
+    expect(searchEntries).toHaveBeenCalledWith({
+      q: "hello",
+      scope: "title",
+      feedId: "feed",
+      limit: 7,
+      cursor: "opaque",
+    })
+    expect(listAnnotationLibrary).toHaveBeenCalledWith({ kind: "note", limit: 5, cursor })
+    expect(getSyncDelta).toHaveBeenCalledWith({ since: 123, entryLimit: 4, entryCursor: "opaque" })
+    expect(getSyncReadStates).toHaveBeenCalledWith(["entry"])
+    expect(getSyncBatchContent).toHaveBeenCalledWith({
+      entryIds: ["entry"],
+      translationLanguage: "ja",
+    })
+    expect(loadFeedHistory).toHaveBeenCalledWith("feed")
+    expect(broadcast).toHaveBeenCalledExactlyOnceWith(
+      "entries.updated",
+      expect.objectContaining({ feedIds: ["feed"] }),
+    )
+  })
+
+  it("passes translation operations and progress through the HTTP routes", async () => {
+    const translated = {
+      entryId: "entry",
+      language: "ja",
+      title: "題名",
+      description: null,
+      content: null,
+      readabilityContent: null,
+    } as const
+    const progress = {
+      requestId: "req",
+      entryId: "entry",
+      language: "ja",
+      completedBatches: 1,
+      totalBatches: 2,
+      translation: translated,
+    } as const
+    const generateTranslation = vi.fn(
+      async (_input: unknown, onProgress?: (event: typeof progress) => void) => {
+        onProgress?.(progress)
+        return translated
+      },
+    )
+    const setTranslationConfig = vi.fn().mockResolvedValue({ provider: "deepl" })
+    const testTranslationConfig = vi.fn().mockResolvedValue({ translatedText: "test" })
+    const translateSelection = vi.fn().mockResolvedValue({ translatedText: "selection" })
+    const broadcast = vi.spyOn(RemoteServerManager, "broadcast")
+    const { baseUrl } = await RemoteServerManager.start({
+      ...listen,
+      generateTranslation,
+      setTranslationConfig,
+      testTranslationConfig,
+      translateSelection,
+    })
+    const config = {
+      provider: "deepl",
+      deepl: { baseUrl: "" },
+      openAICompatible: { baseUrl: "", model: "" },
+    }
+    const selection = { text: "hello", language: "ja" }
+    const input = {
+      language: "ja",
+      withContent: true,
+      target: "readabilityContent",
+      force: true,
+      batchKey: "body",
+      requestId: "req",
+    }
+    const cases = [
+      ["PUT", "/api/translation/config", config, { provider: "deepl" }],
+      ["POST", "/api/translation/test", undefined, { translatedText: "test" }],
+      ["POST", "/api/translation/selection", selection, { translatedText: "selection" }],
+      ["POST", "/api/entries/entry/translation", input, translated],
+    ] as const
+    for (const [method, path, body, data] of cases) {
+      const response = await fetch(baseUrl + path, { method, body: JSON.stringify(body) })
+      expect(response.status).toBe(200)
+      expect(await response.json()).toEqual({ data })
+    }
+    expect(setTranslationConfig).toHaveBeenCalledWith(config)
+    expect(testTranslationConfig).toHaveBeenCalledOnce()
+    expect(translateSelection).toHaveBeenCalledWith(selection)
+    expect(generateTranslation).toHaveBeenCalledWith(
+      { entryId: "entry", ...input },
+      expect.any(Function),
+    )
+    expect(broadcast).toHaveBeenCalledExactlyOnceWith("translation.progress", progress)
+  })
+
+  it("returns structured 400 errors for invalid business parameters", async () => {
+    const { baseUrl } = await RemoteServerManager.start(listen)
+    const cases = [
+      ["GET", "/api/search?scope=title", undefined, "INVALID_SEARCH_QUERY"],
+      ["GET", "/api/search?q=test&cursor=bad!", undefined, "INVALID_SEARCH_CURSOR"],
+      ["GET", "/api/annotations?limit=101", undefined, "INVALID_ANNOTATIONS_QUERY"],
+      ["GET", "/api/annotations?cursor=bad!", undefined, "INVALID_ANNOTATIONS_CURSOR"],
+      ["GET", "/api/sync/delta?since=1.5", undefined, "SUHUI_INVALID_SINCE"],
+      ["GET", "/api/sync/delta?entryLimit=0", undefined, "SUHUI_INVALID_LIMIT"],
+      ["POST", "/api/sync/read-states", { entryIds: [1] }, "SUHUI_INVALID_ENTRY_IDS"],
+      [
+        "POST",
+        "/api/sync/batch-content",
+        { entryIds: [], translationLanguage: "unsupported" },
+        "SUHUI_INVALID_TRANSLATION_LANGUAGE",
+      ],
+      ["GET", "/api/entries/entry/translation", undefined, "INVALID_TRANSLATION_PAYLOAD"],
+      [
+        "GET",
+        "/api/entries/entry/translation?lang=ja&target=bad",
+        undefined,
+        "INVALID_TRANSLATION_PAYLOAD",
+      ],
+      [
+        "GET",
+        "/api/entries/entry/translation?lang=unsupported",
+        undefined,
+        "INVALID_TRANSLATION_PAYLOAD",
+      ],
+      ["PUT", "/api/translation/config", {}, "INVALID_TRANSLATION_PAYLOAD"],
+      ["POST", "/api/translation/selection", { text: 1 }, "INVALID_TRANSLATION_PAYLOAD"],
+      [
+        "POST",
+        "/api/entries/entry/translation",
+        { language: "ja", withContent: "true" },
+        "INVALID_TRANSLATION_PAYLOAD",
+      ],
+    ] as const
+    for (const [method, path, body, code] of cases) {
+      const response = await fetch(baseUrl + path, { method, body: JSON.stringify(body) })
+      expect(response.status, path).toBe(400)
+      expect(await response.json(), path).toMatchObject({
+        error: { code, message: expect.any(String) },
+      })
+    }
+  })
+
+  it("broadcasts lightweight annotation and reading queue updates after writes", async () => {
+    const item = { entryId: "entry" }
+    const broadcast = vi.spyOn(RemoteServerManager, "broadcast")
+    const send = vi.fn()
+    const sendToDestroyed = vi.fn()
+    localFeedRefreshEvents.getAllWindows.mockReturnValue([
+      { isDestroyed: () => false, webContents: { send } },
+      { isDestroyed: () => true, webContents: { send: sendToDestroyed } },
+    ])
+    const { baseUrl } = await RemoteServerManager.start({
+      ...listen,
+      createNote: vi.fn().mockResolvedValue(item),
+      updateNote: vi.fn().mockResolvedValue(item),
+      deleteNote: vi.fn().mockResolvedValue("entry"),
+      createHighlight: vi.fn().mockResolvedValue(item),
+      deleteHighlight: vi.fn().mockResolvedValue("entry"),
+    })
+    const cases = [
+      ["POST", "/api/notes", item, "annotations.updated"],
+      [
+        "PATCH",
+        "/api/notes/note",
+        { content: "edit", expectedUpdatedAt: 1 },
+        "annotations.updated",
+      ],
+      ["DELETE", "/api/notes/note", undefined, "annotations.updated"],
+      ["POST", "/api/highlights", item, "annotations.updated"],
+      ["DELETE", "/api/highlights/highlight", undefined, "annotations.updated"],
+      ["POST", "/api/entries/entry/highlights/relocate", undefined, "annotations.updated"],
+      ["PUT", "/api/reading-queue/entry", undefined, "reading-queue.updated"],
+      ["POST", "/api/reading-queue/entry/complete", undefined, "reading-queue.updated"],
+      ["DELETE", "/api/reading-queue/entry", undefined, "reading-queue.updated"],
+    ] as const
+    for (const [method, path, body, event] of cases) {
+      broadcast.mockClear()
+      send.mockClear()
+      const response = await fetch(baseUrl + path, { method, body: JSON.stringify(body) })
+      expect(response.status, path).toBe(200)
+      await response.json()
+      expect(broadcast).toHaveBeenCalledExactlyOnceWith(event, item)
+      expect(send).toHaveBeenCalledExactlyOnceWith("remote-data-updated", event, item)
+    }
+    expect(sendToDestroyed).not.toHaveBeenCalled()
+    localFeedRefreshEvents.getAllWindows.mockReturnValue([])
+  })
+
+  it("validates remote mutation inputs and uses the IDs from the URL", async () => {
+    const item = { entryId: "entry" }
+    const createNote = vi.fn().mockResolvedValue(item)
+    const createHighlight = vi.fn().mockResolvedValue(item)
+    const updateNote = vi.fn().mockResolvedValue(item)
+    const updateEntryTags = vi.fn().mockResolvedValue(item)
+    const updateReadStatus = vi.fn()
+    const { baseUrl } = await RemoteServerManager.start({
+      ...listen,
+      createNote,
+      createHighlight,
+      updateNote,
+      updateEntryTags,
+      updateReadStatus,
+      completeReadingQueue: vi.fn().mockRejectedValue(new Error("Reading queue item not found")),
+    })
+    const mutate = (path: string, body?: unknown, method = "POST") =>
+      fetch(baseUrl + path, { method, body: JSON.stringify(body) })
+
+    const id = "0a28e536-be1b-45d7-ab34-936ee4bdaeda"
+    for (const [resource, create] of [
+      ["notes", createNote],
+      ["highlights", createHighlight],
+    ] as const) {
+      expect((await mutate(`/api/${resource}`, { ...item, id: "" })).status).toBe(400)
+      expect((await mutate(`/api/${resource}`, { ...item, id })).status).toBe(200)
+      expect(create).toHaveBeenCalledExactlyOnceWith({ ...item, id })
+    }
+    expect(
+      (
+        await mutate(
+          "/api/notes/note",
+          { id: "other", content: "edit", expectedUpdatedAt: 1 },
+          "PATCH",
+        )
+      ).status,
+    ).toBe(200)
+    expect(updateNote).toHaveBeenCalledWith({ id: "note", content: "edit", expectedUpdatedAt: 1 })
+    expect(
+      (await mutate("/api/entries/entry/tags", { entryId: "other", add: ["tag"] }, "PATCH")).status,
+    ).toBe(200)
+    expect(updateEntryTags).toHaveBeenCalledWith({ entryId: "entry", add: ["tag"] })
+
+    for (const body of [
+      null,
+      { entryIds: [1], read: true },
+      { entryIds: ["entry"], read: "true" },
+    ]) {
+      expect((await mutate("/api/entries/read", body)).status).toBe(400)
+    }
+    expect(updateReadStatus).not.toHaveBeenCalled()
+    const missing = await mutate("/api/reading-queue/entry/complete")
+    expect(missing.status).toBe(404)
+    expect(await missing.json()).toEqual({
+      error: { code: "READING_QUEUE_ITEM_NOT_FOUND", message: "Reading queue item not found" },
+    })
   })
 })

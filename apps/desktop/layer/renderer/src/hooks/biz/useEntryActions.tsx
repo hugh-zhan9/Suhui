@@ -3,6 +3,7 @@ import { FeedViewType, getView } from "@suhui/constants"
 import { IN_ELECTRON } from "@suhui/shared/constants"
 import { useIsEntryStarred } from "@suhui/store/collection/hooks"
 import { isOnboardingEntryUrl } from "@suhui/store/constants/onboarding"
+import { getEntry } from "@suhui/store/entry/getter"
 import { useEntry } from "@suhui/store/entry/hooks"
 import { entrySyncServices } from "@suhui/store/entry/store"
 import type { EntryModel } from "@suhui/store/entry/types"
@@ -16,7 +17,9 @@ import { useShowAITranslation, useShowAITranslationAuto } from "~/atoms/ai-trans
 import { MENU_ITEM_SEPARATOR, MenuItemSeparator, MenuItemText } from "~/atoms/context-menu"
 import {
   getReadabilityStatus,
+  isInReadability,
   ReadabilityStatus,
+  setFeedReadabilityPreference,
   setReadabilityStatus,
   useEntryIsInReadability,
 } from "~/atoms/readability"
@@ -34,27 +37,48 @@ import { useToolbarOrderMap } from "~/modules/customize-toolbar/hooks"
 import { isPDFExportSupportedView } from "./export-as-pdf"
 import { useRouteParams } from "./useRouteParams"
 
-export const enableEntryReadability = async ({ id, url }: { id: string; url: string }) => {
-  const status = getReadabilityStatus()[id]
-  const isTurnOn = status !== ReadabilityStatus.INITIAL && !!status
-  if (isTurnOn) return
-  toggleEntryReadability({ id, url })
+export const enableEntryReadability = async ({
+  id,
+  url,
+  silent = false,
+}: {
+  id: string
+  url: string
+  silent?: boolean
+}) => {
+  if (isInReadability(getReadabilityStatus()[id])) return
+  await toggleEntryReadability({ id, url, silent })
 }
 
-export const toggleEntryReadability = async ({ id, url }: { id: string; url: string }) => {
-  const status = getReadabilityStatus()[id]
-  const isTurnOn = status !== ReadabilityStatus.INITIAL && !!status
+export const toggleEntryReadability = async ({
+  id,
+  url,
+  rememberFeed = false,
+  silent = false,
+}: {
+  id: string
+  url: string
+  rememberFeed?: boolean
+  silent?: boolean
+}) => {
+  const nextTurnOn = !isInReadability(getReadabilityStatus()[id]) && Boolean(url)
+  if (rememberFeed) {
+    const feedId = getEntry(id)?.feedId
+    if (feedId) void setFeedReadabilityPreference(feedId, nextTurnOn)
+  }
 
-  if (!isTurnOn && url) {
+  if (nextTurnOn) {
     setReadabilityStatus({
       [id]: ReadabilityStatus.WAITING,
     })
     try {
       await entrySyncServices.fetchEntryReadabilityContent(id, async () => {
         const res = await ipcServices?.reader.readability({ url, entryId: id })
-        return res?.content
+        if (!res?.content?.trim()) throw new Error("Readability returned no content")
+        return res.content
       })
 
+      if (getReadabilityStatus()[id] !== ReadabilityStatus.WAITING) return
       setReadabilityStatus({
         [id]: ReadabilityStatus.SUCCESS,
       })
@@ -70,6 +94,11 @@ export const toggleEntryReadability = async ({ id, url }: { id: string; url: str
         "[readability]",
         JSON.stringify({ event: "renderer.failed", entryId: id, diagnostic }),
       )
+      if (getReadabilityStatus()[id] !== ReadabilityStatus.WAITING) return
+      if (silent && getEntry(id)?.content?.trim()) {
+        setReadabilityStatus({ [id]: ReadabilityStatus.INITIAL })
+        return
+      }
       toast.error("获取原始内容失败", {
         description: diagnostic ?? "本地阅读处理失败，请查看应用日志。",
       })

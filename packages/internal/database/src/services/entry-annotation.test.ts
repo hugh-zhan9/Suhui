@@ -60,6 +60,50 @@ beforeEach(() => {
 afterEach(() => resetRuntimeDbType())
 afterAll(() => raw.close())
 
+it("updates a live note exactly once for the same version", async () => {
+  note("n1", 10)
+  note("deleted-note", 10, "e1", 11)
+  const updates = await Promise.all([
+    EntryAnnotationService.updateNoteIfUnchanged("n1", "first edit", 10, 11),
+    EntryAnnotationService.updateNoteIfUnchanged("n1", "second edit", 10, 11),
+  ])
+  expect(updates).toEqual([
+    expect.objectContaining({ content: "first edit", updatedAt: 11 }),
+    undefined,
+  ])
+  await expect(
+    EntryAnnotationService.updateNoteIfUnchanged("deleted-note", "edit", 10, 11),
+  ).resolves.toBeUndefined()
+})
+
+it("keeps the first creation for an annotation ID and does not resurrect a deleted ID", async () => {
+  const note = { id: "n1", entryId: "e1", content: "first", createdAt: 10, updatedAt: 10 }
+  await expect(EntryAnnotationService.createNote(note)).resolves.toMatchObject(note)
+  await expect(
+    EntryAnnotationService.createNote({ ...note, content: "retry" }),
+  ).resolves.toBeUndefined()
+  await expect(
+    EntryAnnotationService.createNote({ ...note, entryId: "e2" }),
+  ).resolves.toBeUndefined()
+  raw.exec("update entry_notes set deleted_at = 11 where id = 'n1'")
+  await expect(
+    EntryAnnotationService.createNote({ ...note, deletedAt: null, content: "resurrected" }),
+  ).resolves.toBeUndefined()
+
+  const highlight = {
+    id: "h1",
+    entryId: "e1",
+    source: "rss" as const,
+    quote: "first",
+    createdAt: 10,
+    updatedAt: 10,
+  }
+  await expect(EntryAnnotationService.createHighlight(highlight)).resolves.toMatchObject(highlight)
+  await expect(
+    EntryAnnotationService.createHighlight({ ...highlight, quote: "retry" }),
+  ).resolves.toBeUndefined()
+})
+
 describe("annotation library", () => {
   it("returns an empty terminal page", async () => {
     expect(await EntryAnnotationService.listLibrary()).toEqual({ items: [], nextCursor: null })

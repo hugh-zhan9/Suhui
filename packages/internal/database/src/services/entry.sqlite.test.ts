@@ -53,6 +53,25 @@ afterEach(() => {
 })
 
 describe("EntryService 在真实 SQLite 上", () => {
+  it("preserves read on conflict only when requested", async () => {
+    const updated = {
+      id: "e1",
+      feedId: "f1",
+      guid: "g1",
+      insertedAt: 1,
+      publishedAt: 1,
+      read: true,
+      title: "New title",
+    }
+    const select = raw.prepare("SELECT title, read FROM entries WHERE id = ?")
+    await EntryService.upsertMany([updated, { ...updated, id: "e2" }], { preserveRead: true })
+    expect(select.get("e1")).toMatchObject({ title: "New title", read: null })
+    expect(select.get("e2")).toMatchObject({ read: 1 })
+
+    await EntryService.upsertMany([updated])
+    expect(select.get("e1")).toMatchObject({ read: 1 })
+  })
+
   it("pages search documents without detail payloads or deleted rows", async () => {
     const insert = raw.prepare(
       "insert into entries (id, guid, feed_id, title, content, source_content, inserted_at, published_at) values (?, 'guid', 'f1', 'Search title', 'Search body', 'Large cached detail', 1, 1)",

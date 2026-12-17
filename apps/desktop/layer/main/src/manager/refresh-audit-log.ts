@@ -1,8 +1,9 @@
 import { appendFileSync, mkdirSync } from "node:fs"
 import { dirname } from "node:path"
 
-import { app } from "electron"
 import { join } from "pathe"
+
+import { getMainRuntime } from "../runtime/registry"
 
 type RefreshAuditLevel = "info" | "warn" | "error"
 
@@ -169,7 +170,7 @@ export const buildRefreshAuditEvent = (
     ...extra,
   })
 
-export const getRefreshAuditLogPath = () => join(app.getPath("logs"), "refresh.log")
+export const getRefreshAuditLogPath = () => join(getMainRuntime().getLogsPath(), "refresh.log")
 
 export const appendRefreshAuditLog = (
   event: RefreshAuditEvent,

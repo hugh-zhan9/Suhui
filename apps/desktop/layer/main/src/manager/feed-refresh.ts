@@ -2,13 +2,13 @@ import { EntryService } from "@suhui/database/services/entry"
 import { FeedService } from "@suhui/database/services/feed"
 import { getActiveVisibilityState } from "@suhui/database/services/internal/active-visibility"
 import { and, eq, inArray, isNull } from "drizzle-orm"
-import { session } from "electron"
 
 import { runFeedOperation } from "~/application/feed/operation"
 import { localReadingPipeline } from "~/application/local-reading/pipeline"
 import { store } from "~/lib/store"
 import { DBManager } from "~/manager/db"
 import { drainPendingOps } from "~/manager/sync-applier"
+import { getMainRuntime } from "~/runtime/registry"
 
 import { fetchFeedUrl } from "../ipc/services/feed-fetch"
 import { resolveFeedDocument } from "../ipc/services/feed-source-resolver"
@@ -16,6 +16,7 @@ import {
   defaultPreviewFeedView,
   feedDiscoveryCandidateMaxRedirects,
   feedDiscoveryCandidateTimeoutMs,
+  localFeedRefreshBatchConcurrency,
   localFeedRefreshRequestTimeoutMs,
 } from "../ipc/services/local-feed-refresh"
 import { buildPreviewDiagnostics } from "../ipc/services/preview-feed-diagnostics"
@@ -57,7 +58,7 @@ export class FeedRefreshService {
         requestedUrl: resolvedUrl,
         finalUrl: resolvedUrl,
         redirectChain: [],
-        resolveProxy: (url) => session.defaultSession.resolveProxy(url),
+        resolveProxy: (url) => getMainRuntime().resolveProxy(url),
       })
       console.info("[FeedRefreshService.buildPreviewData] diagnostics", beforeDiagnostics)
     }
@@ -73,7 +74,7 @@ export class FeedRefreshService {
         requestedUrl: resolvedUrl,
         finalUrl: fetchResult.finalUrl,
         redirectChain: fetchResult.redirectChain,
-        resolveProxy: (url) => session.defaultSession.resolveProxy(url),
+        resolveProxy: (url) => getMainRuntime().resolveProxy(url),
       })
       console.info("[FeedRefreshService.buildPreviewData] diagnostics", afterDiagnostics)
     }
@@ -245,7 +246,10 @@ export class FeedRefreshService {
             readabilityUpdatedAt: toTimestampMs(entry.readabilityUpdatedAt),
           }
         })
-        await EntryService.upsertMany(entriesToSave as any, { preserveReadability: true })
+        await EntryService.upsertMany(entriesToSave as any, {
+          preserveReadability: true,
+          preserveRead: true,
+        })
         const newEntryIds = entriesToSave
           .filter((entry) => !existingReuseIndex.readById.has(entry.id))
           .map((entry) => entry.id)
@@ -287,13 +291,22 @@ export class FeedRefreshService {
 
     const targets = feeds.filter((f) => !!f.url)
 
-    // 控制并发，目前简单使用 Promise.all，可以考虑使用限制并发的库或简单循环
-    const results = await Promise.allSettled(targets.map((feed) => this.refreshFeed(feed.id)))
-
-    const refreshResults = results.map((result, index) => ({
-      feedId: targets[index]!.id,
-      ok: result.status === "fulfilled",
-    }))
+    const refreshResults: Array<{ feedId: string; ok: boolean }> = []
+    let cursor = 0
+    const runWorker = async () => {
+      for (let index = cursor++; index < targets.length; index = cursor++) {
+        const feedId = targets[index]!.id
+        try {
+          await this.refreshFeed(feedId)
+          refreshResults[index] = { feedId, ok: true }
+        } catch {
+          refreshResults[index] = { feedId, ok: false }
+        }
+      }
+    }
+    await Promise.all(
+      Array.from({ length: Math.min(localFeedRefreshBatchConcurrency, targets.length) }, runWorker),
+    )
     const successCount = refreshResults.filter((result) => result.ok).length
     const failCount = targets.length - successCount
 

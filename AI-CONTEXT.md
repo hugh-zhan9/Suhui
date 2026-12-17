@@ -1,7 +1,7 @@
 # AI-CONTEXT.md
 
 > 单一事实源（Single Source of Truth）
-> 最后更新时间：2026-09-16（五路并发与译文持久化；批次翻译失败隔离与单批重试；笔记与高亮汇总页；渐进式文章与选区翻译；高亮锚定投影与渲染层对齐；SQLite 支持与 Postgres ↔ SQLite 双向转换；渲染层远端接口清零）
+> 最后更新时间：2026-12-16（独立纯后台服务器模式 `apps/server` 与零 Electron 运行时解耦；单用户鉴权、服务端全文搜索、远程渐进翻译、笔记高亮汇总与离线增量同步 API；原生 SwiftUI iOS App `apps/ios` 及跨进程端到端联调）
 
 ## 上下文委派策略
 
@@ -12,9 +12,12 @@
 
 ### 1) 端与工作区
 
-- 当前仅保留 Desktop：`apps/desktop`
+- Desktop：`apps/desktop`（Electron 桌面端）
+- Server：`apps/server`（`@suhui/server`，纯 Node.js 无界面独立后台服务器，Docker / macOS `launchd` 部署）
+- iOS：`apps/ios`（原生 SwiftUI iOS 17+ App + `SuhuiCore` Swift Package，由 `project.yml` + `xcodegen` 维护 `Suhui.xcodeproj`）
+- CLI：`apps/cli`
 - 已移除：`apps/mobile`、`apps/ssr`
-- `pnpm-workspace.yaml` 为 desktop + packages
+- `pnpm-workspace.yaml` 包含 `apps/cli`、`apps/desktop`、`apps/server`、`packages/**/*`、`apps/desktop/layer/*`
 
 ### 2) 产品目标
 
@@ -111,6 +114,18 @@
   - 远程端已适合“阅读 + 轻量订阅管理”
   - 设置页、导入导出、批量管理与更多 Electron 专属能力映射仍未完成
   - 远程端仍是独立轻量实现，不是桌面 renderer 的完全等价复用层
+
+### 5.1) 独立纯后台服务器模式与原生 iOS 端（2026-12-16 已落地）
+
+- **零 Electron 运行时解耦**：`apps/desktop/layer/main/src/runtime/` 抽象 `MainRuntime`（路径、配置、AES-256-GCM 密钥加密、抓源与翻译 fetch、日志、事件广播、PDF 导出）；核心 `application/*`、`remote/*`、`manager/db.ts`、`manager/feed-refresh.ts`、`manager/sync-applier.ts`、`ipc/services/feed-fetch.ts`、`lib/store.ts`、`logger.ts` 均已零 `electron` 依赖，由 `server-no-electron.test.ts` 与 `apps/server/build.mjs` `forbid-electron` 门禁双重守住。
+- **纯后台服务器（`apps/server`）**：通过 `pnpm build:server` 打包为自包含纯 Node ESM 单文件 `apps/server/dist/index.mjs`（仅 external `better-sqlite3`、`pg`）；默认单文件 SQLite，配置 `DB_CONN` 切 Postgres；内置定时自动刷新、数据目录互斥锁（`.suhui-server.lock`，防止桌面端与后台服务双写同一 SQLite）、`SIGINT`/`SIGTERM` 优雅退出；配套 `Dockerfile.server`、`docker-compose.server.yaml` 与 macOS `launchd` 模板。
+- **单用户鉴权、扫码配对、Bonjour 与全量远程 API（`remote/auth.ts` + `remote/qr.ts` + `remote/bonjour.ts` + `remote/manager.ts`）**：
+  - 同时支持 `SUHUI_PASSWORD`（`POST /api/auth/login` 签发 90 天 `shs_` Bearer 会话，仅持久化 SHA-256 hash，带防爆破限流与 `POST /api/auth/logout`）、`SUHUI_AUTH_TOKEN` 静态 Token、一次性 60s SSE Ticket（`POST /api/auth/sse-ticket`），以及一次性 120s 配对码（`POST /api/auth/pair/create`、`POST /api/auth/pair/claim`、仅限本机回环访问的 `GET /pair` 二维码页与 CLI 终端二维码，支持 `SUHUI_PUBLIC_URL` 与 `--no-qr`）；自动广播局域网 Bonjour/mDNS 服务 `_suhui._tcp`（`SUHUI_BONJOUR=0` 可关闭）；未配置鉴权时保持向后兼容，但翻译路由强制要求鉴权或本机直连。
+  - 新增远程接口：`GET /api/search`（双方言全文搜索）、`GET /api/annotations`（笔记高亮汇总）、`POST /api/feeds/:feedId/history`（历史补全）、`GET/PUT /api/translation/config`、`POST /api/translation/test|selection`、`GET/POST /api/entries/:id/translation`（含 SSE `translation.progress` 逐段推送与 `getPersistedTranslation` 只读恢复）、`GET /api/sync/delta`、`POST /api/sync/read-states`、`POST /api/sync/batch-content`（零 DDL 离线增量同步），并将 `PATCH /api/notes/:id` 乐观锁冲突规范映射为 HTTP `409 NOTE_CONFLICT`。
+- **原生 SwiftUI iOS App（`apps/ios`）**：零第三方 SPM 依赖（iOS 17+，支持 iPhone & iPad，应用图标复用桌面端 `apps/desktop/resources/icon.icns`）。
+  - `apps/ios/SuhuiCore`：Swift Package，含全量 `SuhuiAPIClient`（含 `PairingPayload` 解析与 `claimPairingCode`）、`LocalServerBrowser`（`NWBrowser` 局域网 `_suhui._tcp` 自动发现）、流式 `SSEClient`、`KeychainCredentialsStore`、原生 `SQLite3` 离线库与 Outbox 队列、`ImageDiskCache`、与桌面端同口径的 `HighlightAnchor` 及 `SyncEngine`；配套 `apps/ios/scripts/test-live-server.sh` 真实跨进程联调。
+  - `apps/ios/SuhuiApp`：通过 `apps/ios/project.yml` + `xcodegen` 生成 `Suhui.xcodeproj`；涵盖扫码一键配对（`AVFoundation` + 系统相机 `suhui://pair` 唤起）、局域网服务器自动发现与手动鉴权、订阅分类管理、文章列表手势、定制混合原生阅读器（桌面同款深色清洗、原生编辑菜单划词高亮/划词翻译/记笔记、渐进式双语/仅译文无抖动插入、离线图片 `suhui-image://` 协议加载、图片放大与 Safari 原文）、稍后读队列、笔记高亮汇总、在线/离线双模搜索、离线缓存与翻译配置管理及 `BGAppRefreshTask`。
+- 部署与运行指南见：[docs/server-and-ios-guide.md](docs/server-and-ios-guide.md)。
 
 ### 6) Release 规则（Desktop）
 

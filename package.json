@@ -13,6 +13,7 @@
   },
   "scripts": {
     "build:packages": "turbo run build --filter=\"./packages/**/*\"",
+    "build:server": "pnpm --filter @suhui/server build",
     "build:web": "turbo run Folo#build:web",
     "depcheck": "npx depcheck --quiet",
     "dev:web": "turbo run @suhui/web#dev",
@@ -27,6 +28,7 @@
     "postinstall": "pnpm run build:packages && node scripts/ensure-native-modules.mjs",
     "prepare": "simple-git-hooks && (corepack prepare || true)",
     "reinstall": "rm -rf node_modules && rm -rf apps/**/node_modules && rm -rf packages/**/node_modules && pnpm install",
+    "start:server": "pnpm --filter @suhui/server start",
     "test": "cross-env CI=1 pnpm --recursive run test",
     "typecheck": "turbo typecheck"
   },

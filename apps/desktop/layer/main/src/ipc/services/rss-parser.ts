@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto"
+
 type ParsedItem = {
   title: string
   url: string
@@ -131,11 +133,18 @@ const cleanupTagText = (value: string) => {
 
 const escapeTagName = (name: string) => name.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&")
 
-const findTagText = (xml: string, tagNames: string[]) => {
+const findTagText = (xml: string, tagNames: string[], html = false) => {
   for (const name of tagNames) {
     const escaped = escapeTagName(name)
     const match = xml.match(new RegExp(`<${escaped}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${escaped}>`, "i"))
-    if (match?.[1]) return cleanupTagText(match[1])
+    if (match?.[1]) {
+      const text = cleanupTagText(match[1])
+      // CDATA can already contain renderable HTML with its own escaped text.
+      if (!html || (match[1].includes("<![CDATA[") && /<\/?[a-z][\w:-]*(?=[\s/>])/i.test(text))) {
+        return text
+      }
+      return decodeEntitiesDeep(text)
+    }
   }
   return ""
 }
@@ -183,23 +192,24 @@ const ATOM_TIME_TAGS = ["published", "updated", "dc:date", "date"] as const
 const parseRss = (channelXml: string): ParsedFeed => {
   const title = decodeEntitiesDeep(findTagText(channelXml, ["title"]))
   const description = pickDescription(title, findTagText(channelXml, ["description"]))
-  const siteUrl = findTagText(channelXml, ["link"])
+  const siteUrl = decodeEntities(findTagText(channelXml, ["link"]))
   const imageBlock = findBlocks(channelXml, "image")[0] || ""
   const image = findTagText(imageBlock, ["url"]) || findTagText(channelXml, ["logo"])
 
   const items: ParsedItem[] = findBlocks(channelXml, "item").map((itemXml) => {
-    const itemTitle = findTagText(itemXml, ["title"])
-    const rawDescription = decodeEntitiesDeep(findTagText(itemXml, ["description"]))
+    const itemTitle = decodeEntitiesDeep(findTagText(itemXml, ["title"]))
+    const rawDescription = findTagText(itemXml, ["description"], true)
     const rawContent =
-      decodeEntitiesDeep(findTagText(itemXml, ["content:encoded", "encoded", "content"])) ||
-      rawDescription
+      findTagText(itemXml, ["content:encoded", "encoded", "content"], true) || rawDescription
 
-    const url = findTagText(itemXml, ["link"])
+    const url = decodeEntities(findTagText(itemXml, ["link"]))
     const guid =
       findTagText(itemXml, ["guid", "id"]) ||
       url ||
-      `guid_${Date.now()}_${Math.random().toString(36).slice(2)}`
-    const author = findTagText(itemXml, ["dc:creator", "author", "name"])
+      `hash:${createHash("sha1")
+        .update(JSON.stringify([itemTitle, rawContent]))
+        .digest("hex")}`
+    const author = decodeEntitiesDeep(findTagText(itemXml, ["dc:creator", "author", "name"]))
     const pubDate = findTagText(itemXml, [...RSS_TIME_TAGS])
 
     return {
@@ -223,16 +233,18 @@ const parseAtom = (feedXml: string): ParsedFeed => {
   const image = findTagText(feedXml, ["logo"])
 
   const items: ParsedItem[] = findBlocks(feedXml, "entry").map((entryXml) => {
-    const itemTitle = findTagText(entryXml, ["title"])
-    const rawSummary = decodeEntitiesDeep(findTagText(entryXml, ["summary"]))
-    const rawContent = decodeEntitiesDeep(findTagText(entryXml, ["content"])) || rawSummary
+    const itemTitle = decodeEntitiesDeep(findTagText(entryXml, ["title"]))
+    const rawSummary = findTagText(entryXml, ["summary"], true)
+    const rawContent = findTagText(entryXml, ["content"], true) || rawSummary
     const url = findLinkHref(entryXml, "alternate") || findTagText(entryXml, ["link"])
     const guid =
       findTagText(entryXml, ["id", "guid"]) ||
       url ||
-      `guid_${Date.now()}_${Math.random().toString(36).slice(2)}`
+      `hash:${createHash("sha1")
+        .update(JSON.stringify([itemTitle, rawContent]))
+        .digest("hex")}`
     const authorBlock = findBlocks(entryXml, "author")[0] || ""
-    const author = findTagText(authorBlock || entryXml, ["name", "author"])
+    const author = decodeEntitiesDeep(findTagText(authorBlock || entryXml, ["name", "author"]))
     const pubDate = findTagText(entryXml, [...ATOM_TIME_TAGS])
 
     return {

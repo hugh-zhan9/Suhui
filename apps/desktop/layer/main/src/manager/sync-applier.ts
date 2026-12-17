@@ -6,12 +6,18 @@ import { DBManager } from "./db"
 import { EntryService } from "@suhui/database/services/entry"
 import { SubscriptionService } from "@suhui/database/services/subscription"
 import { CollectionService } from "@suhui/database/services/collection"
-import { appliedSyncOpsTable, pendingSyncOpsTable } from "@suhui/database/schemas/postgres"
+import { appliedSyncOpsTable, pendingSyncOpsTable } from "@suhui/database/schemas/index"
 import type { PostgresDB } from "@suhui/database/types"
 import type { SyncOpApplier } from "./sync-import"
 import type { SyncOp } from "./sync-logger"
-import { WindowManager } from "./window"
-import { callWindowExpose } from "@suhui/shared/bridge"
+
+let notifySettingSync: ((entityId: string, payload: Record<string, unknown>) => void) | undefined
+
+export function configureSettingSyncNotifier(
+  notifier: (entityId: string, payload: Record<string, unknown>) => void,
+) {
+  notifySettingSync = notifier
+}
 
 export class OrphanError extends Error {
   constructor(message: string) {
@@ -20,7 +26,15 @@ export class OrphanError extends Error {
   }
 }
 
-export async function drainPendingOps(): Promise<void> {
+let drainPromise: Promise<void> | undefined
+
+export function drainPendingOps(): Promise<void> {
+  return (drainPromise ??= replayPendingOps().finally(() => {
+    drainPromise = undefined
+  }))
+}
+
+async function replayPendingOps(): Promise<void> {
   const db = DBManager.getDB() as PostgresDB
   const now = Date.now()
 
@@ -194,12 +208,7 @@ export const dbSyncApplier: SyncOpApplier = {
       }
 
       case "setting.update": {
-        if (!op.payload) break
-        const mainWindow = WindowManager.getMainWindow()
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          // Tell renderer to update its Jotai store
-          callWindowExpose(mainWindow).syncSettingUpdate(op.entityId, op.payload)
-        }
+        if (op.payload) notifySettingSync?.(op.entityId, op.payload)
         break
       }
 

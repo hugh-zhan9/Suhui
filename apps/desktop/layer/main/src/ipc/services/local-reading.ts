@@ -11,6 +11,7 @@ import { opmlApplicationService } from "~/application/opml/service"
 import { readingQueueApplicationService } from "~/application/reading-queue/service"
 import { ruleApplicationService } from "~/application/rules/service"
 import { DBManager } from "~/manager/db"
+import { RemoteServerManager } from "~/remote/manager"
 
 export class LocalReadingService extends IpcService {
   static override readonly groupName = "localReading"
@@ -224,7 +225,9 @@ export class LocalReadingService extends IpcService {
   @IpcMethod()
   async createNote(_context: IpcContext, input: { entryId: string; content: string }) {
     await DBManager.waitUntilUsable()
-    return annotationApplicationService.createNote(input.entryId, input.content)
+    const note = await annotationApplicationService.createNote(input.entryId, input.content)
+    RemoteServerManager.broadcast("annotations.updated", { entryId: input.entryId })
+    return note
   }
 
   @IpcMethod()
@@ -233,13 +236,20 @@ export class LocalReadingService extends IpcService {
     input: { id: string; content: string; expectedUpdatedAt: number },
   ) {
     await DBManager.waitUntilUsable()
-    return annotationApplicationService.updateNote(input.id, input.content, input.expectedUpdatedAt)
+    const note = await annotationApplicationService.updateNote(
+      input.id,
+      input.content,
+      input.expectedUpdatedAt,
+    )
+    RemoteServerManager.broadcast("annotations.updated", { entryId: note.entryId })
+    return note
   }
 
   @IpcMethod()
   async deleteNote(_context: IpcContext, id: string) {
     await DBManager.waitUntilUsable()
     await annotationApplicationService.deleteNote(id)
+    RemoteServerManager.broadcast("annotations.updated", {})
   }
 
   @IpcMethod()
@@ -248,19 +258,24 @@ export class LocalReadingService extends IpcService {
     input: Parameters<typeof annotationApplicationService.createHighlight>[0],
   ) {
     await DBManager.waitUntilUsable()
-    return annotationApplicationService.createHighlight(input)
+    const highlight = await annotationApplicationService.createHighlight(input)
+    RemoteServerManager.broadcast("annotations.updated", { entryId: input.entryId })
+    return highlight
   }
 
   @IpcMethod()
   async deleteHighlight(_context: IpcContext, id: string) {
     await DBManager.waitUntilUsable()
     await annotationApplicationService.deleteHighlight(id)
+    RemoteServerManager.broadcast("annotations.updated", {})
   }
 
   @IpcMethod()
   async relocateHighlights(_context: IpcContext, entryId: string) {
     await DBManager.waitUntilUsable()
-    return annotationApplicationService.relocate(entryId)
+    const highlights = await annotationApplicationService.relocate(entryId)
+    RemoteServerManager.broadcast("annotations.updated", { entryId })
+    return highlights
   }
 
   @IpcMethod()
@@ -275,19 +290,24 @@ export class LocalReadingService extends IpcService {
   @IpcMethod()
   async addToReadingQueue(_context: IpcContext, entryId: string) {
     await DBManager.waitUntilUsable()
-    return readingQueueApplicationService.add(entryId)
+    const item = await readingQueueApplicationService.add(entryId)
+    RemoteServerManager.broadcast("reading-queue.updated", { entryId })
+    return item
   }
 
   @IpcMethod()
   async completeReadingQueue(_context: IpcContext, entryId: string) {
     await DBManager.waitUntilUsable()
-    return readingQueueApplicationService.complete(entryId)
+    const item = await readingQueueApplicationService.complete(entryId)
+    RemoteServerManager.broadcast("reading-queue.updated", { entryId })
+    return item
   }
 
   @IpcMethod()
   async removeFromReadingQueue(_context: IpcContext, entryId: string) {
     await DBManager.waitUntilUsable()
     await readingQueueApplicationService.remove(entryId)
+    RemoteServerManager.broadcast("reading-queue.updated", { entryId })
   }
 
   @IpcMethod()

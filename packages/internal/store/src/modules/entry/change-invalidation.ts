@@ -98,7 +98,11 @@ const createRefreshPredicate = (feedIds: string[]): EntryQueryPredicate => {
 
 const createReadPredicate = (entryIds: string[]): EntryQueryPredicate => {
   const changedEntryIds = new Set(entryIds)
-  return (query) => !!getDescriptor(query) && cachedQueryContainsEntry(query, changedEntryIds)
+  return (query) => {
+    const descriptor = getDescriptor(query)
+    if (!descriptor) return false
+    return descriptor.read === false || cachedQueryContainsEntry(query, changedEntryIds)
+  }
 }
 
 const collectionPredicate: EntryQueryPredicate = (query) =>
@@ -163,7 +167,26 @@ const defaultRefreshBootstrap = async () => {
 }
 
 const defaultSettleReadEntries = async (entryIds: string[]) => {
-  const { entryActions } = await import("./store")
+  const [{ getRuntimeEnv }, { entryActions }] = await Promise.all([
+    import("../../remote/env"),
+    import("./store"),
+  ])
+  if (!getRuntimeEnv().isRemote && entryIds.length > 0) {
+    const { EntryService } = await import("@suhui/database/services/entry")
+    const rows = await EntryService.getEntryMany(entryIds)
+    const readIds: string[] = []
+    const unreadIds: string[] = []
+    for (const row of rows) {
+      if (row.read) readIds.push(row.id)
+      else unreadIds.push(row.id)
+    }
+    if (readIds.length > 0) {
+      entryActions.markEntryReadStatusInSession({ entryIds: readIds, read: true })
+    }
+    if (unreadIds.length > 0) {
+      entryActions.markEntryReadStatusInSession({ entryIds: unreadIds, read: false })
+    }
+  }
   entryActions.markReadMutationSettled(entryIds)
 }
 

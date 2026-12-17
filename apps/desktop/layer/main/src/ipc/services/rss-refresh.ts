@@ -105,6 +105,12 @@ export const buildStableLocalEntryId = ({
 
 const normalizeIdentityText = (value?: string | null) => value?.trim() || ""
 
+const normalizeGuidIdentity = (guid?: string | null) => {
+  const normalized = normalizeIdentityText(guid)
+  if (!normalized) return ""
+  return /^https?:\/\//i.test(normalized) ? normalizeEntryUrl(normalized) : normalized
+}
+
 const normalizePublishedAtIdentityPart = (publishedAt?: string | number | Date | null) => {
   if (publishedAt instanceof Date) {
     return publishedAt.getTime() > 0 ? String(publishedAt.getTime()) : ""
@@ -114,6 +120,8 @@ const normalizePublishedAtIdentityPart = (publishedAt?: string | number | Date |
   }
   const normalized = typeof publishedAt === "string" ? publishedAt.trim() : ""
   if (!normalized || normalized === "0") return ""
+  const parsedMs = /^\d+$/.test(normalized) ? Number(normalized) : Date.parse(normalized)
+  if (Number.isFinite(parsedMs) && parsedMs > 0) return String(parsedMs)
   return normalized
 }
 
@@ -125,10 +133,10 @@ export const buildEntryTitlePublishedKey = ({ title, publishedAt }: EntryIdentit
 }
 
 export const buildEntryIdentityKey = ({ guid, url, title, publishedAt }: EntryIdentityLike) => {
-  const normalizedGuid = normalizeIdentityText(guid)
+  const normalizedGuid = normalizeGuidIdentity(guid)
   if (normalizedGuid) return `guid:${normalizedGuid}`
 
-  const normalizedUrl = normalizeIdentityText(url)
+  const normalizedUrl = normalizeEntryUrl(url)
   if (normalizedUrl) return `url:${normalizedUrl}`
 
   return (

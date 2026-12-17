@@ -1,4 +1,4 @@
-import { rmSync } from "node:fs"
+import { mkdirSync, rmSync } from "node:fs"
 
 import { electronApp, optimizer } from "@electron-toolkit/utils"
 import { callWindowExpose } from "@suhui/shared/bridge"
@@ -6,7 +6,7 @@ import { DEV, LEGACY_APP_PROTOCOL } from "@suhui/shared/constants"
 import { env } from "@suhui/shared/env.desktop"
 import { createBuildSafeHeaders } from "@suhui/utils/headers"
 import { parse } from "cookie-es"
-import { app, BrowserWindow, net, protocol, session } from "electron"
+import { app, BrowserWindow, dialog, net, protocol, session } from "electron"
 import { join } from "pathe"
 
 import { appendBootLog } from "~/manager/boot-log"
@@ -14,6 +14,7 @@ import { DBManager } from "~/manager/db"
 import { appendRefreshAuditLog } from "~/manager/refresh-audit-log"
 import { shouldForwardRendererConsoleError } from "~/manager/renderer-console-filter"
 import { SyncManager } from "~/manager/sync"
+import { configureSettingSyncNotifier } from "~/manager/sync-applier"
 import { configureSyncLogger } from "~/manager/sync-logger"
 import { WindowManager } from "~/manager/window"
 import { snapshotBrowserWindow } from "~/manager/window-diagnostics"
@@ -26,6 +27,7 @@ import { store } from "../lib/store"
 import { updateNotificationsToken } from "../lib/user"
 import { logger } from "../logger"
 import { initializeRemoteAccess, shutdownRemoteAccess } from "../remote/lifecycle"
+import { acquireDataDirLock } from "../runtime/data-dir-lock"
 import { cleanupOldRender } from "../updater/hot-updater"
 import { AppManager } from "./app"
 import { logNetworkRequestError } from "./network-error-log"
@@ -122,6 +124,12 @@ export class BootstrapManager {
   public static async start() {
     appendBootLog(bootLogPath, "manager:start")
     configureSyncLogger(() => SyncManager)
+    configureSettingSyncNotifier((entityId, payload) => {
+      const mainWindow = WindowManager.getMainWindow()
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        callWindowExpose(mainWindow).syncSettingUpdate(entityId, payload)
+      }
+    })
 
     const gotTheLock = app.requestSingleInstanceLock()
     if (!gotTheLock) {
@@ -130,6 +138,20 @@ export class BootstrapManager {
       return
     }
     appendBootLog(bootLogPath, "manager:single-instance-ok")
+
+    const dataDir = app.getPath("userData")
+    mkdirSync(dataDir, { recursive: true })
+    const dataDirLock = acquireDataDirLock(dataDir, { mode: "desktop" })
+    if (!dataDirLock.acquired) {
+      const { owner } = dataDirLock
+      const address = owner?.host ? `，地址 ${owner.host}:${owner.port ?? "未知"}` : ""
+      dialog.showErrorBox(
+        "数据目录已被占用",
+        `${dataDir}\n${owner ? `占用进程 ${owner.mode}，PID ${owner.pid}${address}` : "无法识别占用进程"}`,
+      )
+      app.quit()
+      return
+    }
 
     DBManager.registerCutoverParticipant("bootstrap-background-jobs", {
       quiesce: async () => {
@@ -172,10 +194,17 @@ export class BootstrapManager {
     logger.info("[Startup] AppManager.init:done")
     appendBootLog(bootLogPath, "manager:app-init")
 
-    this.registerAppEvents()
+    this.registerAppEvents(dataDirLock.release)
   }
 
-  private static registerAppEvents() {
+  private static registerAppEvents(releaseDataDirLock: () => void) {
+    let quitting = false
+    let quitComplete = false
+    let remoteStarting: Promise<void> | undefined
+    let startupTimer: ReturnType<typeof setTimeout> | undefined
+    let syncTimer: ReturnType<typeof setInterval> | undefined
+    let refreshTimer: ReturnType<typeof setInterval> | undefined
+
     app.on("second-instance", (_, commandLine) => {
       const mainWindow = WindowManager.getMainWindow()
       if (mainWindow) {
@@ -190,6 +219,7 @@ export class BootstrapManager {
     })
 
     app.whenReady().then(async () => {
+      if (quitting) return
       appendBootLog(bootLogPath, "manager:when-ready")
       protocol.handle("app", (request) => {
         try {
@@ -234,6 +264,7 @@ export class BootstrapManager {
       await migrateAuthCookiesToNewApiDomain(session.defaultSession, {
         currentApiURL: env.VITE_API_URL,
       })
+      if (quitting) return
 
       logger.info("[Startup] WindowManager.getMainWindowOrCreate:start")
       const mainWindow = WindowManager.getMainWindowOrCreate()
@@ -243,7 +274,9 @@ export class BootstrapManager {
       )
       appendBootLog(bootLogPath, "manager:window-created")
 
-      await initializeRemoteAccess()
+      remoteStarting = initializeRemoteAccess()
+      await remoteStarting
+      if (quitting) return
 
       app.on("open-url", (_, url) => {
         const activeWindow = WindowManager.getMainWindowOrCreate()
@@ -259,18 +292,18 @@ export class BootstrapManager {
       }
 
       // 延迟 5s 执行首次并设置定时同步以免阻塞启动
-      setTimeout(() => {
+      startupTimer = setTimeout(() => {
         runGitSync("startup").catch((err) => logger.error("[Sync] auto sync on start failed:", err))
         runLocalFeedRefresh("startup").catch((err) =>
           logger.error("[Refresh] auto local refresh on start failed:", err),
         )
-        setInterval(
+        syncTimer = setInterval(
           () => {
             runGitSync("interval").catch((err) => logger.error("[Sync] periodic sync failed:", err))
           },
           10 * 60 * 1000,
         )
-        setInterval(() => {
+        refreshTimer = setInterval(() => {
           runLocalFeedRefresh("interval").catch((err) =>
             logger.error("[Refresh] periodic local refresh failed:", err),
           )
@@ -278,57 +311,55 @@ export class BootstrapManager {
       }, 5000)
     })
 
-    let isSyncingAndQuitting = false
-
     app.on("before-quit", async (e) => {
-      // 拦截关闭，等同步完再真退
-      if (!isSyncingAndQuitting && SyncManager.hasSyncRepo()) {
-        e.preventDefault()
-        isSyncingAndQuitting = true
+      if (quitComplete) return
+      e.preventDefault()
+      if (quitting) return
+      quitting = true
+      clearTimeout(startupTimer)
+      clearInterval(syncTimer)
+      clearInterval(refreshTimer)
 
-        try {
-          await runGitSync("quit")
-          logger.info("[Sync] auto sync on quit complete.")
-        } catch (err) {
-          logger.error("[Sync] auto sync on quit failed:", err)
-        }
-
-        await shutdownRemoteAccess()
-
-        app.quit()
-        return
+      try {
+        if (SyncManager.hasSyncRepo()) await runGitSync("quit")
+      } catch (error) {
+        logger.error("[Sync] auto sync on quit failed:", error)
       }
 
-      const window = WindowManager.getMainWindow()
-      if (!window || window.isDestroyed()) return
-      const bounds = window.getBounds()
-
-      store.set(WindowManager.windowStateStoreKey, {
-        width: bounds.width,
-        height: bounds.height,
-        x: bounds.x,
-        y: bounds.y,
-      })
-      await shutdownRemoteAccess()
-      await session.defaultSession.cookies.flushStore()
-      await cleanupOldRender()
+      try {
+        const window = WindowManager.getMainWindow()
+        if (window && !window.isDestroyed()) {
+          store.set(WindowManager.windowStateStoreKey, window.getBounds())
+        }
+        BrowserWindow.getAllWindows().forEach((window) => window.destroy())
+        await remoteStarting
+        await shutdownRemoteAccess()
+        if (app.isReady()) {
+          await session.defaultSession.cookies.flushStore()
+          await cleanupOldRender()
+        }
+        if (import.meta.env.DEV) {
+          rmSync(join(app.getPath("userData"), "Cache"), { recursive: true, force: true })
+          rmSync(join(app.getPath("userData"), "Code Cache"), { recursive: true, force: true })
+        }
+      } catch (error) {
+        logger.error("[Shutdown] desktop cleanup failed:", error)
+      } finally {
+        await Promise.allSettled([localFeedRefreshRunning, syncRunning])
+        try {
+          await DBManager.close()
+        } catch (error) {
+          logger.error("[Shutdown] database close failed:", error)
+        } finally {
+          releaseDataDirLock()
+          quitComplete = true
+          app.quit()
+        }
+      }
     })
 
     app.on("window-all-closed", () => {
       app.quit()
-    })
-
-    app.on("before-quit", () => {
-      const windows = BrowserWindow.getAllWindows()
-      windows.forEach((window) => window.destroy())
-
-      if (import.meta.env.DEV) {
-        const cacheDir = join(app.getPath("userData"), "Cache")
-        const codeCacheDir = join(app.getPath("userData"), "Code Cache")
-
-        rmSync(cacheDir, { recursive: true, force: true })
-        rmSync(codeCacheDir, { recursive: true, force: true })
-      }
     })
   }
 

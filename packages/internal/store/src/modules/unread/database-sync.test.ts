@@ -1,12 +1,38 @@
+import { EntryService } from "@suhui/database/services/entry"
 import { UnreadService } from "@suhui/database/services/unread"
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { unreadActions, useUnreadStore } from "./store"
+
+import { entryChangeInvalidationCoordinator } from "../entry/change-invalidation"
+import { unreadActions, unreadSyncService, useUnreadStore } from "./store"
 
 afterEach(() => {
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
   useUnreadStore.setState({ data: {} })
 })
 describe("database unread calibration", () => {
+  it.each([true, false])("notifies Electron after persisting bulk read=%s", async (read) => {
+    const patch = vi.spyOn(EntryService, "patchMany").mockResolvedValue()
+    const invoke = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal("window", { electron: { ipcRenderer: { invoke } } })
+    vi.spyOn(UnreadService, "upsertMany").mockResolvedValue()
+    vi.spyOn(UnreadService, "getUnreadAll").mockResolvedValue([])
+    vi.spyOn(entryChangeInvalidationCoordinator, "handle").mockResolvedValue("handled")
+
+    if (read) {
+      await unreadSyncService.markFeedAsRead("feed", { startTime: 10, endTime: 20 })
+    } else {
+      await unreadSyncService.markFeedAsUnread("feed")
+    }
+    expect(patch).toHaveBeenCalledWith({
+      feedIds: ["feed"],
+      entry: { read },
+      time: read ? { startTime: 10, endTime: 20 } : undefined,
+    })
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("db.notifyBulkReadChanged", ["feed"])
+    expect(patch.mock.invocationCallOrder[0]).toBeLessThan(invoke.mock.invocationCallOrder[0]!)
+  })
+
   it("replaces cached counts, including a source becoming fully read or unsubscribed", async () => {
     useUnreadStore.setState({ data: { feed: 99, removed: 80 } })
     vi.spyOn(UnreadService, "getUnreadAll").mockResolvedValue([

@@ -347,6 +347,7 @@ export const useRegisterEntryCommands = () => {
           return toggleEntryReadability({
             id: entryId,
             url: entryUrl,
+            rememberFeed: true,
           })
         },
       },

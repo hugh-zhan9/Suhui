@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto"
 
 import { safeStorage, session } from "electron"
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
+import { store } from "~/lib/store"
 import { logger } from "~/logger"
 
 vi.mock("~/logger", () => ({ logger: { info: vi.fn(), warn: vi.fn() } }))
@@ -66,6 +67,102 @@ vi.mock("@suhui/database/services/entry", () => ({
 }))
 
 import { EntryTranslationApplicationService, entryTranslationApplicationService } from "./service"
+
+describe("persisted translation", () => {
+  const entry = { title: "Title", description: "Summary", content: "<p>First</p><p>Second</p>" }
+  const hash = createHash("sha256")
+    .update(JSON.stringify([entry.title, entry.description, entry.content, null]))
+    .digest("hex")
+  const read = () => entryTranslationApplicationService.getPersistedTranslation("entry", "ja")
+
+  beforeEach(() => {
+    getEntryMany.mockReset().mockResolvedValue([entry])
+    getTranslation.mockReset().mockResolvedValue(undefined)
+    getBatches.mockReset().mockResolvedValue([])
+    translationSessionFetch.mockClear()
+    vi.spyOn(store, "get")
+    vi.stubGlobal("fetch", vi.fn())
+  })
+
+  afterEach(() => {
+    expect(store.get).not.toHaveBeenCalled()
+    expect(translationSessionFetch).not.toHaveBeenCalled()
+    expect(globalThis.fetch).not.toHaveBeenCalled()
+    vi.mocked(store.get).mockRestore()
+    vi.unstubAllGlobals()
+  })
+
+  it("returns a matching full translation and counts all planned body batches", async () => {
+    getTranslation.mockResolvedValue({
+      sourceHash: hash,
+      title: "題名",
+      content: "<p>本文</p>",
+    })
+    await expect(read()).resolves.toEqual({
+      entryId: "entry",
+      language: "ja",
+      complete: true,
+      title: "題名",
+      description: null,
+      content: "<p>本文</p>",
+      readabilityContent: null,
+      completedBatches: 2,
+      totalBatches: 2,
+    })
+    expect(getBatches).not.toHaveBeenCalled()
+    await expect(
+      entryTranslationApplicationService.getPersistedTranslation(
+        "entry",
+        "ja",
+        "readabilityContent",
+      ),
+    ).resolves.toMatchObject({ complete: true, readabilityContent: null, totalBatches: 0 })
+  })
+
+  it("reconstructs saved title and body batches alongside matching cached metadata", async () => {
+    getTranslation.mockResolvedValue({ sourceHash: hash, description: "概要" })
+    getBatches.mockImplementation(async (_id, _language, sourceHash, planVersion) =>
+      sourceHash === hash && planVersion === 1
+        ? [
+            { batchId: "title:1", values: ["題名"] },
+            { batchId: "content:1", values: ["最初"] },
+          ]
+        : [],
+    )
+    const result = await read()
+    expect(result).toMatchObject({
+      entryId: "entry",
+      language: "ja",
+      complete: false,
+      title: "題名",
+      description: "概要",
+      readabilityContent: null,
+      completedBatches: 1,
+      totalBatches: 2,
+    })
+    expect(result?.content).toContain("最初")
+    expect(result?.content).toContain("Second")
+    expect(getBatches).toHaveBeenCalledWith("entry", "ja", hash, 1)
+
+    getEntryMany.mockResolvedValue([{ ...entry, content: "<p>Changed</p>" }])
+    await expect(read()).resolves.toBeNull()
+  })
+
+  it("returns null for an untranslated or missing entry", async () => {
+    await expect(read()).resolves.toBeNull()
+    getEntryMany.mockResolvedValue([])
+    getTranslation.mockClear()
+    await expect(read()).resolves.toBeNull()
+    expect(getTranslation).not.toHaveBeenCalled()
+  })
+
+  it("rejects unsupported languages before reading the entry", async () => {
+    await expect(
+      entryTranslationApplicationService.getPersistedTranslation("entry", "invalid" as never),
+    ).rejects.toThrow("不支持的目标语言")
+    expect(getEntryMany).not.toHaveBeenCalled()
+  })
+})
 
 describe("translation provider configuration", () => {
   beforeEach(() => {
@@ -353,6 +450,7 @@ describe("translation provider configuration", () => {
         entryId: "entry-1",
         language: "zh-CN",
         target: "content",
+        force: false,
       }),
     ).resolves.toMatchObject({ title: "新标题" })
     expect(replaceTranslation).toHaveBeenCalledWith(

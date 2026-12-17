@@ -1,0 +1,29 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "skipLibCheck": true,
+    "noUncheckedIndexedAccess": true,
+    "esModuleInterop": true,
+    "types": ["node", "vite/client", "../../packages/internal/types/global"],
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "paths": {
+      "~/*": ["../desktop/layer/main/src/*"],
+      "@suhui/constants": ["../../packages/internal/constants/src/index.ts"],
+      "@suhui/constants/*": ["../../packages/internal/constants/src/*"],
+      "@suhui/database/*": ["../../packages/internal/database/src/*"],
+      "@suhui/models": ["../../packages/internal/models/src/index.ts"],
+      "@suhui/models/*": ["../../packages/internal/models/src/*"],
+      "@suhui/readability": ["../../packages/readability/src/index.ts"],
+      "@suhui/shared": ["../../packages/internal/shared/src/index.ts"],
+      "@suhui/shared/*": ["../../packages/internal/shared/src/*"],
+      "@suhui/types/*": ["../../packages/internal/types/*"],
+      "@suhui/utils": ["../../packages/internal/utils/src/index.ts"],
+      "@suhui/utils/*": ["../../packages/internal/utils/src/*"]
+    }
+  },
+  "include": ["src/**/*.ts", "vitest.config.ts"]
+}

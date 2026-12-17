@@ -72,6 +72,13 @@ describe("buildEntryTitlePublishedKey", () => {
     expect(
       buildEntryTitlePublishedKey({
         title: "同一篇文章",
+        publishedAt: new Date(1730000000000).toISOString(),
+      }),
+    ).toBe("tp:同一篇文章|1730000000000")
+
+    expect(
+      buildEntryTitlePublishedKey({
+        title: "同一篇文章",
         publishedAt: 0,
       }),
     ).toBeNull()
@@ -79,6 +86,29 @@ describe("buildEntryTitlePublishedKey", () => {
 })
 
 describe("resolveExistingEntryIdForRefresh", () => {
+  it("URL 形式的 guid 仅差末尾斜杠或 hash 时，应复用既有条目并保留已读状态", () => {
+    const reuseIndex = buildExistingEntryReuseIndex([
+      {
+        id: "entry_with_slash",
+        guid: "https://www.echovic.com/blog/when-code-is-no-longer-the-bottleneck/",
+        url: "https://www.echovic.com/blog/when-code-is-no-longer-the-bottleneck/",
+        title: "当代码不再是瓶颈",
+        publishedAt: 1787788800000,
+        insertedAt: 10,
+        read: true,
+      },
+    ])
+
+    expect(
+      resolveExistingEntryIdForRefresh(reuseIndex, {
+        guid: "https://www.echovic.com/blog/when-code-is-no-longer-the-bottleneck",
+        url: "https://www.echovic.com/blog/when-code-is-no-longer-the-bottleneck#top",
+        title: "&#x5f53;&#x4ee3;&#x7801;&#x4e0d;&#x518d;&#x662f;&#x74f6;&#x9888;",
+        publishedAt: 1787788800000,
+      }),
+    ).toBe("entry_with_slash")
+    expect(reuseIndex.readById.get("entry_with_slash")).toBe(true)
+  })
   it("guid/url 改变但标题与发布时间相同时，复用较新的既有条目", () => {
     const reuseIndex = buildExistingEntryReuseIndex([
       {

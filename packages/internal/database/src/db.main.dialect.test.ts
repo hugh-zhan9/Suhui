@@ -103,4 +103,20 @@ describe("sqlite 分支的裸 SQL 与事务", () => {
 
     expect(raw.prepare("select count(*) c from t").get()).toMatchObject({ c: 0 })
   })
+
+  it("runs a queued transaction after the current one rolls back", async () => {
+    const raw = setup()
+    const first = runInMainTransaction(async () => {
+      raw.exec("insert into t (id, title) values (1, 'rolled back')")
+      await Promise.resolve()
+      throw new Error("rollback first")
+    })
+    const second = runInMainTransaction(() => {
+      raw.exec("insert into t (id, title) values (1, 'committed')")
+    })
+
+    await expect(first).rejects.toThrow("rollback first")
+    await expect(second).resolves.toBeUndefined()
+    expect(raw.prepare("select title from t").get()).toMatchObject({ title: "committed" })
+  })
 })

@@ -106,6 +106,44 @@ class EntryAnnotationServiceStatic {
     })
   }
 
+  async updateNoteIfUnchanged(
+    id: string,
+    content: string,
+    expectedUpdatedAt: number,
+    nextUpdatedAt: number,
+  ) {
+    const [updated] = await db
+      .update(entryNotesTable)
+      .set({ content, updatedAt: nextUpdatedAt })
+      .where(
+        and(
+          eq(entryNotesTable.id, id),
+          eq(entryNotesTable.updatedAt, expectedUpdatedAt),
+          isNull(entryNotesTable.deletedAt),
+        ),
+      )
+      .returning()
+    return updated
+  }
+
+  async createNote(note: EntryNoteSchema) {
+    const [created] = await db
+      .insert(entryNotesTable)
+      .values(note)
+      .onConflictDoNothing({ target: entryNotesTable.id })
+      .returning()
+    return created
+  }
+
+  async createHighlight(highlight: EntryHighlightSchema) {
+    const [created] = await db
+      .insert(entryHighlightsTable)
+      .values(highlight)
+      .onConflictDoNothing({ target: entryHighlightsTable.id })
+      .returning()
+    return created
+  }
+
   async upsertNote(note: EntryNoteSchema) {
     await db
       .insert(entryNotesTable)

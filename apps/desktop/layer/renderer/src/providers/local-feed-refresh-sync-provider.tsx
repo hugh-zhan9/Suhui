@@ -1,12 +1,16 @@
 import type { EntryChangeEventV1 } from "@suhui/shared/entry-change"
+import { queryClient } from "@suhui/store/context"
 import { useEffect, useRef } from "react"
 
+import { hydrateFeedReadability } from "~/atoms/readability"
 import { syncLocalFeedRefreshCompleted } from "~/lib/local-feed-refresh-sync"
+import { refreshEntryAnnotations } from "~/modules/entry-content/hooks/useEntryAnnotations"
 
 export const LocalFeedRefreshSyncProvider = () => {
   const syncQueueRef = useRef(Promise.resolve())
 
   useEffect(() => {
+    void hydrateFeedReadability()
     const ipc = window.electron?.ipcRenderer
     if (!ipc) return
 
@@ -27,9 +31,23 @@ export const LocalFeedRefreshSyncProvider = () => {
           })
       },
     )
+    const disposeRemote = ipc.on(
+      "remote-data-updated",
+      (_event, event: string, payload?: { entryId?: string }) => {
+        if (event === "annotations.updated") {
+          if (payload?.entryId) void refreshEntryAnnotations(payload.entryId)
+          void queryClient().invalidateQueries({ queryKey: ["annotation-library"] })
+        } else if (event === "reading-queue.updated") {
+          window.dispatchEvent(new CustomEvent("suhui:reading-queue-updated"))
+        } else if (event === "settings.updated") {
+          void hydrateFeedReadability()
+        }
+      },
+    )
 
     return () => {
       dispose()
+      disposeRemote()
     }
   }, [])
 

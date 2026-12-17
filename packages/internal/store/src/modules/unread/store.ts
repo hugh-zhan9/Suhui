@@ -155,6 +155,10 @@ class UnreadSyncService {
         entry: { read },
         time,
       })
+      const ipc = typeof window === "undefined" ? undefined : (window as any).electron?.ipcRenderer
+      if (ipc) {
+        await Promise.resolve(ipc.invoke("db.notifyBulkReadChanged", ids)).catch(() => undefined)
+      }
     })
 
     ids.forEach((id) => {

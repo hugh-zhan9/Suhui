@@ -10,12 +10,12 @@ import {
   migrateMainDB,
 } from "@suhui/database/db.main"
 import { setRuntimeDbType } from "@suhui/database/schemas/runtime"
-import { app, dialog } from "electron"
 import { join } from "pathe"
 
 import { store, StoreKey } from "../lib/store"
 import { sleep } from "../lib/utils"
 import { logger } from "../logger"
+import { getMainRuntime } from "../runtime/registry"
 import type { DbConfigOverride, DbType, EffectiveDbConfig } from "./db-config"
 import {
   buildPgConfigFromResolved,
@@ -29,7 +29,8 @@ import { ensureSqliteDatabaseDirectory } from "./sqlite-bootstrap"
 
 /** SQLite 默认落在 userData 下，与 .env / db.json 同一目录（见 plan 的 D2）。 */
 const defaultSqliteFileName = "suhui.db"
-const resolveDefaultSqlitePath = () => join(app.getPath("userData"), defaultSqliteFileName)
+const resolveDefaultSqlitePath = () =>
+  join(getMainRuntime().getUserDataPath(), defaultSqliteFileName)
 
 const dbInitRetryDelayMs = 2000
 const dbInitMaxAttempts = 30
@@ -172,7 +173,7 @@ export class DBManager {
 
     const message = initError instanceof Error ? initError.message : String(initError)
     if (!this.backgroundMode) {
-      dialog.showErrorBox("数据库初始化失败", message)
+      getMainRuntime().showErrorBox("数据库初始化失败", message)
     }
     throw new Error(`DB_INIT_FAILED: ${message}`)
   }
@@ -201,6 +202,20 @@ export class DBManager {
 
   public static isReady() {
     return this.ready
+  }
+
+  public static async close() {
+    await Promise.allSettled([this.initPromise, this.switchPromise, this.maintenancePromise])
+    await this.waitForTrackedOperations()
+    try {
+      const handles = getActiveMainDBHandles()
+      if (handles) await closeMainDBHandles(handles)
+    } finally {
+      this.ready = false
+      this.activeConfig = null
+      this.initPromise = null
+      this.lastError = null
+    }
   }
 
   public static async waitUntilReady() {

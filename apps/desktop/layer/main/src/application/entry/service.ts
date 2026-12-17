@@ -30,7 +30,10 @@ export class EntryApplicationService {
     const content = parsed?.content
     if (!content) return null
 
-    await EntryService.patchMany({ entry: { readabilityContent: content }, entryIds: [entryId] })
+    await EntryService.patchMany({
+      entry: { readabilityContent: content, readabilityUpdatedAt: Date.now() },
+      entryIds: [entryId],
+    })
     return content
   }
 

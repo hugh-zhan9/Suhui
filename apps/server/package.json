@@ -1,0 +1,26 @@
+{
+  "name": "@suhui/server",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "suhui-server": "./dist/index.mjs"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "start": "node dist/index.mjs",
+    "dev": "tsx src/cli.ts",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@suhui/constants": "workspace:*",
+    "@suhui/database": "workspace:*",
+    "@suhui/models": "workspace:*",
+    "@suhui/readability": "workspace:*",
+    "@suhui/shared": "workspace:*",
+    "@suhui/utils": "workspace:*",
+    "better-sqlite3": "13.0.3",
+    "dotenv": "16.6.1",
+    "pg": "8.16.3"
+  }
+}

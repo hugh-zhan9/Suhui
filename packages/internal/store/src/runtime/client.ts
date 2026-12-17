@@ -15,7 +15,10 @@ import type {
 import type { FeedModel } from "../modules/feed/types"
 import type { SubscriptionForm, SubscriptionModel } from "../modules/subscription/types"
 import { getRuntimeEnv } from "../remote/env"
-import type { RemoteBootstrapPayload, RemoteSettings } from "../remote/bootstrap"
+import type {
+  RemoteBootstrapPayload,
+  RemoteSettings as RemoteBootstrapSettings,
+} from "../remote/bootstrap"
 import {
   parseRemoteBootstrapPayload,
   transformCollectionsFromApi,
@@ -45,6 +48,11 @@ type SubscriptionDeleteTargets = {
   feedIds?: string[]
   listIds?: string[]
   inboxIds?: string[]
+}
+
+type RemoteSettings = RemoteBootstrapSettings & { feedReadability: Record<string, boolean> }
+type RemoteSettingsUpdate = Partial<RemoteBootstrapSettings> & {
+  feedReadability?: Record<string, boolean | null> | null
 }
 
 const getIpc = (): IpcRendererLike | null => {
@@ -675,7 +683,7 @@ export const runtimeClient = {
       return data
     },
 
-    async update(payload: Partial<RemoteSettings>): Promise<RemoteSettings> {
+    async update(payload: RemoteSettingsUpdate): Promise<RemoteSettings> {
       const { data } = await jsonRequest<{ data: RemoteSettings }>("/api/settings", {
         method: "PATCH",
         body: JSON.stringify(payload),

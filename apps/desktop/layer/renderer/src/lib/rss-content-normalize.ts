@@ -9,7 +9,7 @@ const decodeNumericEntities = (value: string) =>
       return codePoint > 0x10ffff ? _ : String.fromCodePoint(codePoint)
     })
 
-const decodeEntities = (value: string) =>
+export const decodeRssHtmlEntities = (value: string) =>
   decodeNumericEntities(
     value
       .replaceAll("&nbsp;", " ")
@@ -23,7 +23,7 @@ const decodeEntities = (value: string) =>
 const decodeEntitiesDeep = (value: string, maxDepth = 4) => {
   let current = value || ""
   for (let index = 0; index < maxDepth; index += 1) {
-    const next = decodeEntities(current)
+    const next = decodeRssHtmlEntities(current)
     if (next === current) break
     current = next
   }

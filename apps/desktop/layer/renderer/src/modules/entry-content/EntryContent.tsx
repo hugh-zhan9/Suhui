@@ -231,7 +231,7 @@ const EntryContentImpl: Component<EntryContentProps> = ({
               onContextMenu={stopPropagation}
               className={"relative w-full min-w-0 pb-10 pt-12"}
             >
-              <ApplyEntryActions entryId={entryId} key={entryId} />
+              <ApplyEntryActions entryId={entryId} isContentPending={isPending} key={entryId} />
 
               {!content && !isInReadabilityMode ? (
                 <div className="center mt-16 min-w-0">
@@ -248,7 +248,7 @@ const EntryContentImpl: Component<EntryContentProps> = ({
                       </pre>
                     </div>
                   ) : (
-                    <EntryNoContent id={entryId} url={entry.url ?? ""} />
+                    <EntryNoContent />
                   )}
                 </div>
               ) : (

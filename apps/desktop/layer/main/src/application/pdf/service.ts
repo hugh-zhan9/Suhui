@@ -1,4 +1,4 @@
-import { BrowserWindow } from "electron"
+import { getMainRuntime } from "~/runtime/registry"
 
 export type EntryPdfInput = {
   title?: string
@@ -67,32 +67,9 @@ export class PdfApplicationService {
       throw new Error("Entry content is required for PDF export")
     }
 
-    const printWindow = new BrowserWindow({
-      show: false,
-      width: 1200,
-      height: 1600,
-      webPreferences: {
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-      },
-    })
-
-    try {
-      const printHtml = this.buildEntryPrintHtml(input)
-      await printWindow.loadURL(`data:text/html;charset=UTF-8,${encodeURIComponent(printHtml)}`)
-      await printWindow.webContents.executeJavaScript(
-        "document.fonts ? document.fonts.ready.then(() => true) : Promise.resolve(true)",
-      )
-      return await printWindow.webContents.printToPDF({
-        preferCSSPageSize: true,
-        printBackground: true,
-      })
-    } finally {
-      if (!printWindow.isDestroyed()) {
-        printWindow.destroy()
-      }
-    }
+    const runtime = getMainRuntime()
+    if (!runtime.renderHtmlToPdf) throw new Error("PDF export is unavailable in this runtime")
+    return runtime.renderHtmlToPdf(this.buildEntryPrintHtml(input))
   }
 }
 
