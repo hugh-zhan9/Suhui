@@ -78,8 +78,13 @@ describe("translation diagnostics", () => {
         totalBatches: 3,
       }
       const error = new DOMException("secret-provider-body", "TimeoutError")
-      const response = new Response("{}")
-      vi.spyOn(response, "json").mockRejectedValue(error)
+      const response = new Response(
+        new ReadableStream({
+          pull() {
+            return Promise.reject(error)
+          },
+        }),
+      )
       const fetchImpl = headersReceived
         ? vi.fn().mockResolvedValue(response)
         : vi.fn().mockRejectedValue(error)

@@ -42,6 +42,28 @@ const endpoint = (baseUrl: string, suffix: string) => {
   return normalized.endsWith(suffix) ? normalized : `${normalized}${suffix}`
 }
 
+const v1FallbackEndpoint = (baseUrl: string, suffix: string) => {
+  const normalized = baseUrl.trim().replace(/\/+$/, "")
+  if (!normalized) return undefined
+  try {
+    const parsed = new URL(normalized)
+    if (parsed.pathname !== "" && parsed.pathname !== "/") return undefined
+  } catch {
+    return undefined
+  }
+  return `${normalized}/v1${suffix}`
+}
+
+const HTML_RESPONSE_ERROR =
+  "在线 AI 返回了网页内容（text/html），请检查 Base URL 是否缺少 /v1（例如 https://example.com/v1）或路径配置有误"
+
+const isHtmlContentType = (contentType: string) =>
+  contentType.includes("text/html") || contentType.includes("application/xhtml+xml")
+
+const looksLikeHtml = (text: string) => /^<(?:!doctype\s+html|html\b)/i.test(text.trimStart())
+
+const looksLikeSse = (text: string) => /(?:^|\r?\n)\s*data:/m.test(text)
+
 const redactProviderError = (value: string, apiKey: string) => {
   let sanitized = value.replace(/\s+/g, " ").trim()
   if (apiKey) sanitized = sanitized.split(apiKey).join("[REDACTED]")
@@ -175,9 +197,25 @@ type CompletionState = "complete" | "incomplete" | "unknown"
 const REASONING_FALLBACK_ORDER: readonly ReasoningEffort[] = ["none", "minimal", "low", "omit"]
 const MAX_REASONING_CACHE_ENTRIES = 64
 const reasoningModeCache = new Map<string, ReasoningEffort>()
+const resolvedEndpointCache = new Map<string, string>()
 
 export const resetReasoningModeCacheForTest = () => {
   reasoningModeCache.clear()
+  resolvedEndpointCache.clear()
+}
+
+const endpointCacheKey = (
+  config: TranslationProviderRuntimeConfig,
+  apiProtocol: "chat-completions" | "responses",
+) => `${config.baseUrl.trim().replace(/\/+$/, "")}|${apiProtocol}`
+
+const setCachedResolvedEndpoint = (key: string, url: string) => {
+  resolvedEndpointCache.delete(key)
+  resolvedEndpointCache.set(key, url)
+  if (resolvedEndpointCache.size > MAX_REASONING_CACHE_ENTRIES) {
+    const oldest = resolvedEndpointCache.keys().next().value
+    if (oldest !== undefined) resolvedEndpointCache.delete(oldest)
+  }
 }
 
 const reasoningCacheKey = (
@@ -310,17 +348,16 @@ const parseOpenAIStreamResponse = async (
   let refused = false
   let doneSeen = false
 
-  for await (const rawData of readSseDataEvents(response)) {
-    const trimmed = rawData.trim()
-    if (!trimmed) continue
+  const processDataItem = (trimmed: string): boolean => {
+    if (!trimmed) return false
     if (trimmed === "[DONE]") {
       doneSeen = true
-      break
+      return true
     }
     let payload: Record<string, unknown>
     try {
       const parsed = JSON.parse(trimmed) as unknown
-      if (!parsed || typeof parsed !== "object") continue
+      if (!parsed || typeof parsed !== "object") return false
       payload = parsed as Record<string, unknown>
     } catch {
       throw new TranslationJsonError("response_body")
@@ -347,7 +384,7 @@ const parseOpenAIStreamResponse = async (
           finalResponse = payload.response as OpenAIResponseBody
         }
       }
-      continue
+      return false
     }
 
     if (payload.error) throw formatStreamProviderError(payload, apiKey)
@@ -368,6 +405,29 @@ const parseOpenAIStreamResponse = async (
     }
     if (typeof choice?.finish_reason === "string" && choice.finish_reason) {
       finishReason = choice.finish_reason
+    }
+    return false
+  }
+
+  for await (const rawData of readSseDataEvents(response)) {
+    const trimmed = rawData.trim()
+    if (!trimmed) continue
+    try {
+      if (processDataItem(trimmed)) break
+    } catch (error) {
+      // Tolerate proxies that emit consecutive `data:` lines without blank-line separators.
+      if (error instanceof TranslationJsonError && trimmed.includes("\n")) {
+        let stop = false
+        for (const line of trimmed.split(/\r?\n/)) {
+          if (processDataItem(line.trim())) {
+            stop = true
+            break
+          }
+        }
+        if (stop) break
+        continue
+      }
+      throw error
     }
   }
 
@@ -429,11 +489,24 @@ const parseOpenAIJsonResponse = async (
   response: Response,
   useResponses: boolean,
   expectedCount: number,
+  apiKey: string,
 ): Promise<{ content: string; completionState: CompletionState }> => {
-  const body = (await response.json().catch((error: unknown) => {
-    if (error instanceof SyntaxError) throw new TranslationJsonError("response_body")
+  const rawText = await response.text()
+  if (looksLikeHtml(rawText)) {
+    throw new Error(HTML_RESPONSE_ERROR)
+  }
+  let body: OpenAIResponseBody
+  try {
+    body = JSON.parse(rawText) as OpenAIResponseBody
+  } catch (error: unknown) {
+    if (error instanceof SyntaxError) {
+      if (looksLikeSse(rawText)) {
+        return parseOpenAIStreamResponse(new Response(rawText), useResponses, expectedCount, apiKey)
+      }
+      throw new TranslationJsonError("response_body")
+    }
     throw error
-  })) as OpenAIResponseBody
+  }
   const refused = useResponses
     ? hasResponsesRefusal(body)
     : body.choices?.[0]?.finish_reason === "content_filter" ||
@@ -497,7 +570,12 @@ export const translateWithOpenAICompatible = async (
   })
   const apiProtocol = config.apiProtocol === "responses" ? "responses" : "chat-completions"
   const useResponses = apiProtocol === "responses"
-  const url = endpoint(config.baseUrl, useResponses ? "/responses" : "/chat/completions")
+  const suffix = useResponses ? "/responses" : "/chat/completions"
+  const directUrl = endpoint(config.baseUrl, suffix)
+  const v1Url = v1FallbackEndpoint(config.baseUrl, suffix)
+  const epKey = endpointCacheKey(config, apiProtocol)
+  let targetUrl = resolvedEndpointCache.get(epKey) ?? directUrl
+  let triedV1Fallback = !v1Url || targetUrl === v1Url
   const cacheKey = reasoningCacheKey(config, apiProtocol)
   const preferredMode = reasoningModeCache.get(cacheKey) ?? "none"
   const startIndex = REASONING_FALLBACK_ORDER.indexOf(preferredMode)
@@ -509,7 +587,7 @@ export const translateWithOpenAICompatible = async (
   for (let index = 0; index < modes.length; index += 1) {
     const mode = modes[index]!
     activeMode = mode
-    const candidate = await fetchImpl(url, {
+    const candidate = await fetchImpl(targetUrl, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${config.apiKey}`,
@@ -538,10 +616,39 @@ export const translateWithOpenAICompatible = async (
       ),
       signal,
     })
+    const candidateContentType = candidate.headers.get("content-type")?.toLowerCase() ?? ""
+    const isHtml = isHtmlContentType(candidateContentType)
+    if (
+      !triedV1Fallback &&
+      v1Url &&
+      ((candidate.ok && isHtml) || candidate.status === 404 || candidate.status === 405)
+    ) {
+      await candidate.body?.cancel().catch(() => {})
+      targetUrl = v1Url
+      triedV1Fallback = true
+      index -= 1
+      continue
+    }
     if (candidate.ok) {
+      if (isHtml) {
+        await candidate.body?.cancel().catch(() => {})
+        throw new Error(HTML_RESPONSE_ERROR)
+      }
+      if (targetUrl === v1Url && v1Url) {
+        setCachedResolvedEndpoint(epKey, v1Url)
+      }
       response = candidate
       setCachedReasoningMode(cacheKey, activeMode)
       break
+    }
+    if (
+      targetUrl === v1Url &&
+      v1Url &&
+      !isHtml &&
+      candidate.status !== 404 &&
+      candidate.status !== 405
+    ) {
+      setCachedResolvedEndpoint(epKey, v1Url)
     }
     const err = await providerError("在线 AI", candidate, config.apiKey)
     const hasNext = index + 1 < modes.length
@@ -555,7 +662,7 @@ export const translateWithOpenAICompatible = async (
   const contentType = response.headers.get("content-type")?.toLowerCase() ?? ""
   const { content, completionState } = contentType.includes("text/event-stream")
     ? await parseOpenAIStreamResponse(response, useResponses, texts.length, config.apiKey)
-    : await parseOpenAIJsonResponse(response, useResponses, texts.length)
+    : await parseOpenAIJsonResponse(response, useResponses, texts.length, config.apiKey)
 
   if (singleText) {
     if (texts[0]!.trim() && !content.trim()) {

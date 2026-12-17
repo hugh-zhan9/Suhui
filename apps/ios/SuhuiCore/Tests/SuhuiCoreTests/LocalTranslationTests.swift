@@ -473,6 +473,48 @@ final class LocalTranslationTests: XCTestCase {
         XCTAssertEqual(result.batchState?.totalBatches, 3)
         XCTAssertEqual(result.batchState?.failedBatches.count, 1)
     }
+
+    func testRootBaseURLAutoFallsBackToV1WhenGatewayReturnsHTMLAndCachesV1() async throws {
+        let requestedPaths = Locked<[String]>([])
+        let mock = mockTranslationHTTP { request in
+            let path = request.url?.path ?? ""
+            requestedPaths.withValue { $0.append(path) }
+            if path == "/chat/completions" {
+                return .init(
+                    status: 200,
+                    contentType: "text/html; charset=utf-8",
+                    body: "<!doctype html><html><head><title>New API</title></head></html>"
+                )
+            }
+            if path == "/v1/chat/completions" {
+                let sse = [
+                    #"data: {"choices":[{"delta":{"content":"自动"}}]}"#,
+                    #"data: {"choices":[{"delta":{"content":"补全 v1"},"finish_reason":"stop"}]}"#,
+                    "data: [DONE]",
+                ].joined(separator: "\n")
+                return .init(status: 200, contentType: "text/plain; charset=utf-8", body: sse)
+            }
+            return .init(status: 404, contentType: "application/json", body: #"{"error":{"message":"not found"}}"#)
+        }
+
+        let profile = LocalTranslationProfile.defaultOpenAI(
+            baseUrl: mock.url.absoluteString,
+            apiKey: "sk-v1-fallback-12345678",
+            model: "grok-chat-fast"
+        )
+        let config = LocalTranslationConfig(profiles: [profile])
+        let client = LocalTranslationClient(session: mock.session)
+
+        let first = try await client.translateSelection(text: "Hello", language: .zhCN, config: config)
+        let second = try await client.translateSelection(text: "Hello", language: .zhCN, config: config)
+        XCTAssertEqual(first, "自动补全 v1")
+        XCTAssertEqual(second, "自动补全 v1")
+        XCTAssertEqual(requestedPaths.withValue { $0 }, [
+            "/chat/completions",
+            "/v1/chat/completions",
+            "/v1/chat/completions",
+        ])
+    }
 }
 
 // MARK: - Translation Mock URLProtocol

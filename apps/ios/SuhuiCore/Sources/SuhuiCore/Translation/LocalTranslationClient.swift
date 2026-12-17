@@ -72,7 +72,12 @@ public actor LocalTranslationClient {
     private let cooldownSeconds: TimeInterval
     private var reasoningModeCache: [String: ReasoningEffort] = [:]
     private var reasoningCacheOrder: [String] = []
+    private var resolvedEndpointCache: [String: URL] = [:]
+    private var resolvedEndpointOrder: [String] = []
     private var profileCooldownUntil: [String: Date] = [:]
+
+    private static let htmlResponseErrorMessage =
+        "在线 AI 返回了网页内容（text/html），请检查 Base URL 是否缺少 /v1（例如 https://example.com/v1）或路径配置有误。"
 
     public init(session: URLSession = .shared, cooldownSeconds: TimeInterval = 60) {
         self.session = session
@@ -82,6 +87,8 @@ public actor LocalTranslationClient {
     public func resetRuntimeCaches() {
         reasoningModeCache.removeAll()
         reasoningCacheOrder.removeAll()
+        resolvedEndpointCache.removeAll()
+        resolvedEndpointOrder.removeAll()
         profileCooldownUntil.removeAll()
     }
 
@@ -475,6 +482,49 @@ public actor LocalTranslationClient {
         return url
     }
 
+    private func v1FallbackURL(baseUrl: String, suffix: String) -> URL? {
+        let normalized = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"/+$"#, with: "", options: .regularExpression)
+        guard !normalized.isEmpty,
+              let parsed = URL(string: normalized),
+              parsed.path.isEmpty || parsed.path == "/" else {
+            return nil
+        }
+        return URL(string: normalized + "/v1" + suffix)
+    }
+
+    private func endpointCacheKey(profile: LocalTranslationProfile) -> String {
+        let normalizedBase = profile.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"/+$"#, with: "", options: .regularExpression)
+        return "\(normalizedBase)|\(profile.apiProtocol.rawValue)"
+    }
+
+    private func setCachedResolvedEndpoint(key: String, url: URL) {
+        resolvedEndpointCache[key] = url
+        if let idx = resolvedEndpointOrder.firstIndex(of: key) {
+            resolvedEndpointOrder.remove(at: idx)
+        }
+        resolvedEndpointOrder.append(key)
+        if resolvedEndpointOrder.count > Self.maxReasoningCacheEntries {
+            let evicted = resolvedEndpointOrder.removeFirst()
+            resolvedEndpointCache.removeValue(forKey: evicted)
+        }
+    }
+
+    private static func isHTMLContentType(_ contentType: String) -> Bool {
+        contentType.contains("text/html") || contentType.contains("application/xhtml+xml")
+    }
+
+    private static func looksLikeHTML(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return trimmed.hasPrefix("<!doctype html") || trimmed.hasPrefix("<html")
+    }
+
+    private static func looksLikeSSE(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.hasPrefix("data:") || trimmed.contains("\ndata:") || trimmed.hasPrefix("event:")
+    }
+
     // MARK: - DeepL
 
     private func translateWithDeepL(
@@ -544,7 +594,12 @@ public actor LocalTranslationClient {
 
         let apiKey = profile.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let useResponses = profile.apiProtocol == .responses
-        let url = try endpointURL(baseUrl: profile.baseUrl, suffix: useResponses ? "/responses" : "/chat/completions")
+        let suffix = useResponses ? "/responses" : "/chat/completions"
+        let directURL = try endpointURL(baseUrl: profile.baseUrl, suffix: suffix)
+        let v1URL = v1FallbackURL(baseUrl: profile.baseUrl, suffix: suffix)
+        let epKey = endpointCacheKey(profile: profile)
+        var targetURL = resolvedEndpointCache[epKey] ?? directURL
+        var triedV1Fallback = v1URL == nil || targetURL == v1URL
 
         let singleText = texts.count == 1
         let targetLanguage = Self.openAITargetLanguage(language)
@@ -560,9 +615,11 @@ public actor LocalTranslationClient {
         let startIdx = Self.reasoningFallbackOrder.firstIndex(of: preferredMode) ?? 0
         let modes = Array(Self.reasoningFallbackOrder[startIdx...])
 
-        for (index, mode) in modes.enumerated() {
+        var index = 0
+        while index < modes.count {
+            let mode = modes[index]
             try Task.checkCancellation()
-            var request = URLRequest(url: url)
+            var request = URLRequest(url: targetURL)
             request.httpMethod = "POST"
             request.timeoutInterval = Self.openAITimeout
             request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -603,7 +660,22 @@ public actor LocalTranslationClient {
                 throw LocalTranslationError.invalidResponse("在线 AI 返回了非 HTTP 响应。")
             }
 
-            if !(200..<300).contains(http.statusCode) {
+            let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+            let isHTML = Self.isHTMLContentType(contentType)
+            let isSuccess = (200..<300).contains(http.statusCode)
+
+            if !triedV1Fallback, let fallback = v1URL,
+               (isSuccess && isHTML) || http.statusCode == 404 || http.statusCode == 405 {
+                targetURL = fallback
+                triedV1Fallback = true
+                continue
+            }
+
+            if !isSuccess {
+                if targetURL == v1URL, let fallback = v1URL,
+                   !isHTML, http.statusCode != 404, http.statusCode != 405 {
+                    setCachedResolvedEndpoint(key: epKey, url: fallback)
+                }
                 let errorData = try await collectData(from: bytes, limit: Self.maxErrorBodyBytes)
                 let error = Self.makeHTTPError(
                     provider: "在线 AI",
@@ -613,14 +685,21 @@ public actor LocalTranslationClient {
                 )
                 let hasNext = index + 1 < modes.count
                 if hasNext && Self.isReasoningParameterError(status: http.statusCode, message: error.localizedDescription) {
+                    index += 1
                     continue
                 }
                 throw error
             }
 
+            if isHTML {
+                throw LocalTranslationError.invalidResponse(Self.htmlResponseErrorMessage)
+            }
+
+            if targetURL == v1URL, let fallback = v1URL {
+                setCachedResolvedEndpoint(key: epKey, url: fallback)
+            }
             setCachedReasoningMode(key: cacheKey, mode: mode)
 
-            let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
             let parsedOutput: (content: String, completionState: CompletionState)
             if contentType.contains("text/event-stream") {
                 parsedOutput = try await parseOpenAIStreamResponse(
@@ -634,7 +713,8 @@ public actor LocalTranslationClient {
                 parsedOutput = try Self.parseOpenAIJSONResponse(
                     data: data,
                     useResponses: useResponses,
-                    expectedCount: texts.count
+                    expectedCount: texts.count,
+                    apiKey: apiKey
                 )
             }
 
@@ -715,24 +795,37 @@ public actor LocalTranslationClient {
         }
     }
 
-    private func parseOpenAIStreamResponse(
-        bytes: URLSession.AsyncBytes,
-        useResponses: Bool,
-        expectedCount: Int,
-        apiKey: String
-    ) async throws -> (content: String, completionState: CompletionState) {
-        var parser = RawSSEParser()
-        var deltaText = ""
-        var sawDelta = false
-        var doneText: String?
-        var finalResponse: [String: Any]?
-        var terminalType: String?
-        var finishReason: String?
-        var refused = false
-        var doneSeen = false
+    private struct OpenAISSEAccumulator {
+        let useResponses: Bool
+        let apiKey: String
+        private var deltaText = ""
+        private var sawDelta = false
+        private var doneText: String?
+        private var finalResponse: [String: Any]?
+        private var terminalType: String?
+        private var finishReason: String?
+        private var refused = false
+        private(set) var doneSeen = false
 
-        func processEvent(_ rawData: String) throws -> Bool {
+        mutating func processEvent(_ rawData: String) throws -> Bool {
             let trimmed = rawData.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return false }
+            do {
+                return try processSingleItem(trimmed)
+            } catch let error as LocalTranslationError where trimmed.contains("\n") {
+                if case .invalidResponse = error {
+                    for line in trimmed.split(whereSeparator: \.isNewline) {
+                        if try processSingleItem(String(line).trimmingCharacters(in: .whitespacesAndNewlines)) {
+                            return true
+                        }
+                    }
+                    return false
+                }
+                throw error
+            }
+        }
+
+        private mutating func processSingleItem(_ trimmed: String) throws -> Bool {
             if trimmed.isEmpty { return false }
             if trimmed == "[DONE]" {
                 doneSeen = true
@@ -746,7 +839,7 @@ public actor LocalTranslationClient {
             if useResponses {
                 let eventType = payload["type"] as? String ?? ""
                 if eventType == "error" {
-                    throw Self.formatStreamProviderError(payload: payload, apiKey: apiKey)
+                    throw LocalTranslationClient.formatStreamProviderError(payload: payload, apiKey: apiKey)
                 }
                 if eventType == "response.output_text.delta", let delta = payload["delta"] as? String {
                     deltaText.append(delta)
@@ -768,7 +861,7 @@ public actor LocalTranslationClient {
             }
 
             if payload["error"] != nil {
-                throw Self.formatStreamProviderError(payload: payload, apiKey: apiKey)
+                throw LocalTranslationClient.formatStreamProviderError(payload: payload, apiKey: apiKey)
             }
             if let choices = payload["choices"] as? [[String: Any]], let first = choices.first {
                 if let delta = first["delta"] as? [String: Any] {
@@ -788,11 +881,73 @@ public actor LocalTranslationClient {
             return false
         }
 
+        func finalize() throws -> (content: String, completionState: CompletionState) {
+            if useResponses {
+                if refused || LocalTranslationClient.hasResponsesRefusal(finalResponse) {
+                    throw LocalTranslationError.invalidResponse("在线 AI 拒绝生成译文。")
+                }
+                let status = finalResponse?["status"] as? String
+                if terminalType == "response.failed" ||
+                    terminalType == "response.cancelled" ||
+                    status == "failed" ||
+                    status == "cancelled" {
+                    throw LocalTranslationError.invalidResponse("在线 AI 报告译文生成失败。")
+                }
+                let completionState: CompletionState
+                if terminalType == "response.incomplete" ||
+                    status == "incomplete" || status == "in_progress" || status == "queued" {
+                    completionState = .incomplete
+                } else if terminalType == "response.completed" || status == "completed" || doneSeen {
+                    completionState = .complete
+                } else {
+                    completionState = .unknown
+                }
+                if completionState == .incomplete {
+                    throw LocalTranslationError.invalidResponse("在线 AI 报告译文生成未完成。")
+                }
+                let fallbackText = LocalTranslationClient.extractResponsesOutputText(finalResponse)
+                if !sawDelta && doneText == nil && fallbackText == nil {
+                    throw LocalTranslationError.invalidResponse("在线 AI 返回了空译文。")
+                }
+                let content = sawDelta ? deltaText : (doneText ?? fallbackText ?? "")
+                return (content, completionState)
+            }
+
+            if refused || finishReason == "content_filter" {
+                throw LocalTranslationError.invalidResponse("在线 AI 拒绝生成译文。")
+            }
+            let completionState: CompletionState
+            if finishReason == "length" {
+                completionState = .incomplete
+            } else if finishReason == "stop" || doneSeen {
+                completionState = .complete
+            } else {
+                completionState = .unknown
+            }
+            if completionState == .incomplete {
+                throw LocalTranslationError.invalidResponse("在线 AI 报告译文生成未完成。")
+            }
+            guard sawDelta else {
+                throw LocalTranslationError.invalidResponse("在线 AI 返回了空译文。")
+            }
+            return (deltaText, completionState)
+        }
+    }
+
+    private func parseOpenAIStreamResponse(
+        bytes: URLSession.AsyncBytes,
+        useResponses: Bool,
+        expectedCount: Int,
+        apiKey: String
+    ) async throws -> (content: String, completionState: CompletionState) {
+        var parser = RawSSEParser()
+        var accumulator = OpenAISSEAccumulator(useResponses: useResponses, apiKey: apiKey)
+
         do {
             for try await byte in bytes {
                 try Task.checkCancellation()
                 if let rawEvent = parser.feed(byte) {
-                    if try processEvent(rawEvent) { break }
+                    if try accumulator.processEvent(rawEvent) { break }
                 }
             }
         } catch let error as LocalTranslationError {
@@ -803,69 +958,49 @@ public actor LocalTranslationClient {
             throw LocalTranslationError.networkError(Self.redact(error.localizedDescription, apiKey: apiKey))
         }
 
-        if !doneSeen {
+        if !accumulator.doneSeen {
             for rawEvent in parser.finish() {
-                if try processEvent(rawEvent) { break }
+                if try accumulator.processEvent(rawEvent) { break }
             }
         }
+        return try accumulator.finalize()
+    }
 
-        if useResponses {
-            if refused || Self.hasResponsesRefusal(finalResponse) {
-                throw LocalTranslationError.invalidResponse("在线 AI 拒绝生成译文。")
+    private static func parseOpenAISSEData(
+        data: Data,
+        useResponses: Bool,
+        expectedCount: Int,
+        apiKey: String
+    ) throws -> (content: String, completionState: CompletionState) {
+        var parser = RawSSEParser()
+        var accumulator = OpenAISSEAccumulator(useResponses: useResponses, apiKey: apiKey)
+        for byte in data {
+            if let rawEvent = parser.feed(byte) {
+                if try accumulator.processEvent(rawEvent) { break }
             }
-            let status = finalResponse?["status"] as? String
-            if terminalType == "response.failed" ||
-                terminalType == "response.cancelled" ||
-                status == "failed" ||
-                status == "cancelled" {
-                throw LocalTranslationError.invalidResponse("在线 AI 报告译文生成失败。")
+        }
+        if !accumulator.doneSeen {
+            for rawEvent in parser.finish() {
+                if try accumulator.processEvent(rawEvent) { break }
             }
-            let completionState: CompletionState
-            if terminalType == "response.incomplete" ||
-                status == "incomplete" || status == "in_progress" || status == "queued" {
-                completionState = .incomplete
-            } else if terminalType == "response.completed" || status == "completed" || doneSeen {
-                completionState = .complete
-            } else {
-                completionState = .unknown
-            }
-            if completionState == .incomplete {
-                throw LocalTranslationError.invalidResponse("在线 AI 报告译文生成未完成。")
-            }
-            let fallbackText = Self.extractResponsesOutputText(finalResponse)
-            if !sawDelta && doneText == nil && fallbackText == nil {
-                throw LocalTranslationError.invalidResponse("在线 AI 返回了空译文。")
-            }
-            let content = sawDelta ? deltaText : (doneText ?? fallbackText ?? "")
-            return (content, completionState)
         }
-
-        if refused || finishReason == "content_filter" {
-            throw LocalTranslationError.invalidResponse("在线 AI 拒绝生成译文。")
-        }
-        let completionState: CompletionState
-        if finishReason == "length" {
-            completionState = .incomplete
-        } else if finishReason == "stop" || doneSeen {
-            completionState = .complete
-        } else {
-            completionState = .unknown
-        }
-        if completionState == .incomplete {
-            throw LocalTranslationError.invalidResponse("在线 AI 报告译文生成未完成。")
-        }
-        guard sawDelta else {
-            throw LocalTranslationError.invalidResponse("在线 AI 返回了空译文。")
-        }
-        return (deltaText, completionState)
+        return try accumulator.finalize()
     }
 
     private static func parseOpenAIJSONResponse(
         data: Data,
         useResponses: Bool,
-        expectedCount: Int
+        expectedCount: Int,
+        apiKey: String
     ) throws -> (content: String, completionState: CompletionState) {
+        let rawText = String(decoding: data, as: UTF8.self)
+        if looksLikeHTML(rawText) {
+            throw LocalTranslationError.invalidResponse(htmlResponseErrorMessage)
+        }
         guard let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            if looksLikeSSE(rawText) {
+                return try parseOpenAISSEData(data: data, useResponses: useResponses, expectedCount: expectedCount, apiKey: apiKey)
+            }
             throw LocalTranslationError.invalidResponse("在线 AI 的 HTTP 响应不是完整有效的 JSON。")
         }
 

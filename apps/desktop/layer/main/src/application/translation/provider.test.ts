@@ -748,4 +748,96 @@ describe("translation providers", () => {
       translateTexts(cfg, ["或許不該去的 BOCHK（軟體與網絡）"], "zh-TW", echoTraditional),
     ).resolves.toEqual(["或許不該去的 BOCHK（軟體與網絡）"])
   })
+
+  it("auto-falls back to /v1 when a root Base URL returns HTML (New API SPA) and caches /v1", async () => {
+    const requestedUrls: string[] = []
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      requestedUrls.push(url)
+      if (url === "https://gateway.example/chat/completions") {
+        return new Response("<!doctype html><html><title>New API</title></html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        })
+      }
+      if (url === "https://gateway.example/v1/chat/completions") {
+        return sseResponse([
+          'data: {"choices":[{"delta":{"content":"你好"},"finish_reason":null}]}\n\n',
+          'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+          "data: [DONE]\n\n",
+        ])
+      }
+      return new Response("not found", { status: 404 })
+    })
+    const cfg = {
+      provider: "openai-compatible" as const,
+      baseUrl: "https://gateway.example",
+      apiKey: "secret",
+      model: "grok-chat-fast",
+      apiProtocol: "chat-completions" as const,
+    }
+    await expect(
+      translateWithOpenAICompatible(cfg, ["Hello"], "zh-CN", fetchImpl),
+    ).resolves.toEqual(["你好"])
+    await expect(
+      translateWithOpenAICompatible(cfg, ["Hello"], "zh-CN", fetchImpl),
+    ).resolves.toEqual(["你好"])
+    expect(requestedUrls).toEqual([
+      "https://gateway.example/chat/completions",
+      "https://gateway.example/v1/chat/completions",
+      "https://gateway.example/v1/chat/completions",
+    ])
+  })
+
+  it("parses SSE bodies sent with text/plain header and consecutive data lines without blank lines", async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(
+        new Response(
+          [
+            'data: {"choices":[{"delta":{"content":"流式"}}]}',
+            'data: {"choices":[{"delta":{"content":"成功"},"finish_reason":"stop"}]}',
+            "data: [DONE]",
+          ].join("\n"),
+          { status: 200, headers: { "Content-Type": "text/plain; charset=utf-8" } },
+        ),
+      )
+    await expect(
+      translateWithOpenAICompatible(
+        {
+          provider: "openai-compatible",
+          baseUrl: "https://ai.example/v1",
+          apiKey: "secret",
+          model: "grok-chat-fast",
+          apiProtocol: "chat-completions",
+        },
+        ["Stream ok"],
+        "zh-CN",
+        fetchImpl,
+      ),
+    ).resolves.toEqual(["流式成功"])
+  })
+
+  it("reports a clear error when an explicit non-root URL returns HTML", async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(
+      new Response("<!doctype html><html><body>Web page</body></html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      }),
+    )
+    await expect(
+      translateWithOpenAICompatible(
+        {
+          provider: "openai-compatible",
+          baseUrl: "https://ai.example/wrong-path",
+          apiKey: "secret",
+          model: "grok-chat-fast",
+          apiProtocol: "chat-completions",
+        },
+        ["Hello"],
+        "zh-CN",
+        fetchImpl,
+      ),
+    ).rejects.toThrow("text/html")
+  })
 })
