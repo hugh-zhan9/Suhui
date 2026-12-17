@@ -1,17 +1,20 @@
 import { ActionButton } from "@suhui/components/ui/button/action-button.js"
+import type { SupportedActionLanguage } from "@suhui/shared"
+import { IN_ELECTRON } from "@suhui/shared/constants"
 import { useIsEntryStarred } from "@suhui/store/collection/hooks"
 import { useEntry } from "@suhui/store/entry/hooks"
 import { useFeedById } from "@suhui/store/feed/hooks"
 import { useInboxById } from "@suhui/store/inbox/hooks"
 import { runtimeClient } from "@suhui/store/runtime"
 import { useSubscriptionByFeedId } from "@suhui/store/subscription/hooks"
-import { useEntryTranslation } from "@suhui/store/translation/hooks"
+import { useEntryTranslation, useEntryTranslationProgress } from "@suhui/store/translation/hooks"
 import { cn, formatEstimatedMins, formatTimeToSeconds } from "@suhui/utils"
 import { useMemo } from "react"
+import { useTranslation } from "react-i18next"
 import { titleCase } from "title-case"
 import { useShallow } from "zustand/shallow"
 
-import { useShowAITranslation } from "~/atoms/ai-translation"
+import { setCurrentTranslationOverride, useShowAITranslation } from "~/atoms/ai-translation"
 import { useEntryIsInReadability } from "~/atoms/readability"
 import { getGeneralSettings, useActionLanguage } from "~/atoms/settings/general"
 import { useUISettingKey } from "~/atoms/settings/ui"
@@ -32,6 +35,7 @@ import { FeedIcon } from "~/modules/feed/feed-icon"
 import { getPreferredTitle } from "~/store/feed/hooks"
 
 import { EntryTranslation } from "../../entry-column/translation"
+import { useEntryTranslationQuery } from "../use-entry-translation-query"
 import {
   shouldShowOriginalActionButton,
   shouldShowReadabilityActionButton,
@@ -221,6 +225,12 @@ export const EntryTitle = ({
             />
           </LinkTarget>
           <div className="mt-1 flex shrink-0 items-center gap-1">
+            {IN_ELECTRON && (
+              <EntryTitleTranslationActions
+                entryId={entryId}
+                translationEnabled={enableTranslation}
+              />
+            )}
             <CommandActionButton
               commandId={COMMAND_ID.entry.read}
               active={!!entry.read}
@@ -318,5 +328,91 @@ export const EntryTitle = ({
         {!noRecentReader && !hideRecentReader && <EntryReadHistory entryId={entryId} />}
       </div>
     </div>
+  )
+}
+
+function EntryTitleTranslationActions({
+  entryId,
+  translationEnabled,
+}: {
+  entryId: string
+  translationEnabled: boolean
+}) {
+  const { t } = useTranslation("app")
+  const actionLanguage = useActionLanguage() as SupportedActionLanguage
+  const translationProgress = useEntryTranslationProgress(entryId, actionLanguage)
+  const translationQuery = useEntryTranslationQuery(entryId)
+  const hasBatchFailures = !!translationProgress?.batchState?.failedBatches.length
+  const retrying =
+    !!translationProgress?.retryingBatchIds?.length || !!translationProgress?.generationActive
+  const translationError =
+    !translationQuery?.isFetching && !retrying
+      ? (translationQuery?.error ??
+        (translationProgress?.error ? new Error(translationProgress.error) : null))
+      : null
+  const isIncomplete =
+    hasBatchFailures && !translationError && !translationQuery?.isFetching && !retrying
+  const isComplete =
+    !translationQuery?.isFetching &&
+    !translationError &&
+    translationQuery?.isSuccess &&
+    !hasBatchFailures &&
+    !retrying
+  const isTranslating = translationEnabled && !translationError && !isComplete && !isIncomplete
+  const translationTooltip = !translationEnabled
+    ? t("entry.translation.enable")
+    : isIncomplete
+      ? t("entry.translation.partial_failure")
+      : translationError
+        ? t("entry.translation.failed")
+        : isTranslating &&
+            translationProgress?.status === "partial" &&
+            translationProgress.totalBatches > 0
+          ? t("entry.translation.progress", {
+              completed: translationProgress.completedBatches,
+              total: translationProgress.totalBatches,
+            })
+          : isComplete
+            ? t("entry.translation.complete")
+            : t("entry.translation.translating")
+
+  return (
+    <>
+      <ActionButton
+        aria-pressed={translationEnabled}
+        tooltip={translationTooltip}
+        tooltipDescription={translationEnabled ? translationError?.message : undefined}
+        active={translationEnabled}
+        icon={
+          <i
+            className={cn(
+              isTranslating
+                ? "i-mgc-loading-3-cute-re animate-spin text-accent motion-reduce:animate-none"
+                : "i-mgc-translate-2-cute-re",
+              translationEnabled && (translationError || isIncomplete) && "text-red",
+            )}
+          />
+        }
+        onClick={() =>
+          setCurrentTranslationOverride(entryId, translationEnabled ? "force-off" : "force-on")
+        }
+        id={`${entryId}/translation/detail-title`}
+      />
+      {translationEnabled && !isTranslating && (
+        <ActionButton
+          tooltip={t("entry.translation.restart")}
+          aria-label={t("entry.translation.restart")}
+          icon={<i className="i-mgc-refresh-2-cute-re" />}
+          onClick={() => {
+            void translationQuery?.retranslate().catch((error) =>
+              toast.error("翻译失败", {
+                description: error instanceof Error ? error.message : String(error),
+              }),
+            )
+          }}
+          id={`${entryId}/translation-restart/detail-title`}
+        />
+      )}
+    </>
   )
 }

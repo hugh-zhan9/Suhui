@@ -1,10 +1,29 @@
-import { describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 
-import { translateWithDeepL, translateWithOpenAICompatible } from "./provider"
+import {
+  resetReasoningModeCacheForTest,
+  translateTexts,
+  translateWithDeepL,
+  translateWithOpenAICompatible,
+} from "./provider"
 
 vi.mock("~/logger", () => ({ logger: { info: vi.fn(), warn: vi.fn() } }))
 
+const sseResponse = (chunks: string[]) => {
+  const encoder = new TextEncoder()
+  return new Response(
+    new ReadableStream({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(encoder.encode(chunk))
+        controller.close()
+      },
+    }),
+    { status: 200, headers: { "Content-Type": "text/event-stream; charset=utf-8" } },
+  )
+}
+
 describe("translation providers", () => {
+  beforeEach(() => resetReasoningModeCacheForTest())
   it.each(["chat-completions", "responses"] as const)(
     "translates a single item as literal text with %s instead of requiring model-generated JSON",
     async (apiProtocol) => {
@@ -37,11 +56,13 @@ describe("translation providers", () => {
         ),
       ).resolves.toEqual([translation])
       const body = JSON.parse(fetchImpl.mock.calls[0]![1].body)
-      expect(body.instructions ?? body.messages[0].content).toContain(
-        "Return only the translated text",
-      )
+      const instructions = body.instructions ?? body.messages[0].content
+      expect(instructions).toContain("Return only the translated text")
+      expect(instructions).toContain("from any source language or script")
+      expect(instructions).toContain("Simplified Chinese (zh-CN)")
+      expect(instructions).not.toContain("Leave text that needs no translation unchanged")
       expect(JSON.parse(body.input ?? body.messages[1].content)).toEqual({
-        targetLanguage: "ZH-HANS",
+        targetLanguage: "Simplified Chinese (zh-CN)",
         text,
       })
       expect(fetchImpl).toHaveBeenCalledOnce()
@@ -283,7 +304,13 @@ describe("translation providers", () => {
       const instructions = request.instructions ?? request.messages[0].content
       expect(instructions).toContain("exactly 3 strings")
       expect(instructions).toContain("never merge, split, reorder or omit")
-      expect(JSON.parse(request.input ?? request.messages[1].content).texts).toEqual(texts)
+      expect(instructions).toContain("from any source language or script")
+      expect(instructions).toContain("Simplified Chinese (zh-CN)")
+      expect(instructions).not.toContain("text that needs no translation")
+      expect(JSON.parse(request.input ?? request.messages[1].content)).toEqual({
+        targetLanguage: "Simplified Chinese (zh-CN)",
+        texts,
+      })
       expect(fetchImpl).toHaveBeenCalledOnce()
     },
   )
@@ -523,5 +550,202 @@ describe("translation providers", () => {
       expect(error.message.length).toBeLessThanOrEqual(560)
       return true
     })
+  })
+
+  it("streams Responses API deltas while ignoring reasoning deltas and requesting reasoning effort none", async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(
+        sseResponse([
+          'event: response.reasoning_summary_text.delta\ndata: {"type":"response.reasoning_summary_text.delta","delta":"thinking..."}\n\n',
+          'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"或许不该"}\n\n',
+          'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"去的 BOCHK"}\n\n',
+          'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n',
+        ]),
+      )
+
+    await expect(
+      translateWithOpenAICompatible(
+        {
+          provider: "openai-compatible",
+          baseUrl: "https://ai.example.com/v1",
+          apiKey: "ai-secret",
+          model: "grok-4.7",
+          apiProtocol: "responses",
+        },
+        ["或許不該去的 BOCHK"],
+        "zh-CN",
+        fetchImpl,
+      ),
+    ).resolves.toEqual(["或许不该去的 BOCHK"])
+
+    const body = JSON.parse(fetchImpl.mock.calls[0]![1].body)
+    expect(body).toMatchObject({
+      model: "grok-4.7",
+      stream: true,
+      reasoning: { effort: "none" },
+    })
+  })
+
+  it("streams Chat Completions deltas while ignoring reasoning_content and requesting reasoning_effort none", async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(
+        sseResponse([
+          `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "secret thoughts" } }] })}\n\n`,
+          `data: ${JSON.stringify({ choices: [{ delta: { content: '{"translations":["' } }] })}\n\n`,
+          `data: ${JSON.stringify({ choices: [{ delta: { content: '你好","世界"]}' } }] })}\n\n`,
+          `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+        ]),
+      )
+
+    await expect(
+      translateWithOpenAICompatible(
+        {
+          provider: "openai-compatible",
+          baseUrl: "https://ai.example.com/v1",
+          apiKey: "ai-secret",
+          model: "chat-model",
+          apiProtocol: "chat-completions",
+        },
+        ["Hello", "World"],
+        "zh-CN",
+        fetchImpl,
+      ),
+    ).resolves.toEqual(["你好", "世界"])
+
+    const body = JSON.parse(fetchImpl.mock.calls[0]![1].body)
+    expect(body).toMatchObject({
+      model: "chat-model",
+      stream: true,
+      reasoning_effort: "none",
+    })
+  })
+
+  it.each(["responses", "chat-completions"] as const)(
+    "falls back across unsupported reasoning effort values and caches the working mode for %s",
+    async (apiProtocol) => {
+      const seenBodies: Array<Record<string, unknown>> = []
+      const fetchImpl = vi.fn().mockImplementation(async (_url, init) => {
+        const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>
+        seenBodies.push(parsed)
+        const effort =
+          apiProtocol === "responses"
+            ? (parsed.reasoning as { effort?: string } | undefined)?.effort
+            : (parsed.reasoning_effort as string | undefined)
+        if (effort === "none" || effort === "minimal") {
+          return new Response(
+            JSON.stringify({
+              error: { message: `Unsupported reasoning effort value: ${effort}` },
+            }),
+            { status: 400, headers: { "Content-Type": "application/json" } },
+          )
+        }
+        return sseResponse(
+          apiProtocol === "responses"
+            ? [
+                'data: {"type":"response.output_text.delta","delta":"你好"}\n\n',
+                'data: {"type":"response.completed","response":{"status":"completed"}}\n\n',
+              ]
+            : [
+                'data: {"choices":[{"delta":{"content":"你好"},"finish_reason":"stop"}]}\n\n',
+                "data: [DONE]\n\n",
+              ],
+        )
+      })
+
+      const cfg = {
+        provider: "openai-compatible" as const,
+        baseUrl: "https://ai.example.com/v1",
+        apiKey: "ai-secret",
+        model: "grok-low-only",
+        apiProtocol,
+      }
+      await expect(
+        translateWithOpenAICompatible(cfg, ["Hello"], "zh-CN", fetchImpl),
+      ).resolves.toEqual(["你好"])
+      await expect(
+        translateWithOpenAICompatible(cfg, ["World"], "zh-CN", fetchImpl),
+      ).resolves.toEqual(["你好"])
+
+      const efforts = seenBodies.map((body) =>
+        apiProtocol === "responses"
+          ? (body.reasoning as { effort?: string } | undefined)?.effort
+          : body.reasoning_effort,
+      )
+      expect(efforts).toEqual(["none", "minimal", "low", "low"])
+    },
+  )
+
+  it("rejects incomplete and refused SSE streams", async () => {
+    const incompleteFetch = vi
+      .fn()
+      .mockResolvedValue(
+        sseResponse([
+          'data: {"type":"response.output_text.delta","delta":"半截"}\n\n',
+          'data: {"type":"response.incomplete","response":{"status":"incomplete"}}\n\n',
+        ]),
+      )
+    await expect(
+      translateWithOpenAICompatible(
+        {
+          provider: "openai-compatible",
+          baseUrl: "https://ai.example.com/v1",
+          apiKey: "secret",
+          model: "model",
+          apiProtocol: "responses",
+        },
+        ["Hello"],
+        "zh-CN",
+        incompleteFetch,
+      ),
+    ).rejects.toMatchObject({ validationIssue: "incomplete_output" })
+
+    const refusedFetch = vi
+      .fn()
+      .mockResolvedValue(
+        sseResponse([
+          'data: {"choices":[{"delta":{"refusal":"nope"},"finish_reason":"stop"}]}\n\n',
+          "data: [DONE]\n\n",
+        ]),
+      )
+    await expect(
+      translateWithOpenAICompatible(
+        {
+          provider: "openai-compatible",
+          baseUrl: "https://ai.example.com/v1",
+          apiKey: "secret",
+          model: "model",
+          apiProtocol: "chat-completions",
+        },
+        ["Hello"],
+        "zh-CN",
+        refusedFetch,
+      ),
+    ).rejects.toMatchObject({ validationIssue: "refused_output" })
+  })
+
+  it("normalizes leftover Traditional Chinese into Simplified Chinese for zh-CN without altering zh-TW", async () => {
+    const echoTraditional = vi
+      .fn()
+      .mockImplementation(async () =>
+        sseResponse([
+          'data: {"type":"response.output_text.delta","delta":"或許不該去的 BOCHK（軟體與網絡）"}\n\n',
+          'data: {"type":"response.completed","response":{"status":"completed"}}\n\n',
+        ]),
+      )
+    const cfg = {
+      provider: "openai-compatible" as const,
+      baseUrl: "https://ai.example.com/v1",
+      apiKey: "secret",
+      model: "grok-4.7",
+      apiProtocol: "responses" as const,
+    }
+    await expect(
+      translateTexts(cfg, ["或許不該去的 BOCHK（軟體與網絡）"], "zh-CN", echoTraditional),
+    ).resolves.toEqual(["或许不该去的 BOCHK（软件与网络）"])
+    await expect(
+      translateTexts(cfg, ["或許不該去的 BOCHK（軟體與網絡）"], "zh-TW", echoTraditional),
+    ).resolves.toEqual(["或許不該去的 BOCHK（軟體與網絡）"])
   })
 })

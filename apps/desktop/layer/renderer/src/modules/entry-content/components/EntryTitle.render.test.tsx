@@ -22,9 +22,16 @@ vi.mock("@suhui/store/inbox/hooks", () => ({ useInboxById: vi.fn() }))
 vi.mock("@suhui/store/subscription/hooks", () => ({ useSubscriptionByFeedId: vi.fn() }))
 vi.mock("@suhui/store/translation/hooks", () => ({
   useEntryTranslation: () => ({ title: fixture.translatedTitle }),
+  useEntryTranslationProgress: () => undefined,
 }))
 vi.mock("@suhui/store/runtime", () => ({ runtimeClient: {} }))
-vi.mock("~/atoms/ai-translation", () => ({ useShowAITranslation: () => true }))
+vi.mock("~/atoms/ai-translation", () => ({
+  setCurrentTranslationOverride: vi.fn(),
+  useShowAITranslation: () => true,
+}))
+vi.mock("../use-entry-translation-query", () => ({
+  useEntryTranslationQuery: () => undefined,
+}))
 vi.mock("~/atoms/readability", () => ({ useEntryIsInReadability: () => false }))
 vi.mock("~/atoms/settings/general", () => ({
   getGeneralSettings: () => ({}),
@@ -53,7 +60,13 @@ vi.mock("~/modules/feed/feed-icon", () => ({ FeedIcon: () => null }))
 vi.mock("~/modules/feed/feed-title", () => ({ FeedTitle: () => null }))
 vi.mock("~/store/feed/hooks", () => ({ getPreferredTitle: () => "Feed" }))
 vi.mock("~/components/ui/button/CommandActionButton", () => ({ CommandActionButton: () => null }))
-vi.mock("@suhui/components/ui/button/action-button.js", () => ({ ActionButton: () => null }))
+vi.mock("@suhui/shared/constants", () => ({ IN_ELECTRON: true }))
+vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }))
+vi.mock("@suhui/components/ui/button/action-button.js", () => ({
+  ActionButton: ({ id, tooltip, active }: any) => (
+    <button id={id} data-tooltip={tooltip} aria-pressed={active} />
+  ),
+}))
 vi.mock("@suhui/components/hooks/useMobile.js", () => ({ useMobile: () => false }))
 vi.mock("@suhui/components/ui/typography/index.js", () => ({
   EllipsisHorizontalTextWithTooltip: ({ children }: React.PropsWithChildren) => children,
@@ -117,5 +130,12 @@ describe("translated article title", () => {
     const container = renderTitle(<EntryTitle entryId="entry-1" noRecentReader />)
     expect(container.textContent).toContain("译文 + HTTP")
     expect(container.textContent?.includes("Original")).toBe(mode === "bilingual")
+  })
+
+  it("renders a translation toggle button in the detail title action bar", () => {
+    const container = renderTitle(<EntryTitle entryId="entry-1" noRecentReader />)
+    const button = container.querySelector('button[id="entry-1/translation/detail-title"]')
+    expect(button).not.toBeNull()
+    expect(button?.getAttribute("aria-pressed")).toBe("true")
   })
 })
