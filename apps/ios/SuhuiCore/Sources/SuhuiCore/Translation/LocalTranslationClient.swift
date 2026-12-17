@@ -1,0 +1,1130 @@
+import Foundation
+
+public enum LocalTranslationError: Error, LocalizedError, Sendable, Equatable {
+    case missingConfiguration(String)
+    case invalidBaseURL(String)
+    case missingModel
+    case httpError(status: Int, message: String)
+    case invalidResponse(String)
+    case emptySelection
+    case selectionTooLong(maxCharacters: Int)
+    case networkError(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .missingConfiguration(message): message
+        case let .invalidBaseURL(message): message
+        case .missingModel: "在线 AI 模型不能为空。"
+        case let .httpError(_, message): message
+        case let .invalidResponse(message): message
+        case .emptySelection: "请先选择需要翻译的文本。"
+        case let .selectionTooLong(max): "选区文本超过 \(max) 字符上限。"
+        case let .networkError(message): message
+        }
+    }
+
+    var isFatalAuthFailure: Bool {
+        if case let .httpError(status, _) = self {
+            return status == 401 || status == 403
+        }
+        return false
+    }
+}
+
+public struct LocalTranslationTestResult: Sendable, Equatable {
+    public let translatedText: String
+    public let elapsedMilliseconds: Int
+    public let profileName: String
+
+    public init(translatedText: String, elapsedMilliseconds: Int, profileName: String) {
+        self.translatedText = translatedText
+        self.elapsedMilliseconds = elapsedMilliseconds
+        self.profileName = profileName
+    }
+}
+
+public actor LocalTranslationClient {
+    private enum ReasoningEffort: String, Sendable {
+        case none, minimal, low, omit
+    }
+
+    private enum CompletionState: Sendable {
+        case complete, incomplete, unknown
+    }
+
+    private static let reasoningFallbackOrder: [ReasoningEffort] = [.none, .minimal, .low, .omit]
+    private static let maxReasoningCacheEntries = 64
+    private static let maxSelectionCharacters = 20_000
+    private static let maxErrorBodyBytes = 64 * 1024
+    private static let openAITimeout: TimeInterval = 120
+    private static let deepLTimeout: TimeInterval = 60
+
+    private static let reasoningParamRegex = try! NSRegularExpression(
+        pattern: #"\b(?:reasoning|reasoning_effort|effort)\b"#,
+        options: .caseInsensitive
+    )
+    private static let secretTokenRegex = try! NSRegularExpression(
+        pattern: #"\b(?:sk|key)-[A-Za-z0-9._~+/-]{8,}\b"#,
+        options: .caseInsensitive
+    )
+
+    private let session: URLSession
+    private let cooldownSeconds: TimeInterval
+    private var reasoningModeCache: [String: ReasoningEffort] = [:]
+    private var reasoningCacheOrder: [String] = []
+    private var profileCooldownUntil: [String: Date] = [:]
+
+    public init(session: URLSession = .shared, cooldownSeconds: TimeInterval = 60) {
+        self.session = session
+        self.cooldownSeconds = max(0, cooldownSeconds)
+    }
+
+    public func resetRuntimeCaches() {
+        reasoningModeCache.removeAll()
+        reasoningCacheOrder.removeAll()
+        profileCooldownUntil.removeAll()
+    }
+
+    // MARK: - Public APIs
+
+    /// Tests a single translation profile directly without failing over to any other profile.
+    public func testProfile(_ profile: LocalTranslationProfile) async throws -> LocalTranslationTestResult {
+        try validateProfile(profile)
+        let started = ContinuousClock.now
+        let translated = try await translateTextsWithSingleProfile(
+            profile,
+            texts: ["Hello, Suhui local translation."],
+            language: .zhCN
+        )
+        let elapsed = started.duration(to: .now)
+        let ms = Int(elapsed.components.seconds * 1_000 + elapsed.components.attoseconds / 1_000_000_000_000_000)
+        clearCooldown(for: profile.id)
+        return LocalTranslationTestResult(
+            translatedText: translated.first ?? "",
+            elapsedMilliseconds: max(0, ms),
+            profileName: profile.displayName
+        )
+    }
+
+    /// Tests the full config using its configured priority and automatic failover.
+    public func testConfig(_ config: LocalTranslationConfig) async throws -> LocalTranslationTestResult {
+        let profiles = config.activeProfiles
+        guard !profiles.isEmpty else {
+            throw LocalTranslationError.missingConfiguration("请先在「设置 → 翻译 → 翻译服务配置」中添加并启用本机翻译模型与 API Key。")
+        }
+        let started = ContinuousClock.now
+        let outcome = try await translateTextsWithFailover(
+            profiles: profiles,
+            texts: ["Hello, Suhui local translation."],
+            language: .zhCN
+        )
+        let elapsed = started.duration(to: .now)
+        let ms = Int(elapsed.components.seconds * 1_000 + elapsed.components.attoseconds / 1_000_000_000_000_000)
+        return LocalTranslationTestResult(
+            translatedText: outcome.translations.first ?? "",
+            elapsedMilliseconds: max(0, ms),
+            profileName: outcome.profileName
+        )
+    }
+
+    public func translateSelection(
+        text: String,
+        language: TranslationLanguage,
+        config: LocalTranslationConfig
+    ) async throws -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw LocalTranslationError.emptySelection }
+        guard trimmed.count <= Self.maxSelectionCharacters else {
+            throw LocalTranslationError.selectionTooLong(maxCharacters: Self.maxSelectionCharacters)
+        }
+        let profiles = config.activeProfiles
+        guard !profiles.isEmpty else {
+            throw LocalTranslationError.missingConfiguration("请先在「设置 → 翻译 → 翻译服务配置」中添加并启用本机翻译模型与 API Key。")
+        }
+        let outcome = try await translateTextsWithFailover(profiles: profiles, texts: [trimmed], language: language)
+        return outcome.translations.first ?? ""
+    }
+
+    public func translateArticle(
+        entryId: String,
+        title: String?,
+        html: String,
+        target: TranslationTarget,
+        language: TranslationLanguage,
+        config: LocalTranslationConfig,
+        existing: PersistedEntryTranslation? = nil,
+        force: Bool = false,
+        maxConcurrency: Int = 4,
+        onProgress: (@Sendable (GeneratedEntryTranslation) async -> Void)? = nil
+    ) async throws -> GeneratedEntryTranslation {
+        let profiles = config.activeProfiles
+        guard !profiles.isEmpty else {
+            throw LocalTranslationError.missingConfiguration("请先在「设置 → 翻译 → 翻译服务配置」中添加并启用本机翻译模型与 API Key。")
+        }
+        for profile in profiles {
+            try validateProfile(profile)
+        }
+
+        let plan = HTMLTranslationPlan(html: html)
+        let decodedTitle = title.map { decodeHTMLEntities($0) }?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingTitle = force ? nil : existing?.title
+        let shouldTranslateTitle: Bool = {
+            guard existingTitle == nil, let decodedTitle, !decodedTitle.isEmpty else { return false }
+            return HTMLTranslationPlan.containsTranslatableCharacter(decodedTitle)
+        }()
+
+        let sessionId = UUID().uuidString
+        let preservedDescription = existing?.description
+        let preservedOtherContent = target == .readabilityContent ? existing?.content : nil
+        let preservedOtherReadability = target == .content ? existing?.readabilityContent : nil
+
+        enum WorkItem: Sendable {
+            case title(String)
+            case body(batchIndex: Int, batch: HTMLTranslationPlan.Batch)
+        }
+
+        var items: [WorkItem] = []
+        if shouldTranslateTitle, let decodedTitle {
+            items.append(.title(decodedTitle))
+        }
+        for (idx, batch) in plan.batches.enumerated() {
+            items.append(.body(batchIndex: idx, batch: batch))
+        }
+
+        let totalBatches = items.count
+        if totalBatches == 0 {
+            let result = GeneratedEntryTranslation(
+                batchState: TranslationBatchState(
+                    revision: 1,
+                    sessionId: sessionId,
+                    target: target,
+                    completedBatches: 0,
+                    totalBatches: 0,
+                    failedBatches: []
+                ),
+                entryId: entryId,
+                language: language,
+                title: existingTitle ?? decodedTitle,
+                description: preservedDescription,
+                content: target == .content ? html : preservedOtherContent,
+                readabilityContent: target == .readabilityContent ? html : preservedOtherReadability
+            )
+            await onProgress?(result)
+            return result
+        }
+
+        struct WorkOutcome: Sendable {
+            let item: WorkItem
+            let result: Result<[String], Error>
+        }
+
+        var translatedTitle: String? = existingTitle
+        var translatedUnits: [Int: String] = [:]
+        var completedBatches = 0
+        var failures: [TranslationBatchState.Failure] = []
+        var firstError: Error?
+        var revision = 0
+        var fatalAuthStopped = false
+
+        func makeSnapshot() -> GeneratedEntryTranslation {
+            revision += 1
+            let rebuiltHTML = translatedUnits.isEmpty ? nil : plan.rebuildPartial(translatedUnits)
+            return GeneratedEntryTranslation(
+                batchState: TranslationBatchState(
+                    revision: revision,
+                    sessionId: sessionId,
+                    target: target,
+                    completedBatches: completedBatches,
+                    totalBatches: totalBatches,
+                    failedBatches: failures
+                ),
+                entryId: entryId,
+                language: language,
+                title: translatedTitle,
+                description: preservedDescription,
+                content: target == .content ? rebuiltHTML : preservedOtherContent,
+                readabilityContent: target == .readabilityContent ? rebuiltHTML : preservedOtherReadability
+            )
+        }
+
+        let concurrencyLimit = max(1, min(maxConcurrency, totalBatches))
+        var nextIndex = 0
+        var wasCancelled = false
+
+        await withTaskGroup(of: WorkOutcome.self) { group in
+            func scheduleNext() {
+                guard !fatalAuthStopped, !wasCancelled, !Task.isCancelled, nextIndex < items.count else { return }
+                let item = items[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    do {
+                        let texts: [String]
+                        switch item {
+                        case let .title(t): texts = [t]
+                        case let .body(_, batch): texts = batch.texts
+                        }
+                        let outcome = try await self.translateTextsWithFailover(
+                            profiles: profiles,
+                            texts: texts,
+                            language: language
+                        )
+                        return WorkOutcome(item: item, result: .success(outcome.translations))
+                    } catch {
+                        return WorkOutcome(item: item, result: .failure(error))
+                    }
+                }
+            }
+
+            for _ in 0..<concurrencyLimit {
+                scheduleNext()
+            }
+
+            while let outcome = await group.next() {
+                if Task.isCancelled {
+                    wasCancelled = true
+                    group.cancelAll()
+                    break
+                }
+                switch outcome.result {
+                case let .success(texts):
+                    completedBatches += 1
+                    switch outcome.item {
+                    case .title:
+                        translatedTitle = texts.first
+                    case let .body(_, batch):
+                        for (offset, unitIndex) in batch.unitIndices.enumerated() where offset < texts.count {
+                            translatedUnits[unitIndex] = texts[offset]
+                        }
+                    }
+                case let .failure(error):
+                    if error is CancellationError {
+                        wasCancelled = true
+                        group.cancelAll()
+                        break
+                    }
+                    if firstError == nil { firstError = error }
+                    if let localErr = error as? LocalTranslationError, localErr.isFatalAuthFailure {
+                        fatalAuthStopped = true
+                    }
+                    let failureTarget: String
+                    let batchIndex: Int
+                    switch outcome.item {
+                    case .title:
+                        failureTarget = "title"
+                        batchIndex = 0
+                    case let .body(idx, _):
+                        failureTarget = target.rawValue
+                        batchIndex = idx
+                    }
+                    failures.append(TranslationBatchState.Failure(
+                        id: "\(failureTarget)-\(batchIndex)",
+                        target: failureTarget,
+                        batchIndex: batchIndex,
+                        error: error.localizedDescription
+                    ))
+                }
+
+                if wasCancelled { break }
+                await onProgress?(makeSnapshot())
+                scheduleNext()
+            }
+        }
+
+        if wasCancelled { throw CancellationError() }
+        try Task.checkCancellation()
+
+        if completedBatches == 0, let firstError {
+            throw firstError
+        }
+
+        return makeSnapshot()
+    }
+
+    // MARK: - Failover & Cooldown
+
+    private struct FailoverOutcome: Sendable {
+        let translations: [String]
+        let profileName: String
+    }
+
+    private func orderedProfilesForAttempt(_ profiles: [LocalTranslationProfile]) -> [LocalTranslationProfile] {
+        let now = Date()
+        var available: [LocalTranslationProfile] = []
+        var coolingDown: [LocalTranslationProfile] = []
+        for profile in profiles {
+            if let until = profileCooldownUntil[profile.id], until > now {
+                coolingDown.append(profile)
+            } else {
+                profileCooldownUntil.removeValue(forKey: profile.id)
+                available.append(profile)
+            }
+        }
+        return available + coolingDown
+    }
+
+    private func markCooldown(for profileId: String) {
+        guard cooldownSeconds > 0 else { return }
+        profileCooldownUntil[profileId] = Date().addingTimeInterval(cooldownSeconds)
+    }
+
+    private func clearCooldown(for profileId: String) {
+        profileCooldownUntil.removeValue(forKey: profileId)
+    }
+
+    private func translateTextsWithFailover(
+        profiles: [LocalTranslationProfile],
+        texts: [String],
+        language: TranslationLanguage
+    ) async throws -> FailoverOutcome {
+        guard !texts.isEmpty else {
+            return FailoverOutcome(translations: [], profileName: profiles.first?.displayName ?? "")
+        }
+
+        let ordered = orderedProfilesForAttempt(profiles)
+        var attempts: [(profile: LocalTranslationProfile, error: Error)] = []
+
+        for profile in ordered {
+            try Task.checkCancellation()
+            do {
+                let translations = try await translateTextsWithSingleProfile(profile, texts: texts, language: language)
+                clearCooldown(for: profile.id)
+                return FailoverOutcome(translations: translations, profileName: profile.displayName)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if ordered.count > 1 {
+                    markCooldown(for: profile.id)
+                }
+                attempts.append((profile, error))
+            }
+        }
+
+        if attempts.count == 1, let single = attempts.first {
+            throw single.error
+        }
+
+        let allFatalAuth = !attempts.isEmpty && attempts.allSatisfy {
+            ($0.error as? LocalTranslationError)?.isFatalAuthFailure == true
+        }
+        let summary = attempts.map { attempt in
+            let safeMessage = Self.redact(attempt.error.localizedDescription, apiKey: attempt.profile.apiKey)
+            return "[\(attempt.profile.displayName)] \(safeMessage)"
+        }.joined(separator: "\n")
+
+        if allFatalAuth {
+            throw LocalTranslationError.httpError(status: 401, message: "全部翻译线路鉴权失败：\n\(summary)")
+        }
+        throw LocalTranslationError.networkError("全部翻译线路均失败：\n\(summary)")
+    }
+
+    private func translateTextsWithSingleProfile(
+        _ profile: LocalTranslationProfile,
+        texts: [String],
+        language: TranslationLanguage
+    ) async throws -> [String] {
+        try validateProfile(profile)
+        guard !texts.isEmpty else { return [] }
+        let raw: [String]
+        switch profile.provider {
+        case .deepl:
+            raw = try await translateWithDeepL(profile: profile, texts: texts, language: language)
+        case .openAICompatible:
+            raw = try await translateWithOpenAICompatible(profile: profile, texts: texts, language: language)
+        }
+        if language == .zhCN {
+            return raw.map(ChineseScriptConverter.toSimplified)
+        }
+        return raw
+    }
+
+    // MARK: - Validation & URL Helpers
+
+    private func validateProfile(_ profile: LocalTranslationProfile) throws {
+        let base = profile.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty else {
+            throw LocalTranslationError.invalidBaseURL("翻译服务 Base URL 不能为空。")
+        }
+        guard let parsed = URL(string: base),
+              let scheme = parsed.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = parsed.host, !host.isEmpty else {
+            throw LocalTranslationError.invalidBaseURL("翻译服务 Base URL 无效，需以 http:// 或 https:// 开头。")
+        }
+        guard !profile.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw LocalTranslationError.missingConfiguration("[\(profile.displayName)] API Key 尚未配置。")
+        }
+        if profile.provider == .openAICompatible,
+           profile.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw LocalTranslationError.missingModel
+        }
+    }
+
+    private func endpointURL(baseUrl: String, suffix: String) throws -> URL {
+        let normalized = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"/+$"#, with: "", options: .regularExpression)
+        guard !normalized.isEmpty else {
+            throw LocalTranslationError.invalidBaseURL("翻译服务 Base URL 不能为空。")
+        }
+        let combined = normalized.hasSuffix(suffix) ? normalized : normalized + suffix
+        guard let url = URL(string: combined),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty else {
+            throw LocalTranslationError.invalidBaseURL("翻译服务地址无效：\(normalized)")
+        }
+        return url
+    }
+
+    // MARK: - DeepL
+
+    private func translateWithDeepL(
+        profile: LocalTranslationProfile,
+        texts: [String],
+        language: TranslationLanguage
+    ) async throws -> [String] {
+        let url = try endpointURL(baseUrl: profile.baseUrl, suffix: "/v2/translate")
+        let apiKey = profile.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = Self.deepLTimeout
+        request.setValue("DeepL-Auth-Key \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let payload: [String: Any] = [
+            "text": texts,
+            "target_lang": Self.deepLLanguageCode(language),
+            "preserve_formatting": true,
+        ]
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (data, response) = try await performDataRequest(request, apiKey: apiKey)
+        guard let http = response as? HTTPURLResponse else {
+            throw LocalTranslationError.invalidResponse("DeepL 返回了非 HTTP 响应。")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw Self.makeHTTPError(provider: "DeepL", status: http.statusCode, body: data, apiKey: apiKey)
+        }
+
+        struct DeepLResponse: Decodable {
+            struct Item: Decodable { let text: String? }
+            let translations: [Item]?
+        }
+
+        let decoded: DeepLResponse
+        do {
+            decoded = try JSONDecoder().decode(DeepLResponse.self, from: data)
+        } catch {
+            throw LocalTranslationError.invalidResponse("DeepL 返回的响应不是有效 JSON。")
+        }
+        guard let items = decoded.translations,
+              items.count == texts.count else {
+            throw LocalTranslationError.invalidResponse("DeepL 返回了无效的翻译结果。")
+        }
+        var results: [String] = []
+        results.reserveCapacity(items.count)
+        for item in items {
+            guard let text = item.text else {
+                throw LocalTranslationError.invalidResponse("DeepL 返回了无效的翻译结果。")
+            }
+            results.append(text)
+        }
+        return results
+    }
+
+    // MARK: - OpenAI-compatible (Streaming + Reasoning Fallback)
+
+    private func translateWithOpenAICompatible(
+        profile: LocalTranslationProfile,
+        texts: [String],
+        language: TranslationLanguage
+    ) async throws -> [String] {
+        let model = profile.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !model.isEmpty else { throw LocalTranslationError.missingModel }
+
+        let apiKey = profile.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let useResponses = profile.apiProtocol == .responses
+        let url = try endpointURL(baseUrl: profile.baseUrl, suffix: useResponses ? "/responses" : "/chat/completions")
+
+        let singleText = texts.count == 1
+        let targetLanguage = Self.openAITargetLanguage(language)
+        let systemPrompt = Self.buildSystemPrompt(targetLanguage: targetLanguage, count: texts.count)
+        let userPayload: [String: Any] = singleText
+            ? ["targetLanguage": targetLanguage, "text": texts[0]]
+            : ["targetLanguage": targetLanguage, "texts": texts]
+        let userPromptData = try JSONSerialization.data(withJSONObject: userPayload)
+        let userPrompt = String(decoding: userPromptData, as: UTF8.self)
+
+        let cacheKey = reasoningCacheKey(profile: profile, model: model)
+        let preferredMode = reasoningModeCache[cacheKey] ?? .none
+        let startIdx = Self.reasoningFallbackOrder.firstIndex(of: preferredMode) ?? 0
+        let modes = Array(Self.reasoningFallbackOrder[startIdx...])
+
+        for (index, mode) in modes.enumerated() {
+            try Task.checkCancellation()
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.timeoutInterval = Self.openAITimeout
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("text/event-stream, application/json", forHTTPHeaderField: "Accept")
+
+            var bodyObject: [String: Any]
+            if useResponses {
+                bodyObject = [
+                    "model": model,
+                    "instructions": systemPrompt,
+                    "input": userPrompt,
+                    "stream": true,
+                ]
+                if mode != .omit {
+                    bodyObject["reasoning"] = ["effort": mode.rawValue]
+                }
+            } else {
+                bodyObject = [
+                    "model": model,
+                    "temperature": 0,
+                    "stream": true,
+                    "messages": [
+                        ["role": "system", "content": systemPrompt],
+                        ["role": "user", "content": userPrompt],
+                    ],
+                ]
+                if mode != .omit {
+                    bodyObject["reasoning_effort"] = mode.rawValue
+                }
+            }
+            request.httpBody = try JSONSerialization.data(withJSONObject: bodyObject)
+
+            let (bytes, response) = try await performBytesRequest(request, apiKey: apiKey)
+            defer { bytes.task.cancel() }
+
+            guard let http = response as? HTTPURLResponse else {
+                throw LocalTranslationError.invalidResponse("在线 AI 返回了非 HTTP 响应。")
+            }
+
+            if !(200..<300).contains(http.statusCode) {
+                let errorData = try await collectData(from: bytes, limit: Self.maxErrorBodyBytes)
+                let error = Self.makeHTTPError(
+                    provider: "在线 AI",
+                    status: http.statusCode,
+                    body: errorData,
+                    apiKey: apiKey
+                )
+                let hasNext = index + 1 < modes.count
+                if hasNext && Self.isReasoningParameterError(status: http.statusCode, message: error.localizedDescription) {
+                    continue
+                }
+                throw error
+            }
+
+            setCachedReasoningMode(key: cacheKey, mode: mode)
+
+            let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+            let parsedOutput: (content: String, completionState: CompletionState)
+            if contentType.contains("text/event-stream") {
+                parsedOutput = try await parseOpenAIStreamResponse(
+                    bytes: bytes,
+                    useResponses: useResponses,
+                    expectedCount: texts.count,
+                    apiKey: apiKey
+                )
+            } else {
+                let data = try await collectData(from: bytes, limit: 8 * 1024 * 1024)
+                parsedOutput = try Self.parseOpenAIJSONResponse(
+                    data: data,
+                    useResponses: useResponses,
+                    expectedCount: texts.count
+                )
+            }
+
+            return try Self.extractTranslations(
+                from: parsedOutput.content,
+                texts: texts
+            )
+        }
+
+        throw LocalTranslationError.networkError("在线 AI 翻译请求失败。")
+    }
+
+    private func reasoningCacheKey(profile: LocalTranslationProfile, model: String) -> String {
+        let normalizedBase = profile.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"/+$"#, with: "", options: .regularExpression)
+        return "\(normalizedBase)|\(model)|\(profile.apiProtocol.rawValue)"
+    }
+
+    private func setCachedReasoningMode(key: String, mode: ReasoningEffort) {
+        reasoningModeCache[key] = mode
+        if let existingIdx = reasoningCacheOrder.firstIndex(of: key) {
+            reasoningCacheOrder.remove(at: existingIdx)
+        }
+        reasoningCacheOrder.append(key)
+        if reasoningCacheOrder.count > Self.maxReasoningCacheEntries {
+            let evicted = reasoningCacheOrder.removeFirst()
+            reasoningModeCache.removeValue(forKey: evicted)
+        }
+    }
+
+    // MARK: - SSE & JSON Parsing
+
+    private struct RawSSEParser {
+        private var lineBytes: [UInt8] = []
+        private var dataLines: [String] = []
+        private var firstLine = true
+
+        mutating func feed(_ byte: UInt8) -> String? {
+            guard byte == 0x0A else {
+                lineBytes.append(byte)
+                return nil
+            }
+            return flushLine()
+        }
+
+        mutating func finish() -> [String] {
+            var events: [String] = []
+            if !lineBytes.isEmpty, let event = flushLine() {
+                events.append(event)
+            }
+            if !dataLines.isEmpty {
+                events.append(dataLines.joined(separator: "\n"))
+                dataLines.removeAll(keepingCapacity: false)
+            }
+            return events
+        }
+
+        private mutating func flushLine() -> String? {
+            if lineBytes.last == 0x0D { lineBytes.removeLast() }
+            var line = String(decoding: lineBytes, as: UTF8.self)
+            lineBytes.removeAll(keepingCapacity: true)
+            if firstLine {
+                firstLine = false
+                if line.hasPrefix("\u{FEFF}") { line.removeFirst() }
+            }
+            if line.isEmpty {
+                guard !dataLines.isEmpty else { return nil }
+                let joined = dataLines.joined(separator: "\n")
+                dataLines.removeAll(keepingCapacity: true)
+                return joined
+            }
+            if line.hasPrefix("data:") {
+                var value = String(line.dropFirst(5))
+                if value.hasPrefix(" ") { value.removeFirst() }
+                dataLines.append(value)
+            }
+            return nil
+        }
+    }
+
+    private func parseOpenAIStreamResponse(
+        bytes: URLSession.AsyncBytes,
+        useResponses: Bool,
+        expectedCount: Int,
+        apiKey: String
+    ) async throws -> (content: String, completionState: CompletionState) {
+        var parser = RawSSEParser()
+        var deltaText = ""
+        var sawDelta = false
+        var doneText: String?
+        var finalResponse: [String: Any]?
+        var terminalType: String?
+        var finishReason: String?
+        var refused = false
+        var doneSeen = false
+
+        func processEvent(_ rawData: String) throws -> Bool {
+            let trimmed = rawData.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return false }
+            if trimmed == "[DONE]" {
+                doneSeen = true
+                return true
+            }
+            guard let jsonObject = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8)) else {
+                throw LocalTranslationError.invalidResponse("在线 AI 的 HTTP 响应不是完整有效的 JSON。")
+            }
+            guard let payload = jsonObject as? [String: Any] else { return false }
+
+            if useResponses {
+                let eventType = payload["type"] as? String ?? ""
+                if eventType == "error" {
+                    throw Self.formatStreamProviderError(payload: payload, apiKey: apiKey)
+                }
+                if eventType == "response.output_text.delta", let delta = payload["delta"] as? String {
+                    deltaText.append(delta)
+                    sawDelta = true
+                } else if eventType == "response.output_text.done", let text = payload["text"] as? String {
+                    doneText = text
+                } else if eventType == "response.refusal.delta" || eventType == "response.refusal.done" {
+                    refused = true
+                } else if eventType == "response.completed" ||
+                            eventType == "response.incomplete" ||
+                            eventType == "response.failed" ||
+                            eventType == "response.cancelled" {
+                    terminalType = eventType
+                    if let resp = payload["response"] as? [String: Any] {
+                        finalResponse = resp
+                    }
+                }
+                return false
+            }
+
+            if payload["error"] != nil {
+                throw Self.formatStreamProviderError(payload: payload, apiKey: apiKey)
+            }
+            if let choices = payload["choices"] as? [[String: Any]], let first = choices.first {
+                if let delta = first["delta"] as? [String: Any] {
+                    if let content = delta["content"] as? String {
+                        deltaText.append(content)
+                        sawDelta = true
+                    }
+                    if let refusal = delta["refusal"] as? String,
+                       !refusal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        refused = true
+                    }
+                }
+                if let reason = first["finish_reason"] as? String, !reason.isEmpty {
+                    finishReason = reason
+                }
+            }
+            return false
+        }
+
+        do {
+            for try await byte in bytes {
+                try Task.checkCancellation()
+                if let rawEvent = parser.feed(byte) {
+                    if try processEvent(rawEvent) { break }
+                }
+            }
+        } catch let error as LocalTranslationError {
+            throw error
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw LocalTranslationError.networkError(Self.redact(error.localizedDescription, apiKey: apiKey))
+        }
+
+        if !doneSeen {
+            for rawEvent in parser.finish() {
+                if try processEvent(rawEvent) { break }
+            }
+        }
+
+        if useResponses {
+            if refused || Self.hasResponsesRefusal(finalResponse) {
+                throw LocalTranslationError.invalidResponse("在线 AI 拒绝生成译文。")
+            }
+            let status = finalResponse?["status"] as? String
+            if terminalType == "response.failed" ||
+                terminalType == "response.cancelled" ||
+                status == "failed" ||
+                status == "cancelled" {
+                throw LocalTranslationError.invalidResponse("在线 AI 报告译文生成失败。")
+            }
+            let completionState: CompletionState
+            if terminalType == "response.incomplete" ||
+                status == "incomplete" || status == "in_progress" || status == "queued" {
+                completionState = .incomplete
+            } else if terminalType == "response.completed" || status == "completed" || doneSeen {
+                completionState = .complete
+            } else {
+                completionState = .unknown
+            }
+            if completionState == .incomplete {
+                throw LocalTranslationError.invalidResponse("在线 AI 报告译文生成未完成。")
+            }
+            let fallbackText = Self.extractResponsesOutputText(finalResponse)
+            if !sawDelta && doneText == nil && fallbackText == nil {
+                throw LocalTranslationError.invalidResponse("在线 AI 返回了空译文。")
+            }
+            let content = sawDelta ? deltaText : (doneText ?? fallbackText ?? "")
+            return (content, completionState)
+        }
+
+        if refused || finishReason == "content_filter" {
+            throw LocalTranslationError.invalidResponse("在线 AI 拒绝生成译文。")
+        }
+        let completionState: CompletionState
+        if finishReason == "length" {
+            completionState = .incomplete
+        } else if finishReason == "stop" || doneSeen {
+            completionState = .complete
+        } else {
+            completionState = .unknown
+        }
+        if completionState == .incomplete {
+            throw LocalTranslationError.invalidResponse("在线 AI 报告译文生成未完成。")
+        }
+        guard sawDelta else {
+            throw LocalTranslationError.invalidResponse("在线 AI 返回了空译文。")
+        }
+        return (deltaText, completionState)
+    }
+
+    private static func parseOpenAIJSONResponse(
+        data: Data,
+        useResponses: Bool,
+        expectedCount: Int
+    ) throws -> (content: String, completionState: CompletionState) {
+        guard let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw LocalTranslationError.invalidResponse("在线 AI 的 HTTP 响应不是完整有效的 JSON。")
+        }
+
+        if useResponses {
+            if hasResponsesRefusal(body) {
+                throw LocalTranslationError.invalidResponse("在线 AI 拒绝生成译文。")
+            }
+            guard let content = extractResponsesOutputText(body) else {
+                throw LocalTranslationError.invalidResponse("在线 AI 返回了无效的翻译结果。")
+            }
+            let status = body["status"] as? String
+            if status == "failed" || status == "cancelled" {
+                throw LocalTranslationError.invalidResponse("在线 AI 报告译文生成失败。")
+            }
+            let completionState: CompletionState
+            if status == "incomplete" || status == "in_progress" || status == "queued" {
+                completionState = .incomplete
+            } else if status == "completed" {
+                completionState = .complete
+            } else {
+                completionState = .unknown
+            }
+            if completionState == .incomplete {
+                throw LocalTranslationError.invalidResponse("在线 AI 报告译文生成未完成。")
+            }
+            return (content, completionState)
+        }
+
+        let choices = body["choices"] as? [[String: Any]]
+        let first = choices?.first
+        let finishReason = first?["finish_reason"] as? String
+        let message = first?["message"] as? [String: Any]
+        let refusal = message?["refusal"] as? String
+        if finishReason == "content_filter" ||
+            (refusal?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) {
+            throw LocalTranslationError.invalidResponse("在线 AI 拒绝生成译文。")
+        }
+        guard let content = message?["content"] as? String else {
+            throw LocalTranslationError.invalidResponse("在线 AI 返回了无效的翻译结果。")
+        }
+        let completionState: CompletionState
+        if finishReason == "length" {
+            completionState = .incomplete
+        } else if finishReason == "stop" {
+            completionState = .complete
+        } else {
+            completionState = .unknown
+        }
+        if completionState == .incomplete {
+            throw LocalTranslationError.invalidResponse("在线 AI 报告译文生成未完成。")
+        }
+        return (content, completionState)
+    }
+
+    private static func extractResponsesOutputText(_ body: [String: Any]?) -> String? {
+        guard let body else { return nil }
+        if let outputText = body["output_text"] as? String { return outputText }
+        guard let output = body["output"] as? [[String: Any]] else { return nil }
+        var parts: [String] = []
+        for item in output {
+            guard let contents = item["content"] as? [[String: Any]] else { continue }
+            for part in contents {
+                if part["type"] as? String == "output_text", let text = part["text"] as? String {
+                    parts.append(text)
+                }
+            }
+        }
+        return parts.isEmpty ? nil : parts.joined()
+    }
+
+    private static func hasResponsesRefusal(_ body: [String: Any]?) -> Bool {
+        guard let output = body?["output"] as? [[String: Any]] else { return false }
+        for item in output {
+            guard let contents = item["content"] as? [[String: Any]] else { continue }
+            if contents.contains(where: { $0["type"] as? String == "refusal" }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func extractTranslations(from content: String, texts: [String]) throws -> [String] {
+        if texts.count == 1 {
+            if !texts[0].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                throw LocalTranslationError.invalidResponse("在线 AI 返回了空译文。")
+            }
+            return [content]
+        }
+
+        guard let parsed = extractJSONObject(from: content) as? [String: Any] else {
+            throw LocalTranslationError.invalidResponse("在线 AI 生成的译文不是完整有效的 JSON。")
+        }
+        guard let rawArray = parsed["translations"] as? [Any] else {
+            throw LocalTranslationError.invalidResponse("在线 AI 返回的翻译结果格式无效（需要 translations 数组）。")
+        }
+        guard rawArray.count == texts.count else {
+            throw LocalTranslationError.invalidResponse(
+                "在线 AI 返回的翻译条目数量不匹配（预期 \(texts.count) 条，实际 \(rawArray.count) 条）。"
+            )
+        }
+        var results: [String] = []
+        results.reserveCapacity(rawArray.count)
+        for item in rawArray {
+            guard let str = item as? String else {
+                throw LocalTranslationError.invalidResponse("在线 AI 返回的翻译条目类型无效（每条必须是字符串）。")
+            }
+            results.append(str)
+        }
+        return results
+    }
+
+    private static func extractJSONObject(from value: String) -> Any? {
+        let candidate = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let parsed = try? JSONSerialization.jsonObject(with: Data(candidate.utf8)) {
+            return parsed
+        }
+        guard let start = candidate.firstIndex(of: "{"),
+              let end = candidate.lastIndex(of: "}"),
+              end > start else {
+            return nil
+        }
+        let slice = String(candidate[start...end])
+        return try? JSONSerialization.jsonObject(with: Data(slice.utf8))
+    }
+
+    // MARK: - Networking & Error Formatting
+
+    private func performDataRequest(_ request: URLRequest, apiKey: String) async throws -> (Data, URLResponse) {
+        do {
+            return try await session.data(for: request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            throw LocalTranslationError.networkError(Self.redact(error.localizedDescription, apiKey: apiKey))
+        }
+    }
+
+    private func performBytesRequest(
+        _ request: URLRequest,
+        apiKey: String
+    ) async throws -> (URLSession.AsyncBytes, URLResponse) {
+        do {
+            return try await session.bytes(for: request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            throw LocalTranslationError.networkError(Self.redact(error.localizedDescription, apiKey: apiKey))
+        }
+    }
+
+    private func collectData(from bytes: URLSession.AsyncBytes, limit: Int) async throws -> Data {
+        var data = Data()
+        for try await byte in bytes {
+            try Task.checkCancellation()
+            if data.count < limit {
+                data.append(byte)
+            }
+        }
+        return data
+    }
+
+    private static func makeHTTPError(
+        provider: String,
+        status: Int,
+        body: Data,
+        apiKey: String
+    ) -> LocalTranslationError {
+        var detail = ""
+        if let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] {
+            let errObj = json["error"] as? [String: Any]
+            let code = (errObj?["code"] as? String) ?? (json["code"] as? String)
+            let message = (errObj?["message"] as? String) ?? (json["message"] as? String)
+            detail = [code, message]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: ": ")
+        }
+        let safeDetail = redact(detail, apiKey: apiKey)
+        let message = "\(provider) 翻译请求失败（HTTP \(status)）\(safeDetail.isEmpty ? "" : "：\(safeDetail)")"
+        return .httpError(status: status, message: message)
+    }
+
+    private static func formatStreamProviderError(payload: [String: Any], apiKey: String) -> LocalTranslationError {
+        let errObj = payload["error"] as? [String: Any]
+        let code = (errObj?["code"] as? String) ?? (payload["code"] as? String)
+        let message = (errObj?["message"] as? String) ?? (payload["message"] as? String)
+        let detail = [code, message]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: ": ")
+        let safeDetail = redact(detail, apiKey: apiKey)
+        return .invalidResponse("在线 AI 流式翻译失败\(safeDetail.isEmpty ? "" : "：\(safeDetail)")")
+    }
+
+    private static func isReasoningParameterError(status: Int, message: String) -> Bool {
+        guard status == 400 || status == 422 else { return false }
+        let ns = message as NSString
+        return reasoningParamRegex.firstMatch(in: message, range: NSRange(location: 0, length: ns.length)) != nil
+    }
+
+    static func redact(_ value: String, apiKey: String) -> String {
+        var sanitized = value
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedKey.isEmpty {
+            sanitized = sanitized.replacingOccurrences(of: trimmedKey, with: "[REDACTED]")
+        }
+        let range = NSRange(location: 0, length: (sanitized as NSString).length)
+        sanitized = secretTokenRegex.stringByReplacingMatches(in: sanitized, range: range, withTemplate: "[REDACTED]")
+        if sanitized.count > 500 {
+            return String(sanitized.prefix(500))
+        }
+        return sanitized
+    }
+
+    // MARK: - Language & Prompts
+
+    private static func deepLLanguageCode(_ language: TranslationLanguage) -> String {
+        switch language {
+        case .en: "EN-US"
+        case .ja: "JA"
+        case .zhCN: "ZH-HANS"
+        case .zhTW: "ZH-HANT"
+        case .frFR: "FR"
+        }
+    }
+
+    private static func openAITargetLanguage(_ language: TranslationLanguage) -> String {
+        switch language {
+        case .en: "English (en-US)"
+        case .ja: "Japanese (ja)"
+        case .zhCN: "Simplified Chinese (zh-CN)"
+        case .zhTW: "Traditional Chinese (zh-TW)"
+        case .frFR: "French (fr-FR)"
+        }
+    }
+
+    private static func buildSystemPrompt(targetLanguage: String, count: Int) -> String {
+        if count == 1 {
+            return [
+                "Translate and convert the input text from any source language or script faithfully into \(targetLanguage).",
+                "Always output in \(targetLanguage), including converting between different scripts or regional forms so the result strictly uses \(targetLanguage).",
+                "The input contains one text. Return only the translated text itself, without a JSON wrapper, labels, commentary or surrounding code fences.",
+                "Preserve punctuation, paragraph breaks, literal code, URLs, identifiers, and proper acronyms from the source.",
+            ].joined(separator: " ")
+        }
+        return [
+            "Translate and convert every item in the input texts array from any source language or script faithfully into \(targetLanguage). Do not add commentary or markup.",
+            "Always output in \(targetLanguage), including converting between different scripts or regional forms so every translated item strictly uses \(targetLanguage).",
+            "The input texts array contains exactly \(count) items. Return a translations array containing exactly \(count) strings in the same order.",
+            "Each output at index i must translate only texts[i]. Neighboring items may be fragments of the same paragraph separated by inline formatting; use them as context but never merge, split, reorder or omit array items.",
+            "Keep punctuation-only items, empty strings, literal code, URLs, identifiers, and proper acronyms in their original positions.",
+            #"Return only one JSON object with the key "translations". Check the array length and that every item is a string before responding."#,
+        ].joined(separator: " ")
+    }
+}

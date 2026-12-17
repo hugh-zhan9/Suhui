@@ -27,6 +27,9 @@ enum AppError: LocalizedError {
 final class AppState {
     let preferences = ReaderPreferences()
     private let keychain = KeychainCredentialsStore(service: "io.suhui.ios")
+    private let translationConfigStore = KeychainTranslationConfigStore(service: "io.suhui.ios", account: "local-translation-config")
+    let localTranslationClient = LocalTranslationClient()
+    private(set) var localTranslationConfig = LocalTranslationConfig()
     private let monitor = NWPathMonitor()
     private let defaults = UserDefaults.standard
     private(set) var lastServerURL: URL?
@@ -113,6 +116,13 @@ final class AppState {
                 if let credentials = try keychain.load() {
                     configure(credentials)
                     try await reloadSnapshot()
+                }
+            } catch {
+                report(error)
+            }
+            do {
+                if let savedTranslation = try translationConfigStore.load() {
+                    localTranslationConfig = savedTranslation
                 }
             } catch {
                 report(error)
@@ -499,6 +509,13 @@ final class AppState {
     func requireClient() throws -> SuhuiAPIClient {
         guard let apiClient else { throw AppError.disconnected }
         return apiClient
+    }
+
+    func saveLocalTranslationConfig(_ config: LocalTranslationConfig) throws {
+        try translationConfigStore.save(config)
+        localTranslationConfig = config
+        let client = localTranslationClient
+        Task { await client.resetRuntimeCaches() }
     }
 
     func setFeedReadability(feedId: String?, enabled: Bool) {
@@ -1145,9 +1162,12 @@ final class AppState {
         case SuhuiAPIError.unauthorized: "密码或 Token 无效，或者登录已过期。"
         case SuhuiAPIError.invalidURL: "服务器地址无效。"
         case SuhuiAPIError.httpError(409, "NOTE_CONFLICT", _): "笔记已被修改。请刷新后重试。"
+        case SuhuiAPIError.httpError(403, "REMOTE_AUTH_REQUIRED_FOR_TRANSLATION", _):
+            "服务端未开启鉴权时禁止远程调用服务端翻译，建议在翻译配置中切换为「本机直连」。"
         case let SuhuiAPIError.httpError(status, _, message): message ?? "服务器返回 HTTP \(status)。"
         case let SuhuiAPIError.forbidden(message), let SuhuiAPIError.networkError(message),
              let SuhuiAPIError.decodingError(message): message
+        case let error as LocalTranslationError: error.localizedDescription
         case let error as SQLiteStore.StoreError: error.message
         default: error.localizedDescription
         }

@@ -174,7 +174,15 @@ struct SettingsView: View {
                     Picker("默认展示模式", selection: $preferences.translationDisplayMode) {
                         ForEach(ReaderPreferences.TranslationDisplayMode.allCases, id: \.self) { Text($0.label).tag($0) }
                     }
-                    NavigationLink("翻译服务配置") { TranslationConfigView() }
+                    NavigationLink {
+                        TranslationConfigView()
+                    } label: {
+                        LabeledContent("翻译服务配置") {
+                            Text(translationConfigSummary)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
                 }
                 .listRowBackground(p.card)
                 if let capabilities = state.capabilities {
@@ -230,6 +238,16 @@ struct SettingsView: View {
         if state.isSwitchingEndpoint { return "正在探测切换…" }
         if state.isConnected { return "已连接" }
         return state.isOnline ? "未连接" : "离线"
+    }
+
+    private var translationConfigSummary: String {
+        let config = state.localTranslationConfig
+        switch config.executionMode {
+        case .local:
+            return config.isLocallyConfigured ? "本机 · \(config.activeSummary)" : "本机 · 未配置"
+        case .server:
+            return "服务端"
+        }
     }
 
     private func endpointLabel(_ url: URL) -> some View {

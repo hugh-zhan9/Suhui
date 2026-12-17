@@ -23,8 +23,10 @@ struct EntryReaderView: View {
     @State private var translation: PersistedEntryTranslation?
     @State private var showTranslation = true
     @State private var translationRequest: String?
+    @State private var translationTask: Task<Void, Never>?
     @State private var translateNewLanguage = false
     @State private var translationError: String?
+    @State private var showingTranslationConfig = false
     @State private var selectedQuote: String?
     @State private var selectedTranslation: String?
     @State private var selectionRequest: UUID?
@@ -219,6 +221,11 @@ struct EntryReaderView: View {
             }
         }
         .sheet(isPresented: $showingAppearance) { ReaderAppearanceSheet(preferences: state.preferences) }
+        .sheet(isPresented: $showingTranslationConfig) {
+            NavigationStack {
+                TranslationConfigView(isPresentedInSheet: true)
+            }
+        }
         .sheet(item: $presentedURL) { item in
             switch item {
             case let .image(url): ImageLightboxView(url: url, cache: state.imageCache)
@@ -257,6 +264,18 @@ struct EntryReaderView: View {
             guard let progress, progress.entryId == entryID, progress.language == selectedLanguage,
                   progress.requestId == translationRequest, progress.translation.batchState?.target == target else { return }
             translation = snapshot(progress.translation)
+        }
+        .onChange(of: showingTranslationConfig) { wasPresented, isPresented in
+            if wasPresented && !isPresented &&
+                state.localTranslationConfig.executionMode == .local &&
+                state.localTranslationConfig.isLocallyConfigured &&
+                translationError != nil {
+                translationError = nil
+            }
+        }
+        .onDisappear {
+            translationTask?.cancel()
+            translationTask = nil
         }
     }
 
@@ -362,6 +381,10 @@ struct EntryReaderView: View {
             translationError = nil
         }
         .disabled(!showTranslation)
+        Divider()
+        Button("翻译线路配置…", systemImage: "slider.horizontal.3") {
+            showingTranslationConfig = true
+        }
     }
 
     @ViewBuilder private var translationStatus: some View {
@@ -386,12 +409,15 @@ struct EntryReaderView: View {
                 }
                 if let translationError {
                     Text(translationError).foregroundStyle(.red).textSelection(.enabled)
-                    HStack {
+                    HStack(spacing: 12) {
                         Button("复制错误", systemImage: "doc.on.doc") { UIPasteboard.general.string = translationError }
                         Button("重试", systemImage: "arrow.clockwise") {
                             startTranslation()
                         }
                         .disabled(translationRequest != nil)
+                        Button("配置线路", systemImage: "slider.horizontal.3") {
+                            showingTranslationConfig = true
+                        }
                     }
                 } else if translation?.complete == false, translationRequest == nil {
                     Button("继续翻译", systemImage: "play") { startTranslation() }
@@ -451,10 +477,20 @@ struct EntryReaderView: View {
             selectedQuote = anchor.quote
             selectedTranslation = nil
             selectionClearRequest = UUID()
+            let localConfig = state.localTranslationConfig
             Task {
                 do {
-                    guard state.canUseServer else { throw AppError.offline }
-                    let result = try await state.requireClient().translateSelection(text: anchor.quote, language: language)
+                    let result: String
+                    if localConfig.executionMode == .local {
+                        result = try await state.localTranslationClient.translateSelection(
+                            text: anchor.quote,
+                            language: language,
+                            config: localConfig
+                        )
+                    } else {
+                        guard state.canUseServer else { throw AppError.offline }
+                        result = try await state.requireClient().translateSelection(text: anchor.quote, language: language)
+                    }
                     if selectionRequest == request { selectedTranslation = result }
                 } catch {
                     if selectionRequest == request {
@@ -476,6 +512,8 @@ struct EntryReaderView: View {
     }
 
     private func resetTranslation() {
+        translationTask?.cancel()
+        translationTask = nil
         translation = nil
         translationRequest = nil
         translationError = nil
@@ -488,7 +526,8 @@ struct EntryReaderView: View {
         let target = target
         let session = state.sessionID
         guard let store = state.sqliteStore, translationRequest == nil else { return }
-        let client = state.canUseServer && state.capabilities?.translation == true ? state.apiClient : nil
+        let useServer = state.localTranslationConfig.executionMode == .server
+        let client = useServer && state.canUseServer && state.capabilities?.translation == true ? state.apiClient : nil
         let previous = translation
         async let remote = client?.getPersistedTranslation(entryId: id, language: language, target: target)
         do {
@@ -502,8 +541,8 @@ struct EntryReaderView: View {
                       session == state.sessionID, translationRequest == nil, translation == cached else { return }
                 translation = saved
                 if let saved { try await store.saveTranslation(saved) }
-                if startIfMissing && translatedHTML == nil { startTranslation() }
             }
+            if startIfMissing && translatedHTML == nil { startTranslation() }
         } catch SuhuiAPIError.networkError {
             // Keep the SQLite translation visible when the server is unreachable.
         } catch {
@@ -516,6 +555,69 @@ struct EntryReaderView: View {
     private func startTranslation(force: Bool = false) {
         showTranslation = true
         guard translationRequest == nil else { return }
+        let localConfig = state.localTranslationConfig
+
+        if localConfig.executionMode == .local {
+            guard let detail else { return }
+            guard localConfig.isLocallyConfigured else {
+                translationError = "本机翻译尚未配置，请先添加并启用模型与 API Key。"
+                return
+            }
+            let request = UUID().uuidString
+            let id = entryID
+            let language = selectedLanguage
+            let target = target
+            let session = state.sessionID
+            let sourceHTML = showingFullText
+                ? (fullText ?? "")
+                : ((detail.content?.allSatisfy(\.isWhitespace) == false ? detail.content : detail.description) ?? "")
+            let sourceTitle = detail.title
+            let existing = translation
+            let client = state.localTranslationClient
+
+            translationRequest = request
+            translationError = nil
+            translationTask?.cancel()
+            translationTask = Task {
+                defer {
+                    if translationRequest == request {
+                        translationRequest = nil
+                        translationTask = nil
+                    }
+                }
+                do {
+                    let generated = try await client.translateArticle(
+                        entryId: id,
+                        title: sourceTitle,
+                        html: sourceHTML,
+                        target: target,
+                        language: language,
+                        config: localConfig,
+                        existing: existing,
+                        force: force,
+                        onProgress: { progress in
+                            await MainActor.run {
+                                guard session == state.sessionID, translationRequest == request else { return }
+                                translation = snapshot(progress)
+                            }
+                        }
+                    )
+                    guard !Task.isCancelled, session == state.sessionID, translationRequest == request else { return }
+                    let result = snapshot(generated)
+                    translation = result
+                    try await state.sqliteStore?.saveTranslation(result)
+                    if let failures = generated.batchState?.failedBatches, !failures.isEmpty {
+                        translationError = formatBatchFailures(failures)
+                    }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    if translationRequest == request { translationError = AppState.message(for: error) }
+                }
+            }
+            return
+        }
+
         guard state.canUseServer else {
             translationError = AppError.offline.localizedDescription
             return
@@ -527,23 +629,43 @@ struct EntryReaderView: View {
         let session = state.sessionID
         translationRequest = request
         translationError = nil
-        Task {
-            defer { if translationRequest == request { translationRequest = nil } }
+        translationTask?.cancel()
+        translationTask = Task {
+            defer {
+                if translationRequest == request {
+                    translationRequest = nil
+                    translationTask = nil
+                }
+            }
             do {
                 let generated = try await state.requireClient().generateTranslation(entryId: id, language: language,
                                                                                     withContent: true, target: target,
                                                                                     force: force, requestId: request)
-                guard session == state.sessionID, translationRequest == request else { return }
+                guard !Task.isCancelled, session == state.sessionID, translationRequest == request else { return }
                 let result = snapshot(generated)
                 translation = result
                 try await state.sqliteStore?.saveTranslation(result)
                 if let failures = generated.batchState?.failedBatches, !failures.isEmpty {
-                    translationError = failures.map(\.error).joined(separator: "\n")
+                    translationError = formatBatchFailures(failures)
                 }
+            } catch is CancellationError {
+                return
             } catch {
                 if translationRequest == request { translationError = AppState.message(for: error) }
             }
         }
+    }
+
+    private func formatBatchFailures(_ failures: [TranslationBatchState.Failure]) -> String {
+        var unique: [String] = []
+        var seen: Set<String> = []
+        for failure in failures where seen.insert(failure.error).inserted {
+            unique.append(failure.error)
+        }
+        if failures.count > unique.count {
+            return "共 \(failures.count) 个批次失败：\n" + unique.joined(separator: "\n")
+        }
+        return unique.joined(separator: "\n")
     }
 
     private func snapshot(_ generated: GeneratedEntryTranslation) -> PersistedEntryTranslation {
