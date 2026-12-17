@@ -1,0 +1,417 @@
+import Foundation
+import XCTest
+@testable import SuhuiCore
+
+final class SQLiteStoreTests: XCTestCase {
+    func testColdAndIncrementalSyncPreserveContentAndApplyTombstones() async throws {
+        let temp = try TempDirectory()
+        let url = temp.url.appending(path: "core.sqlite")
+        let store = try SQLiteStore(url: url)
+        let note = EntryNote(id: "n", entryId: "e", content: "A note", createdAt: 10, updatedAt: 10)
+        let highlight = EntryHighlight(
+            id: "h", entryId: "e", source: "rss", quote: "hello", prefix: "", suffix: "",
+            startOffset: 0, endOffset: 5, status: "active", createdAt: 10, updatedAt: 10
+        )
+        try await store.applySyncDelta(makeDelta(
+            entries: [summary("e", title: "first"), summary("later", published: 2)],
+            collections: [.init(entryId: "later", feedId: "f", view: 0)],
+            queue: [.init(entryId: "later", status: .pending, addedAt: 1, updatedAt: 1)],
+            annotations: .init(notes: [note], highlights: [highlight])
+        ))
+        try await store.saveEntryDetail(.init(
+            id: "e", feedId: "f", content: "<p>RSS</p>", readabilityContent: "<p>正文</p>",
+            readabilityUpdatedAt: 12, authorUrl: "author", publishedAt: 1, insertedAt: 2
+        ))
+        let subscriptions = try await store.loadSubscriptions()
+        let feeds = try await store.loadFeeds()
+        let unread = try await store.loadUnreadCounts()
+        let starred = try await store.loadEntries(starredOnly: true)
+        let queue = try await store.loadReadingQueue(status: .pending)
+        let library = try await store.loadAnnotationLibrary()
+        XCTAssertEqual(subscriptions.map(\.id), ["s"])
+        XCTAssertEqual(feeds.map(\.id), ["f"])
+        XCTAssertEqual(unread.first?.count, 2)
+        XCTAssertEqual(starred.map(\.id), ["later"])
+        XCTAssertEqual(queue.map(\.entryId), ["later"])
+        XCTAssertEqual(Set(library.map(\.kind)), [.note, .highlight])
+
+        let tombstone = EntryNote(id: "n", entryId: "e", content: note.content, createdAt: 10, updatedAt: 20, deletedAt: 20)
+        let removed = EntryHighlight(
+            id: "h", entryId: "e", source: "rss", quote: "hello", prefix: "", suffix: "",
+            startOffset: 0, endOffset: 5, status: "active", createdAt: 10, updatedAt: 20, deletedAt: 20
+        )
+        try await store.applySyncDelta(makeDelta(
+            time: 21, entries: [summary("e", title: "updated")],
+            annotations: .init(notes: [tombstone], highlights: [removed])
+        ))
+        try await store.applySyncDelta(makeDelta(
+            time: 22, annotations: .init(notes: [note], highlights: [highlight])
+        ))
+        let reopened = try SQLiteStore(url: url)
+        let detail = try await reopened.loadEntryDetail(id: "e")
+        let annotations = try await reopened.loadAnnotations(entryId: "e")
+        let remaining = try await reopened.loadAnnotationLibrary()
+        let syncTime = try await reopened.lastSyncTime()
+        let stats = try await reopened.cachedContentStats()
+        XCTAssertEqual(detail?.title, "updated")
+        XCTAssertEqual(detail?.content, "<p>RSS</p>")
+        XCTAssertEqual(detail?.readabilityContent, "<p>正文</p>")
+        XCTAssertEqual(detail?.authorUrl, "author")
+        XCTAssertEqual(annotations, .init(notes: [], highlights: []))
+        XCTAssertTrue(remaining.isEmpty)
+        XCTAssertEqual(syncTime, 22)
+        XCTAssertEqual(stats.cachedEntries, 1)
+    }
+
+    func testOfflineSearchScopesOrderingAndLiteralMatching() async throws {
+        let temp = try TempDirectory()
+        let store = try SQLiteStore(url: temp.url.appending(path: "search.sqlite"))
+        try await store.applySyncDelta(makeDelta(annotations: .init(notes: [
+            .init(id: "n", entryId: "article", content: "NÉWS and 100%", createdAt: 1, updatedAt: 1),
+            .init(id: "deleted", entryId: "other", content: "NÉWS", createdAt: 1, updatedAt: 2, deletedAt: 2),
+        ], highlights: [])))
+        try await store.saveEntryDetail(.init(
+            id: "article", feedId: "f", title: "Néws", content: "<p>A <em>néws</em> story 100%</p>",
+            publishedAt: 2, insertedAt: 3
+        ))
+        try await store.saveEntryDetail(.init(
+            id: "other", feedId: "f", title: "Other", content: "<script>NÉWS</script><p>Ordinary</p>",
+            publishedAt: 3, insertedAt: 4
+        ))
+        try await store.saveEntryDetail(.init(
+            id: "unsubscribed", feedId: "inactive", title: "Néws", publishedAt: 4, insertedAt: 5
+        ))
+
+        let results = try await store.searchOffline(query: "  NÉWS ", limit: 1)
+        let title = try await store.searchOffline(query: "NÉWS", scope: .title, feedId: "f")
+        let percent = try await store.searchOffline(query: "%")
+        let noResults = try await store.searchOffline(query: "ordinary", scope: .title)
+        XCTAssertEqual(results.map(\.id), ["article"])
+        XCTAssertEqual(results.first?.matchFields, ["title", "content", "note"])
+        XCTAssertEqual(results.first?.snippet, "A néws story 100%")
+        XCTAssertEqual(title.first?.matchFields, ["title"])
+        XCTAssertNil(title.first?.snippet)
+        XCTAssertEqual(percent.map(\.id), ["article"])
+        XCTAssertTrue(noResults.isEmpty)
+    }
+
+    func testOptimisticReadStarOutboxAndCacheDeletion() async throws {
+        let temp = try TempDirectory()
+        let store = try SQLiteStore(url: temp.url.appending(path: "outbox.sqlite"))
+        try await store.applySyncDelta(makeDelta(entries: [summary("e")]))
+        try await store.markEntriesRead(entryIds: ["e", "e"], read: true)
+        try await store.setEntryStar(entryId: "e", feedId: "f", view: 0, starred: true)
+        let entries = try await store.loadEntries(view: 0)
+        let unread = try await store.loadUnreadCounts()
+        let pending = try await store.loadPendingOps()
+        XCTAssertTrue(try XCTUnwrap(entries.first).read)
+        XCTAssertTrue(try XCTUnwrap(entries.first).starred)
+        XCTAssertEqual(unread.first?.count, 1)
+        XCTAssertEqual(pending.map(\.kind), ["markRead", "star"])
+        try await store.applySyncDelta(makeDelta(time: 11, entries: [summary("e")]))
+        try await store.applyReadStates(["e": .init(read: false, deleted: false)])
+        let merged = try await store.loadEntries(view: 0)
+        XCTAssertTrue(try XCTUnwrap(merged.first).read)
+        XCTAssertTrue(try XCTUnwrap(merged.first).starred)
+        try await store.recordPendingOpFailure(id: pending[0].id, error: "offline")
+        try await store.removePendingOp(id: pending[1].id)
+        let after = try await store.loadPendingOps()
+        XCTAssertEqual(after.first?.retryCount, 1)
+        XCTAssertEqual(after.first?.lastError, "offline")
+        try await store.removePendingOp(id: pending[0].id)
+
+        try await store.saveReadability(entryId: "e", content: "cached")
+        try await store.saveTranslation(.init(entryId: "e", language: .frFR, content: "traduit", complete: true))
+        try await store.applyReadStates(["e": .init(read: false, deleted: false, readabilityUpdatedAt: 50)])
+        let detail = try await store.loadEntryDetail(id: "e")
+        XCTAssertEqual(detail?.read, false)
+        XCTAssertEqual(detail?.readabilityUpdatedAt, 50)
+        try await store.applyReadStates(["e": .init(read: false, deleted: true)])
+        let deleted = try await store.loadEntryDetail(id: "e")
+        let translation = try await store.loadTranslation(entryId: "e", language: .frFR)
+        XCTAssertNil(deleted)
+        XCTAssertNil(translation)
+
+        try await store.resetAll()
+        let reset = try await store.cachedContentStats()
+        let last = try await store.lastSyncTime()
+        XCTAssertEqual(reset.cachedEntries, 0)
+        XCTAssertEqual(reset.pendingOps, 0)
+        XCTAssertNil(last)
+    }
+
+    func testPagedSummariesPreserveCachedBodyAndReadState() async throws {
+        let temp = try TempDirectory()
+        let store = try SQLiteStore(url: temp.url.appending(path: "pages.sqlite"))
+        try await store.applySyncDelta(makeDelta(entries: [summary("read", published: 3, read: true)]))
+        try await store.saveEntryDetail(.init(
+            id: "read", feedId: "f", content: "<p>cached</p>", publishedAt: 3, insertedAt: 4, read: true
+        ))
+        try await store.saveEntrySummaries([summary("read", published: 3), summary("old"), summary("middle", published: 2)])
+        try await store.saveEntryDetail(.init(
+            id: "read", feedId: "f", content: "<p>updated</p>", publishedAt: 3, insertedAt: 4
+        ), preserveReadState: true)
+        let detail = try await store.loadEntryDetail(id: "read")
+        let oldest = try await store.loadEntries(limit: 2, feedIDs: ["f"], order: .oldest)
+        let unreadFirst = try await store.loadEntries(feedIDs: ["f"], order: .unreadFirst)
+        let empty = try await store.loadEntries(feedIDs: [])
+        let cached = try await store.hasCachedContent(entryID: "read")
+        XCTAssertEqual(detail?.read, true)
+        XCTAssertEqual(detail?.content, "<p>updated</p>")
+        XCTAssertTrue(cached)
+        XCTAssertEqual(oldest.map(\.id), ["old", "middle"])
+        XCTAssertEqual(unreadFirst.map(\.id), ["middle", "old", "read"])
+        XCTAssertEqual(unreadFirst.map(\.hasCachedContent), [false, false, true])
+        XCTAssertTrue(empty.isEmpty)
+    }
+
+    func testEntrySummaryDecodesWithoutCacheFlag() throws {
+        let data = Data(#"{"id":"e","publishedAt":1,"insertedAt":2,"read":false}"#.utf8)
+        XCTAssertFalse(try JSONDecoder().decode(EntrySummary.self, from: data).hasCachedContent)
+    }
+
+    func testPendingReadKeepsUnreadCountsConsistentWithLocalEntries() async throws {
+        let temp = try TempDirectory()
+        let store = try SQLiteStore(url: temp.url.appending(path: "unread.sqlite"))
+        let entries = [summary("pending"), summary("other")]
+        try await store.applySyncDelta(makeDelta(entries: entries))
+        try await store.markEntriesRead(entryIds: ["pending"], read: true)
+
+        try await store.applySyncDelta(makeDelta(time: 11, entries: entries))
+        let deltaCounts = try await store.loadUnreadCounts()
+        let deltaUnread = try await store.loadEntries(feedId: "f", onlyUnread: true)
+        XCTAssertEqual(deltaUnread.map(\.id), ["other"])
+        XCTAssertEqual(deltaCounts.first?.count, deltaUnread.count)
+
+        try await store.applyReadStates([
+            "pending": .init(read: false, deleted: true),
+            "other": .init(read: true, deleted: false),
+        ])
+        let counts = try await store.loadUnreadCounts()
+        let unread = try await store.loadEntries(feedId: "f", onlyUnread: true)
+        XCTAssertTrue(unread.isEmpty)
+        XCTAssertEqual(counts.first?.count, unread.count)
+    }
+
+    func testPendingQueueChangesSurviveAnOlderServerSnapshot() async throws {
+        let temp = try TempDirectory()
+        let store = try SQLiteStore(url: temp.url.appending(path: "queue.sqlite"))
+        let remote = [
+            ReadingQueueItem(entryId: "complete", status: .pending, addedAt: 1, updatedAt: 1),
+            ReadingQueueItem(entryId: "remove", status: .pending, addedAt: 2, updatedAt: 2),
+        ]
+        try await store.applySyncDelta(makeDelta(queue: remote))
+        try await store.changeReadingQueue(entryId: "complete", status: .completed)
+        try await store.changeReadingQueue(entryId: "remove", status: nil)
+        try await store.changeReadingQueue(entryId: "add", status: .pending)
+        let local = try await store.loadReadingQueue()
+        try await store.applySyncDelta(makeDelta(time: 20, queue: remote))
+        let synced = try await store.loadReadingQueue()
+        let outbox = try await store.loadPendingOps()
+        XCTAssertEqual(synced, local)
+        XCTAssertEqual(Set(synced.map(\.entryId)), ["complete", "add"])
+        XCTAssertEqual(synced.first(where: { $0.entryId == "complete" })?.status, .completed)
+        XCTAssertEqual(outbox.map(\.action), [.queueComplete(entryId: "complete"), .queueRemove(entryId: "remove"), .queueAdd(entryId: "add")])
+    }
+
+    func testUnreadPrefetchLimitIncludesAlreadyCachedEntries() async throws {
+        let temp = try TempDirectory()
+        let store = try SQLiteStore(url: temp.url.appending(path: "cache.sqlite"))
+        try await store.applySyncDelta(makeDelta(entries: [
+            summary("newest", published: 3), summary("next", published: 2), summary("oldest")
+        ]))
+        let newest = try await store.uncachedEntryIDs(maxUnread: 1)
+        XCTAssertEqual(newest, ["newest"])
+        try await store.saveBatchContent([
+            .init(id: "newest", feedId: "f", url: "https://example.com/newest", publishedAt: 3, content: "<img src='photo.jpg'>")
+        ])
+        let remaining = try await store.uncachedEntryIDs(maxUnread: 1)
+        let cached = try await store.cachedEntriesForImagePrefetch(maxUnread: 1)
+        XCTAssertTrue(remaining.isEmpty)
+        XCTAssertEqual(cached.map(\.html), ["<img src='photo.jpg'>"])
+        XCTAssertEqual(cached.map(\.url), ["https://example.com/newest"])
+    }
+
+    func testOfflineHighlightRelocationPreservesUpdatedAtAndAcceptsTombstone() async throws {
+        let temp = try TempDirectory()
+        let store = try SQLiteStore(url: temp.url.appending(path: "relocation.sqlite"))
+        try await store.saveEntryDetail(.init(id: "entry", content: "<p>New quote</p>", publishedAt: 1, insertedAt: 2))
+        let highlight = EntryHighlight(
+            id: "h", entryId: "entry", source: "rss", quote: "quote", prefix: "", suffix: "",
+            startOffset: 0, endOffset: 5, status: "active", createdAt: 1, updatedAt: 2
+        )
+        try await store.upsertHighlight(highlight)
+        try await store.stageHighlightRelocation(entryId: "entry")
+        let relocated = try await store.loadAnnotations(entryId: "entry").highlights
+        XCTAssertEqual(relocated.first?.startOffset, 4)
+        XCTAssertEqual(relocated.first?.updatedAt, 2)
+        try await store.applySyncDelta(makeDelta(annotations: .init(notes: [], highlights: [
+            .init(id: "h", entryId: "entry", source: "rss", quote: "quote", prefix: "", suffix: "",
+                  startOffset: 0, endOffset: 5, status: "active", createdAt: 1, updatedAt: 3, deletedAt: 3)
+        ])))
+        let afterDeletion = try await store.loadAnnotations(entryId: "entry")
+        XCTAssertTrue(afterDeletion.highlights.isEmpty)
+    }
+
+    func testHiddenSubscriptionIsExcludedOnlyFromTimeline() async throws {
+        let temp = try TempDirectory()
+        let store = try SQLiteStore(url: temp.url.appending(path: "timeline.sqlite"))
+        try await store.applySyncDelta(.init(
+            serverTime: 10,
+            subscriptions: [
+                .init(id: "s", feedId: "f", userId: "u", view: 0, hideFromTimeline: true, type: "feed"),
+                .init(id: "visible", feedId: "visible", userId: "u", view: 0, type: "feed")
+            ],
+            feeds: [
+                .init(id: "f", title: "Hidden", url: "https://hidden.invalid"),
+                .init(id: "visible", title: "Visible", url: "https://visible.invalid")
+            ],
+            unread: [], collections: [.init(entryId: "hidden", feedId: "f", view: 0)], readingQueue: [],
+            entries: [summary("hidden"), .init(id: "visible", feedId: "visible", publishedAt: 1, insertedAt: 2, read: false)],
+            hasMoreEntries: false, annotations: .init(notes: [], highlights: [])
+        ))
+        let timeline = try await store.loadEntries()
+        let feed = try await store.loadEntries(feedId: "f")
+        let category = try await store.loadEntries(feedIDs: ["f"])
+        let starred = try await store.loadEntries(starredOnly: true)
+        XCTAssertEqual(timeline.map(\.id), ["visible"])
+        XCTAssertEqual(feed.map(\.id), ["hidden"])
+        XCTAssertEqual(category.map(\.id), ["hidden"])
+        XCTAssertEqual(starred.map(\.id), ["hidden"])
+        let counts = try await store.timelineCounts()
+        XCTAssertEqual(counts.all, 1)
+        XCTAssertEqual(counts.unread, 1)
+    }
+
+    func testEmptyReadabilityDoesNotOverwriteCachedFullTextAndPublishedRangeFilters() async throws {
+        let temp = try TempDirectory()
+        let store = try SQLiteStore(url: temp.url.appending(path: "readability.sqlite"))
+        try await store.applySyncDelta(makeDelta(entries: [
+            summary("early", published: 100),
+            summary("today", published: 200),
+            summary("boundary", published: 300),
+        ]))
+        try await store.saveReadability(entryId: "today", content: "<p>Full text</p>")
+        try await store.saveEntryDetail(.init(id: "today", feedId: "f", content: "<p>RSS</p>", readabilityContent: "   ", publishedAt: 200, insertedAt: 201))
+        try await store.saveBatchContent([.init(id: "today", feedId: "f", publishedAt: 200, content: "<p>RSS2</p>", readabilityContent: nil)])
+        let loaded = try await store.loadEntryDetail(id: "today")
+        XCTAssertEqual(loaded?.readabilityContent, "<p>Full text</p>")
+        XCTAssertEqual(loaded?.content, "<p>RSS2</p>")
+
+        let ranged = try await store.loadEntries(published: 150..<300)
+        XCTAssertEqual(ranged.map(\.id), ["today"])
+    }
+
+    func testImageCacheResolvesRelativeSourcesAndLoadsMIMEType() async throws {
+        let temp = try TempDirectory()
+        let cache = try ImageDiskCache(directory: temp.url)
+        let base = try XCTUnwrap(URL(string: "https://example.com/articles/entry"))
+        let urls = ImageDiskCache.imageURLs(fromHTML: """
+            <img src="../photo.gif"><img src="//cdn.example.com/cover.jpg"><img src=""><img src="/photo.gif">
+            <img src="data:image/png;base64,test" data-src="../lazy.gif">
+            <IMG title="ignore src='https://example.com/fake.gif'" DATA-SRC='//cdn.example.com/other.gif'>
+            <img src="" data-src="/empty.gif"><img src="/photo.gif" data-src="/ignore.gif">
+            """, baseURL: base)
+        XCTAssertEqual(urls.map(\.absoluteString), [
+            "https://example.com/photo.gif", "https://cdn.example.com/cover.jpg", "https://example.com/lazy.gif",
+            "https://cdn.example.com/other.gif", "https://example.com/empty.gif",
+        ])
+
+        let url = try XCTUnwrap(urls.first)
+        let gif = try XCTUnwrap(Data(base64Encoded: "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"))
+        let missing = try await cache.loadCachedImage(for: url)
+        XCTAssertNil(missing)
+        try await cache.cacheImage(for: url, data: gif)
+        let cached = try await cache.loadCachedImage(for: url)
+        XCTAssertEqual(cached?.data, gif)
+        XCTAssertEqual(cached?.mimeType, "image/gif")
+
+        let svgURL = try XCTUnwrap(URL(string: "https://example.com/diagram.svg"))
+        let svgData = Data("<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".utf8)
+        try await cache.cacheImage(for: svgURL, data: svgData)
+        let cachedSVG = try await cache.loadCachedImage(for: svgURL)
+        XCTAssertEqual(cachedSVG?.mimeType, "image/svg+xml")
+
+        let corruptURL = try XCTUnwrap(URL(string: "https://example.com/blocked.jpg"))
+        try await cache.cacheImage(for: corruptURL, data: Data("<!DOCTYPE html><html>403</html>".utf8))
+        let rejected = try await cache.loadCachedImage(for: corruptURL)
+        XCTAssertNil(rejected)
+        let purged = await cache.cachedFileURL(for: corruptURL)
+        XCTAssertNil(purged)
+
+        let http = mockHTTP { request in
+            if request.url?.path == "/blocked.jpg" {
+                return (403, "<!DOCTYPE html><html>Cloudflare</html>")
+            }
+            return (200, "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")
+        }
+        let blocked = await cache.fetchAndCacheImage(
+            for: http.url.appending(path: "blocked.jpg"), session: http.session
+        )
+        XCTAssertNil(blocked)
+        let blockedFile = await cache.cachedFileURL(for: http.url.appending(path: "blocked.jpg"))
+        XCTAssertNil(blockedFile)
+
+        let okURL = http.url.appending(path: "diagram.svg")
+        let fetched = await cache.fetchAndCacheImage(for: okURL, session: http.session)
+        XCTAssertEqual(fetched?.mimeType, "image/svg+xml")
+        let cachedOK = await cache.cachedFileURL(for: okURL)
+        XCTAssertNotNil(cachedOK)
+    }
+
+    func testImageCacheExtractsSourcesAndEvictsOldestFile() async throws {
+        let temp = try TempDirectory()
+        let cache = try ImageDiskCache(directory: temp.url, maxBytes: 6)
+        let urls = ImageDiskCache.imageURLs(fromHTML: """
+            <img data-src="https://img.invalid/lazy" SRC="https://img.invalid/one?a=1&amp;b=2">
+            <img src='https://img.invalid/two'><img src="https://img.invalid/two">
+            <img src="/relative.jpg"><img src="data:image/png;base64,test">
+            <!-- <img src="https://img.invalid/hidden"> -->
+            <img-widget src="https://img.invalid/custom">
+            """)
+        XCTAssertEqual(urls.map(\.absoluteString), ["https://img.invalid/one?a=1&b=2", "https://img.invalid/two"])
+        try await cache.cacheImage(for: urls[0], data: Data([1, 2, 3, 4]))
+        let file = await cache.cachedFileURL(for: urls[0])
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_000)], ofItemAtPath: try XCTUnwrap(file).path)
+        try await cache.cacheImage(for: urls[1], data: Data([5, 6, 7, 8]))
+        let old = await cache.cachedFileURL(for: urls[0])
+        let latest = await cache.cachedFileURL(for: urls[1])
+        let size = try await cache.totalBytes()
+        XCTAssertNil(old)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(latest)), Data([5, 6, 7, 8]))
+        XCTAssertEqual(size, 4)
+        let unrelated = temp.url.appending(path: "keep.txt")
+        try Data([9]).write(to: unrelated)
+        try await cache.clearAll()
+        let cleared = try await cache.totalBytes()
+        XCTAssertEqual(cleared, 0)
+        XCTAssertEqual(try Data(contentsOf: unrelated), Data([9]))
+    }
+}
+
+final class TempDirectory {
+    let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+
+    init() throws {
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+    }
+
+    deinit { try? FileManager.default.removeItem(at: url) }
+}
+
+func summary(_ id: String, title: String? = nil, published: Int64 = 1, read: Bool = false) -> EntrySummary {
+    .init(id: id, feedId: "f", title: title, publishedAt: published, insertedAt: published + 1, read: read)
+}
+
+func makeDelta(
+    time: Int64 = 10, entries: [EntrySummary] = [], collections: [CollectionItem] = [],
+    queue: [ReadingQueueItem] = [], next: String? = nil,
+    annotations: EntryAnnotations = .init(notes: [], highlights: [])
+) -> RemoteSyncDelta {
+    .init(
+        serverTime: time, subscriptions: [.init(id: "s", feedId: "f", userId: "u", view: 0, type: "feed")],
+        feeds: [.init(id: "f", title: "Feed", url: "https://feed.invalid")],
+        unread: [.init(id: "f", count: 2)], collections: collections, readingQueue: queue,
+        entries: entries, hasMoreEntries: next != nil, nextEntryCursor: next, annotations: annotations
+    )
+}

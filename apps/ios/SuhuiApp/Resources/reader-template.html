@@ -1,0 +1,828 @@
+<!doctype html>
+<html lang="zh-Hans" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'nonce-suhui-reader'; style-src 'unsafe-inline'; img-src http: https: data: suhui-image:; media-src http: https:; frame-src http: https:; form-action 'none'; base-uri 'none'"
+    />
+    <style>
+      :root {
+        color-scheme: light;
+        --paper: #fcfcfd;
+        --ink: #23252a;
+        --muted: #656b77;
+        --rule: #d9dee8;
+        --wash: #eff2f7;
+        --link: #0d7377;
+        --mark: #e59a1a55;
+        --font: -apple-system, sans-serif;
+        --size: 17px;
+        --leading: 1.7;
+      }
+      [data-theme="dark"] {
+        color-scheme: dark;
+        --paper: #171717;
+        --ink: #d1d5db;
+        --muted: #a1a1aa;
+        --rule: #3b414d;
+        --wash: #24262c;
+        --link: #2dd4bf;
+        --mark: #e59a1a40;
+      }
+      [data-theme="sepia"] {
+        --paper: #faf0de;
+        --ink: #382f27;
+        --muted: #766452;
+        --rule: #d9c9af;
+        --wash: #f0e3cd;
+        --link: #0d7377;
+        --mark: #e59a1a55;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--paper);
+        color: var(--ink);
+        overflow-wrap: anywhere;
+      }
+      #reading-progress {
+        position: fixed;
+        top: 0;
+        left: 0;
+        width: 0;
+        height: 2px;
+        z-index: 20;
+        pointer-events: none;
+        background: var(--link);
+        transition: width 120ms ease-out;
+      }
+      main {
+        max-width: 49rem;
+        margin-inline: auto;
+        padding: 28px clamp(18px, 5vw, 45px) 46px;
+        font: var(--size)/var(--leading) var(--font);
+      }
+      header {
+        margin: 0 0 1.55em;
+        padding-bottom: 1.1em;
+        border-bottom: 1px solid var(--rule);
+      }
+      #title {
+        white-space: pre-line;
+        margin: 0;
+        font-size: 1.75em;
+        line-height: 1.23;
+        font-weight: 750;
+        letter-spacing: -0.028em;
+      }
+      #byline {
+        margin-top: 0.7em;
+        color: var(--muted);
+        font:
+          500 0.77em/1.5 -apple-system,
+          sans-serif;
+      }
+      #byline:empty {
+        display: none;
+      }
+      article p,
+      article ul,
+      article ol {
+        margin: 0 0 1em;
+      }
+      article h1,
+      article h2,
+      article h3,
+      article h4 {
+        line-height: 1.3;
+        margin: 1.45em 0 0.5em;
+      }
+      article a {
+        color: var(--link);
+        text-underline-offset: 0.16em;
+      }
+      article :where(img, picture, video, svg, canvas, iframe) {
+        max-width: 100%;
+      }
+      article img {
+        height: auto;
+        border-radius: 7px;
+        cursor: zoom-in;
+      }
+      .suhui-img-fallback {
+        margin: 0.8em 0;
+        padding: 0.55em 0.85em;
+        border-radius: 8px;
+        background: var(--wash);
+        color: var(--muted);
+        font:
+          400 0.8em/1.4 -apple-system,
+          sans-serif;
+      }
+      figure {
+        margin: 1.3em 0;
+      }
+      figcaption {
+        font-size: 0.85em;
+        color: var(--muted);
+      }
+      blockquote {
+        margin: 1.2em 0;
+        padding: 0.3em 1em;
+        border-inline-start: 3px solid var(--rule);
+      }
+      blockquote > :last-child {
+        margin-bottom: 0;
+      }
+      pre,
+      table {
+        overflow-x: auto;
+        max-width: 100%;
+      }
+      pre {
+        padding: 0.9em 1em;
+        border-radius: 8px;
+        background: var(--wash);
+      }
+      code {
+        font-family: ui-monospace, monospace;
+        font-size: 0.85em;
+      }
+      table {
+        display: block;
+        border-collapse: collapse;
+      }
+      th,
+      td {
+        padding: 0.35em 0.6em;
+        border: 1px solid var(--rule);
+      }
+      hr {
+        border: 0;
+        border-top: 1px solid var(--rule);
+        margin: 1.6em 0;
+      }
+      .suhui-highlight {
+        color: inherit;
+        background: var(--mark);
+        border-radius: 0.15em;
+      }
+      .suhui-translation-block {
+        margin: -0.25em 0 1.1em;
+        padding-inline-start: 0.8em;
+        border-inline-start: 2px solid var(--rule);
+        color: var(--muted);
+      }
+      .suhui-highlight-pulse {
+        animation: highlight-pulse 0.65s ease-in-out 2 alternate;
+      }
+      @keyframes highlight-pulse {
+        to {
+          outline: 3px solid var(--link);
+        }
+      }
+      #translation:not([hidden]):not(.translated-only) {
+        margin-top: 1.5em;
+        padding-top: 1.2em;
+        border-top: 1px solid var(--rule);
+      }
+      [data-theme="dark"] article {
+        color: var(--ink) !important;
+        background-color: transparent !important;
+      }
+      [data-theme="dark"]
+        article
+        :where(
+          p,
+          div,
+          section,
+          article,
+          span,
+          font,
+          li,
+          ul,
+          ol,
+          dl,
+          dt,
+          dd,
+          blockquote,
+          h1,
+          h2,
+          h3,
+          h4,
+          h5,
+          h6,
+          strong,
+          b,
+          em,
+          i,
+          a,
+          table,
+          thead,
+          tbody,
+          tr,
+          td,
+          th,
+          figure,
+          figcaption
+        ):not(:where(pre *, code *, svg *, math *, img *, picture *, video *, iframe *, canvas *)) {
+        color: inherit !important;
+        -webkit-text-fill-color: currentColor !important;
+        background-color: transparent !important;
+        background-image: none !important;
+        text-shadow: none !important;
+        opacity: 1 !important;
+      }
+      [data-theme="dark"]
+        article
+        a:not(:where(pre *, code *, svg *, math *, picture *, video *, iframe *, canvas *)) {
+        color: var(--link) !important;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="reading-progress" aria-hidden="true"></div>
+    <main>
+      <header>
+        <h1 id="title"></h1>
+        <div id="byline"></div>
+      </header>
+      <article id="original"></article>
+      <article id="translation" hidden></article>
+    </main>
+    <script nonce="suhui-reader">
+      "use strict"
+
+      // Port of apps/desktop/layer/renderer/src/lib/highlight-range.ts.
+      /**
+       * Maps stored highlight anchors onto the rendered article DOM.
+       *
+       * Highlights are anchored in the main process against a whitespace-collapsed plain
+       * text projection of the entry HTML (`application/annotations/anchor.ts`). The rendered
+       * DOM keeps neither those offsets nor that whitespace, so the quote is re-located
+       * against an equivalent projection rebuilt from the live text nodes.
+       */
+      const WHITESPACE = /\s/
+      const SKIPPED_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT"])
+      /**
+       * Elements whose boundaries the browser serialises as a line break (or tab) in a
+       * selection, so the anchored quote carries one space there even when the source HTML has
+       * no whitespace between them. Mirrors `BLOCK_TAG_PATTERN` in the main process
+       * (`application/annotations/anchor.ts`).
+       */
+      const BLOCK_TAGS = new Set(
+        "address article aside blockquote br caption center dd details dialog div dl dt fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr legend li main menu nav ol p pre section summary table tbody td tfoot th thead tr ul"
+          .toUpperCase()
+          .split(" "),
+      )
+      const collapseWhitespace = (value) => value.replaceAll(/\s+/g, " ")
+      /** The closest block-level ancestor of `node` below `container`, or `container` itself. */
+      const nearestBlock = (node, container) => {
+        let element = node.parentElement
+        while (element && element !== container) {
+          if (BLOCK_TAGS.has(element.tagName)) return element
+          element = element.parentElement
+        }
+        return container
+      }
+      const buildTextIndex = (container) => {
+        const walker = container.ownerDocument.createTreeWalker(
+          container,
+          NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+          {
+            acceptNode: (node) => {
+              if (node.nodeType !== Node.ELEMENT_NODE) return NodeFilter.FILTER_ACCEPT
+              const { tagName } = node
+              if (SKIPPED_TAGS.has(tagName) || node.hasAttribute("data-suhui-translation"))
+                return NodeFilter.FILTER_REJECT
+              // Only <br> is visited as an element: it separates text without owning any.
+              return tagName === "BR" ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP
+            },
+          },
+        )
+        let text = ""
+        const positions = []
+        let currentBlock = null
+        const separate = () => {
+          if (text.length > 0 && !text.endsWith(" ")) {
+            text += " "
+            positions.push(null)
+          }
+        }
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          if (node.nodeType === Node.ELEMENT_NODE) {
+            separate()
+            continue
+          }
+          const block = nearestBlock(node, container)
+          if (block !== currentBlock) separate()
+          currentBlock = block
+          const { data } = node
+          // Walked by UTF-16 code unit so the recorded offsets stay valid for Range boundaries.
+          let offset = 0
+          while (offset < data.length) {
+            const char = data[offset]
+            if (WHITESPACE.test(char)) {
+              if (text.length > 0 && !text.endsWith(" ")) {
+                text += " "
+                positions.push({ node: node, offset })
+              }
+            } else {
+              text += char
+              positions.push({ node: node, offset })
+            }
+            offset += 1
+          }
+        }
+        return { text, positions }
+      }
+      const findAllOccurrences = (text, quote) => {
+        const found = []
+        let index = text.indexOf(quote)
+        while (index >= 0) {
+          found.push(index)
+          index = text.indexOf(quote, index + 1)
+        }
+        return found
+      }
+      /**
+       * Counts how many characters of the stored context still surround a candidate match,
+       * mirroring the scoring the main process uses when it anchors a highlight.
+       */
+      const contextScore = (text, start, quoteLength, prefix, suffix) => {
+        let score = 0
+        const actualPrefix = text.slice(Math.max(0, start - prefix.length), start)
+        for (let index = 1; index <= Math.min(actualPrefix.length, prefix.length); index++) {
+          if (actualPrefix.at(-index) !== prefix.at(-index)) break
+          score += 1
+        }
+        const quoteEnd = start + quoteLength
+        const actualSuffix = text.slice(quoteEnd, quoteEnd + suffix.length)
+        for (let index = 0; index < Math.min(actualSuffix.length, suffix.length); index++) {
+          if (actualSuffix[index] !== suffix[index]) break
+          score += 1
+        }
+        return score
+      }
+      const createRange = (index, start, end) => {
+        const first = index.positions[start]
+        const last = index.positions[end - 1]
+        if (!first || !last) return null
+        const range = first.node.ownerDocument.createRange()
+        range.setStart(first.node, first.offset)
+        range.setEnd(last.node, last.offset + 1)
+        return range
+      }
+      /**
+       * Resolves each highlight to a DOM range inside `container`. Quotes that no longer
+       * appear in the rendered text are skipped; a quote that appears several times is
+       * painted at the occurrence whose surrounding text best matches the stored context.
+       */
+      const locateHighlightRanges = (container, highlights) => {
+        if (highlights.length === 0) return []
+        const index = buildTextIndex(container)
+        if (!index.text) return []
+        const ranges = []
+        for (const highlight of highlights) {
+          const quote = collapseWhitespace(highlight.quote).trim()
+          if (!quote) continue
+          const occurrences = findAllOccurrences(index.text, quote)
+          if (occurrences.length === 0) continue
+          let start = occurrences[0]
+          if (
+            occurrences.includes(highlight.startOffset) &&
+            highlight.endOffset === highlight.startOffset + quote.length
+          ) {
+            start = highlight.startOffset
+          } else if (occurrences.length > 1) {
+            const prefix = collapseWhitespace(highlight.prefix ?? "")
+            const suffix = collapseWhitespace(highlight.suffix ?? "")
+            let bestScore = -1
+            for (const candidate of occurrences) {
+              const score = contextScore(index.text, candidate, quote.length, prefix, suffix)
+              if (score > bestScore) {
+                bestScore = score
+                start = candidate
+              }
+            }
+          }
+          const range = createRange(index, start, start + quote.length)
+          if (range) ranges.push({ range, id: highlight.id })
+        }
+        return ranges
+      }
+
+      const original = document.querySelector("#original")
+      const translation = document.querySelector("#translation")
+      const title = document.querySelector("#title")
+      const byline = document.querySelector("#byline")
+      const progress = document.querySelector("#reading-progress")
+      const protectedTags = new Set("pre code svg math img picture video iframe canvas".split(" "))
+      const darkProperties = [
+        "color",
+        "background",
+        "background-color",
+        "background-image",
+        "-webkit-text-fill-color",
+        "text-shadow",
+        "opacity",
+        "filter",
+      ]
+      const family = {
+        system: "-apple-system, sans-serif",
+        serif: "ui-serif, Georgia, serif",
+        rounded: "ui-rounded, -apple-system, sans-serif",
+      }
+
+      let sourceHTML = ""
+      let translationHTML = ""
+      let translationMode = "bilingual"
+      const paragraphSelector =
+        "p, h1, h2, h3, h4, h5, h6, li, blockquote, figcaption, dt, dd, td, th"
+      let baseURL
+      let highlights = []
+      let reportedScroll = false
+
+      function httpURL(value) {
+        if (!value?.trim()) return null
+        try {
+          const url = baseURL ? new URL(value, baseURL) : new URL(value)
+          return url.protocol === "http:" || url.protocol === "https:" ? url.href : null
+        } catch {
+          return null
+        }
+      }
+
+      function safeFragment(html) {
+        const template = document.createElement("template")
+        template.innerHTML = html
+        const blocked = new Set([
+          "script",
+          "style",
+          "link",
+          "meta",
+          "base",
+          "form",
+          "object",
+          "embed",
+          "template",
+        ])
+        const layoutProperties = new Set([
+          "position",
+          "z-index",
+          "top",
+          "left",
+          "right",
+          "bottom",
+          "inset",
+          "transform",
+          "pointer-events",
+          "opacity",
+          "clip",
+          "clip-path",
+          "visibility",
+          "overflow",
+          "overflow-x",
+          "overflow-y",
+          "overflow-block",
+          "overflow-inline",
+        ])
+        for (const element of template.content.querySelectorAll("*")) {
+          const tag = element.localName.toLowerCase()
+          if (blocked.has(tag)) {
+            element.remove()
+            continue
+          }
+          for (const attribute of [...element.attributes]) {
+            const name = attribute.localName.toLowerCase()
+            if (
+              name.startsWith("on") ||
+              name.startsWith("data-suhui-") ||
+              ["srcdoc", "autofocus", "ping"].includes(name) ||
+              (name === "id" && !element.closest("svg"))
+            ) {
+              element.removeAttributeNode(attribute)
+            } else if (["src", "href", "poster"].includes(name)) {
+              if (tag !== "a" && name === "href" && attribute.value.startsWith("#")) continue
+              const url = httpURL(attribute.value)
+              if (url) attribute.value = url
+              else if (
+                !(tag === "img" && name === "src" && /^data:image\//i.test(attribute.value))
+              ) {
+                element.removeAttributeNode(attribute)
+              }
+            }
+          }
+          if (element.hasAttribute("style") && element.style) {
+            for (const property of Array.from(element.style)) {
+              if (layoutProperties.has(property) || property.startsWith("inset-")) {
+                element.style.removeProperty(property)
+              }
+            }
+          }
+          if (tag === "iframe") element.setAttribute("sandbox", "")
+          if (tag === "img") {
+            const url =
+              httpURL(element.getAttribute("src")) ?? httpURL(element.getAttribute("data-src"))
+            if (url) {
+              element.dataset.suhuiImage = url
+              element.setAttribute("src", "suhui-image://asset/?url=" + encodeURIComponent(url))
+              element.removeAttribute("srcset")
+              element.addEventListener(
+                "error",
+                () => {
+                  if (element.dataset.suhuiFallback) return
+                  element.dataset.suhuiFallback = "1"
+                  const note = document.createElement("div")
+                  note.className = "suhui-img-fallback"
+                  note.textContent = element.alt
+                    ? "图片加载受限（" + element.alt + "），可点右下角「更多」在 Safari 查看原文"
+                    : "图片加载受限，可点右下角「更多」在 Safari 查看原文"
+                  element.replaceWith(note)
+                },
+                { once: true },
+              )
+            }
+            element.loading = "lazy"
+          }
+          if (tag === "source" && element.parentElement?.localName === "picture") {
+            const image = element.parentElement.querySelector("img")
+            if (image?.hasAttribute("src") || httpURL(image?.getAttribute("data-src")))
+              element.remove()
+          }
+        }
+        if (document.documentElement.dataset.theme === "dark") {
+          // Match the desktop walk: skip every descendant of protected elements.
+          const normalize = (node) => {
+            if (protectedTags.has(node.localName.toLowerCase())) return
+            for (const property of darkProperties) node.style?.removeProperty(property)
+            if (node.localName === "font") node.removeAttribute("color")
+            node.removeAttribute("bgcolor")
+            for (const child of node.children) normalize(child)
+          }
+          for (const child of template.content.children) normalize(child)
+        }
+        return template.content
+      }
+
+      function applyHighlights(list) {
+        highlights = list
+        for (const mark of original.querySelectorAll("mark[data-suhui-highlight]")) {
+          mark.replaceWith(...mark.childNodes)
+        }
+        original.normalize()
+        const ranges = locateHighlightRanges(original, list)
+        if (!ranges.length) return
+
+        // Split at each range boundary so overlapping highlights retain their own IDs.
+        const walker = document.createTreeWalker(original, NodeFilter.SHOW_TEXT)
+        const segments = []
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          if (node.parentElement?.closest("[data-suhui-translation]")) continue
+          const offsets = ranges
+            .filter(({ range }) => range.intersectsNode(node))
+            .map(({ range, id }) => ({
+              start: range.startContainer === node ? range.startOffset : 0,
+              end: range.endContainer === node ? range.endOffset : node.length,
+              id,
+            }))
+            .filter(({ start, end }) => end > start)
+          const boundaries = [...new Set(offsets.flatMap(({ start, end }) => [start, end]))].sort(
+            (a, b) => a - b,
+          )
+          for (let index = 1; index < boundaries.length; index++) {
+            const start = boundaries[index - 1],
+              end = boundaries[index]
+            const ids = offsets
+              .filter((span) => span.start <= start && end <= span.end)
+              .map((span) => span.id)
+            if (ids.length) segments.push({ node, start, end, ids })
+          }
+        }
+        for (const { node, start, end, ids } of segments.reverse()) {
+          node.splitText(end)
+          const selected = node.splitText(start)
+          const mark = document.createElement("mark")
+          mark.className = "suhui-highlight"
+          mark.dataset.suhuiHighlight = ids.join(" ")
+          selected.replaceWith(mark)
+          mark.append(selected)
+        }
+      }
+
+      function clearSelection() {
+        window.getSelection()?.removeAllRanges()
+      }
+
+      function scrollToHighlight(highlight) {
+        const selector = 'mark[data-suhui-highlight~="' + CSS.escape(highlight.id) + '"]'
+        let mark = original.querySelector(selector)
+        if (!mark) {
+          applyHighlights([...highlights.filter((item) => item.id !== highlight.id), highlight])
+          mark = original.querySelector(selector)
+        }
+        if (!mark) return false
+        mark.scrollIntoView({ behavior: "smooth", block: "center" })
+        mark.classList.remove("suhui-highlight-pulse")
+        void mark.offsetWidth
+        mark.classList.add("suhui-highlight-pulse")
+        return true
+      }
+
+      function getSelectionAnchor(allowTranslated = false) {
+        const selection = window.getSelection()
+        if (!selection?.rangeCount || selection.isCollapsed) return null
+        const range = selection.getRangeAt(0)
+        const container = range.commonAncestorContainer
+        const element = container.parentElement
+        if (
+          allowTranslated &&
+          (translation.contains(container) || element?.closest("[data-suhui-translation]"))
+        ) {
+          const quote = collapseWhitespace(selection.toString()).trim()
+          return quote ? { quote, prefix: "", suffix: "", startOffset: 0, endOffset: 0 } : null
+        }
+        if (!original.contains(container)) return null
+        const index = buildTextIndex(original)
+        let startOffset = -1,
+          endOffset = 0
+        for (let i = 0; i < index.positions.length; i++) {
+          const point = index.positions[i]
+          if (
+            !point ||
+            range.comparePoint(point.node, point.offset) !== 0 ||
+            range.comparePoint(point.node, point.offset + 1) !== 0
+          )
+            continue
+          if (startOffset === -1) startOffset = i
+          endOffset = i + 1
+        }
+        if (startOffset < 0) return null
+        while (index.text[startOffset] === " ") startOffset++
+        while (index.text[endOffset - 1] === " ") endOffset--
+        if (startOffset >= endOffset) return null
+        return {
+          quote: index.text.slice(startOffset, endOffset),
+          startOffset,
+          endOffset,
+          prefix: index.text.slice(Math.max(0, startOffset - 32), startOffset),
+          suffix: index.text.slice(endOffset, endOffset + 32),
+        }
+      }
+
+      function paragraphBlocks(container) {
+        return [...container.querySelectorAll(paragraphSelector)].filter(
+          (block) => !block.querySelector(paragraphSelector),
+        )
+      }
+
+      function applyTranslation(html, mode) {
+        const oldY = window.scrollY
+        const previous = original.hidden ? translation : original
+        const previousBlocks = paragraphBlocks(previous).filter(
+          (block) => !block.closest("[data-suhui-translation]"),
+        )
+        const visibleIndex = previousBlocks.findIndex(
+          (block) => block.getBoundingClientRect().bottom > 0,
+        )
+        const oldTop = previousBlocks[visibleIndex]?.getBoundingClientRect().top
+
+        for (const block of original.querySelectorAll("[data-suhui-translation]")) block.remove()
+        translation.replaceChildren()
+        translationHTML = html ?? ""
+        translationMode = mode
+        original.hidden = !!translationHTML && mode === "translatedOnly"
+        translation.hidden = true
+        translation.classList.toggle("translated-only", original.hidden)
+        const source = paragraphBlocks(original)
+        if (translationHTML) {
+          const fragment = safeFragment(translationHTML)
+          const translated = paragraphBlocks(fragment)
+          const coversAllText =
+            collapseWhitespace(translated.map((b) => b.textContent).join(" ")).trim() ===
+            collapseWhitespace(fragment.textContent).trim()
+          if (
+            !original.hidden &&
+            source.length &&
+            source.length === translated.length &&
+            coversAllText
+          ) {
+            source.forEach((block, index) => {
+              const text = translated[index]
+              if (
+                collapseWhitespace(text.textContent).trim() ===
+                collapseWhitespace(block.textContent).trim()
+              )
+                return
+              const row = document.createElement("div")
+              row.className = "suhui-translation-block"
+              row.dataset.suhuiTranslation = "true"
+              row.append(...text.childNodes)
+              if (["li", "td", "th"].includes(block.localName)) block.append(row)
+              else block.after(row)
+            })
+          } else {
+            translation.append(fragment)
+            translation.hidden = false
+          }
+        }
+
+        const after = original.hidden ? paragraphBlocks(translation) : source
+        const anchor = after[visibleIndex]
+        if (anchor && oldTop !== undefined) {
+          window.scrollTo(0, window.scrollY + anchor.getBoundingClientRect().top - oldTop)
+        } else {
+          window.scrollTo(0, oldY)
+        }
+      }
+
+      function setDocument(documentData) {
+        const bodyChanged =
+          documentData.html !== undefined &&
+          (sourceHTML !== documentData.html || baseURL !== documentData.baseURL)
+        const article = original.hidden ? translation : original
+        const top = bodyChanged || window.scrollY <= 0 ? null : article.getBoundingClientRect().top
+        if (title.textContent !== documentData.title) title.textContent = documentData.title
+        if (byline.textContent !== documentData.byline) byline.textContent = documentData.byline
+        if (!bodyChanged) {
+          if (top !== null) {
+            const shift = article.getBoundingClientRect().top - top
+            if (shift) window.scrollBy(0, shift)
+          }
+          return
+        }
+        sourceHTML = documentData.html
+        baseURL = documentData.baseURL
+        original.replaceChildren(safeFragment(sourceHTML))
+        reportedScroll = false
+        applyTranslation("", "bilingual")
+        applyHighlights(documentData.highlights)
+      }
+
+      function setAppearance({ font, size, lineHeight, theme, link, mark }) {
+        const root = document.documentElement
+        const wasDark = root.dataset.theme === "dark"
+        root.dataset.theme = theme
+        if (link) root.style.setProperty("--link", link)
+        if (mark) root.style.setProperty("--mark", mark + (theme === "dark" ? "40" : "55"))
+        root.style.setProperty("--font", family[font])
+        root.style.setProperty("--size", size + "px")
+        root.style.setProperty("--leading", lineHeight)
+        if (wasDark !== (theme === "dark")) {
+          original.replaceChildren(safeFragment(sourceHTML))
+          reportedScroll = false
+          applyHighlights(highlights)
+          applyTranslation(translationHTML, translationMode)
+        }
+      }
+
+      Object.assign(window, {
+        getSelectionAnchor,
+        clearSelection,
+        scrollToHighlight,
+        applyHighlights,
+        applyTranslation,
+        setDocument,
+        setAppearance,
+      })
+
+      function updateReadingProgress() {
+        const available = document.documentElement.scrollHeight - window.innerHeight
+        const fraction = available > 0 ? Math.min(1, Math.max(0, window.scrollY / available)) : 0
+        progress.style.width = fraction * 100 + "%"
+      }
+
+      new ResizeObserver(updateReadingProgress).observe(document.querySelector("main"))
+      window.addEventListener("resize", updateReadingProgress)
+      window.addEventListener(
+        "scroll",
+        () => {
+          updateReadingProgress()
+          if (!reportedScroll && window.scrollY > 40) {
+            reportedScroll = true
+            window.webkit.messageHandlers.suhuiReader.postMessage({ type: "userScrolled" })
+          }
+        },
+        { passive: true },
+      )
+
+      document.addEventListener("click", (event) => {
+        const image = event.target.closest("img")
+        const link = event.target.closest("a[href]")
+        const imageURL = httpURL(image?.dataset.suhuiImage || image?.currentSrc)
+        const linkURL = httpURL(link?.getAttribute("href"))
+        if (link) event.preventDefault()
+        if (imageURL || linkURL) {
+          window.webkit.messageHandlers.suhuiReader.postMessage(
+            imageURL ? { type: "imageTap", url: imageURL } : { type: "linkTap", url: linkURL },
+          )
+        }
+      })
+    </script>
+  </body>
+</html>

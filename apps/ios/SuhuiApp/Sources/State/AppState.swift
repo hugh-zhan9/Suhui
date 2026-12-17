@@ -1,0 +1,1124 @@
+import Foundation
+import Network
+import Observation
+import SuhuiCore
+
+enum AppError: LocalizedError {
+    case invalidServer, unhealthyServer, disconnected, missingEntry, missingReadability, offline, emptyNote
+    case pairingCredentialsRequired, invalidPairingCode, mismatchedServer
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidServer: "请输入有效的 HTTP 或 HTTPS 服务器地址。"
+        case .unhealthyServer: "服务器未通过健康检查。"
+        case .disconnected: "请先连接服务器。"
+        case .missingEntry: "服务器上找不到这篇文章。"
+        case .missingReadability: "服务器未能提取全文。"
+        case .offline: "请连接服务器后重试。"
+        case .emptyNote: "请输入笔记内容。"
+        case .pairingCredentialsRequired: "服务器需要登录。请扫描含配对码或 Token 的二维码，或手动登录。"
+        case .invalidPairingCode: "配对码无效或已过期，请刷新二维码后重试。"
+        case .mismatchedServer: "该地址对应的不是同一台溯洄服务器。"
+        }
+    }
+}
+
+@MainActor @Observable
+final class AppState {
+    let preferences = ReaderPreferences()
+    private let keychain = KeychainCredentialsStore(service: "io.suhui.ios")
+    private let monitor = NWPathMonitor()
+    private let defaults = UserDefaults.standard
+    private(set) var lastServerURL: URL?
+    private(set) var lastServerId: String?
+    private(set) var credentials: ServerCredentials?
+    private(set) var apiClient: SuhuiAPIClient?
+    private(set) var sqliteStore: SQLiteStore?
+    private(set) var imageCache: ImageDiskCache?
+    private var syncEngine: SyncEngine?
+    private var sseTask: Task<Void, Never>?
+    private var heartbeatTask: Task<Void, Never>?
+    private var eventSyncTask: Task<Void, Never>?
+    private var lastNetworkFingerprint: String?
+    private var networkChangedWhileInactive = false
+    private var backgroundedAt: Date?
+    private var networkChangeTask: Task<Void, Never>?
+    private var endpointProbeTask: Task<Bool, Never>?
+    private var lastCapabilitiesAt: Date?
+    private var lastAutoProbeFailedAt: Date?
+    private var bootstrapTask: Task<Void, Never>?
+    private var syncTask: Task<Bool, Never>?
+    private var prefetchTask: Task<Void, Error>?
+    private var feedReadabilityWrite: Task<Void, Never>?
+    private var pendingReadStateIDs: Set<String> = []
+    private var localMutationVersion = 0
+    private var needsSync = false
+    private var needsFlush = false
+    private var needsPrefetch = false
+    private var isActive = false
+    private var isChangingConnection = false
+    private(set) var sessionID = UUID()
+
+    private(set) var isBootstrapping = true
+    private(set) var isConnected = false
+    private(set) var isOnline = true
+    private(set) var isSyncing = false
+    private(set) var isSwitchingEndpoint = false
+    private(set) var sseConnected = false
+    private(set) var lastSyncAt: Date?
+    private(set) var pendingOpsCount = 0
+    private(set) var cachedEntriesCount = 0
+    private(set) var imageCacheBytes = 0
+    private(set) var pendingOps: [PendingOutboxOp] = []
+
+    var canUseServer: Bool { isOnline && isConnected && !authenticationExpired }
+    private(set) var dataRevision = 0
+    private(set) var authenticationExpired = false
+    var errorBanner: String?
+    var pendingPairingURL: URL?
+
+    private(set) var subscriptions: [SubscriptionItem] = []
+    private(set) var feedsById: [String: FeedItem] = [:]
+    private(set) var unreadById: [String: Int] = [:]
+    private(set) var collections: Set<String> = []
+    private(set) var readingQueue: [ReadingQueueItem] = []
+    private(set) var capabilities: ServerCapabilities?
+    private(set) var latestTranslationProgress: TranslationProgressEvent?
+
+    func displayFeedName(feedId: String?, fallback: String = "未知来源") -> String {
+        guard let feedId else { return fallback }
+        let feed = feedsById[feedId]
+        let title = subscriptions.first { $0.feedId == feedId }?.title
+        return displayTitle(title, fallback: displayTitle(feed?.title, fallback: feed?.url ?? fallback))
+    }
+
+    func bootstrapFromLocal() async {
+        if let bootstrapTask {
+            await bootstrapTask.value
+            return
+        }
+        guard isBootstrapping else { return }
+        monitor.pathUpdateHandler = { [weak self] path in
+            let online = path.status == .satisfied
+            let interfaces = path.availableInterfaces.map { "\($0.type):\($0.name)" }.sorted().joined(separator: ",")
+            let fingerprint = "\(online):\(path.isExpensive):\(path.isConstrained):\(interfaces)"
+            Task { @MainActor in await self?.networkPathChanged(online: online, fingerprint: fingerprint) }
+        }
+        let task = Task {
+            defer { isBootstrapping = false }
+            do {
+                lastServerURL = defaults.url(forKey: "server.lastURL")
+                lastServerId = defaults.string(forKey: "server.lastID")
+                try prepareStorage()
+                if let credentials = try keychain.load() {
+                    configure(credentials)
+                    try await reloadSnapshot()
+                }
+            } catch {
+                report(error)
+            }
+            monitor.start(queue: DispatchQueue(label: "io.suhui.ios.network"))
+            if isActive {
+                Task { await becomeActive() }
+            }
+        }
+        bootstrapTask = task
+        await task.value
+        bootstrapTask = nil
+    }
+
+    func probeServer(urlString: String) async throws -> (URL, AuthStatus) {
+        guard let url = ServerEndpointURL.parseUserInput(urlString) else { throw AppError.invalidServer }
+        return (url, try await probeServer(url: url))
+    }
+
+    func probeServer(url: URL) async throws -> AuthStatus {
+        let client = SuhuiAPIClient(baseURL: url, tokenProvider: { nil })
+        guard try await client.health() else { throw AppError.unhealthyServer }
+        return try await client.authStatus()
+    }
+
+    func connectWithPairing(_ payload: PairingPayload, deviceName: String) async throws {
+        if let code = payload.code {
+            let client = SuhuiAPIClient(baseURL: payload.baseURL, tokenProvider: { nil })
+            let claim: PairingClaimResponse
+            do {
+                claim = try await client.claimPairingCode(code: code, deviceName: deviceName)
+            } catch SuhuiAPIError.unauthorized {
+                throw AppError.invalidPairingCode
+            }
+            if let token = claim.token {
+                try await connect(.init(baseURL: payload.baseURL, token: token, sessionId: claim.sessionId))
+            } else {
+                try await connectWithoutAuth(url: payload.baseURL)
+            }
+        } else if let token = payload.token {
+            try await connectWithToken(url: payload.baseURL, token: token)
+        } else {
+            let status = try await probeServer(url: payload.baseURL)
+            guard !status.required else { throw AppError.pairingCredentialsRequired }
+            try await connectWithoutAuth(url: payload.baseURL)
+        }
+    }
+
+    func connectWithPassword(url: URL, password: String, deviceName: String) async throws {
+        let client = SuhuiAPIClient(baseURL: url, tokenProvider: { nil })
+        let login = try await client.login(password: password, deviceName: deviceName)
+        try await connect(.init(baseURL: url, token: login.token, sessionId: login.sessionId))
+    }
+
+    func connectWithToken(url: URL, token: String) async throws {
+        try await connect(.init(baseURL: url, token: token))
+    }
+
+    func connectWithoutAuth(url: URL) async throws {
+        try await connect(.init(baseURL: url))
+    }
+
+    private func connect(_ credentials: ServerCredentials) async throws {
+        let client = SuhuiAPIClient(baseURL: credentials.baseURL, tokenProvider: { credentials.token })
+        let capabilities = try await client.capabilities()
+        guard !isChangingConnection else { throw AppError.disconnected }
+        try prepareStorage()
+        isChangingConnection = true
+        sessionID = UUID()
+        networkChangeTask?.cancel()
+        endpointProbeTask?.cancel()
+        networkChangedWhileInactive = false
+        backgroundedAt = nil
+        stopSSE()
+        do {
+            defer { isChangingConnection = false }
+            let running = syncTask
+            running?.cancel()
+            _ = await running?.value
+            let prefetching = prefetchTask
+            prefetching?.cancel()
+            _ = await prefetching?.result
+            _ = await endpointProbeTask?.value
+            let isSameServer: Bool
+            if let existingId = lastServerId, let remoteId = capabilities.serverId {
+                isSameServer = existingId == remoteId
+            } else {
+                isSameServer = lastServerURL == nil || lastServerURL == credentials.baseURL
+            }
+            let enriched: ServerCredentials
+            if isSameServer {
+                let knownURLs = (self.credentials?.allURLs ?? []) + (lastServerURL.map { [$0] } ?? [])
+                enriched = ServerCredentials(
+                    baseURL: credentials.baseURL, token: credentials.token, sessionId: credentials.sessionId,
+                    alternateURLs: credentials.alternateURLs + knownURLs, serverId: credentials.serverId ?? lastServerId
+                ).switchingBaseURL(to: credentials.baseURL, capabilities: capabilities)
+            } else {
+                try await sqliteStore?.resetAll()
+                try await imageCache?.clearAll()
+                imageCacheBytes = 0
+                preferences.recentSearches = []
+                preferences.feedReadability = [:]
+                enriched = credentials.mergingServerCapabilities(capabilities)
+            }
+            try keychain.save(enriched)
+            defaults.set(enriched.baseURL, forKey: "server.lastURL")
+            lastServerURL = enriched.baseURL
+            if let sid = enriched.serverId {
+                defaults.set(sid, forKey: "server.lastID")
+                lastServerId = sid
+            } else if !isSameServer {
+                defaults.removeObject(forKey: "server.lastID")
+                lastServerId = nil
+            }
+            isConnected = false
+            authenticationExpired = false
+            latestTranslationProgress = nil
+            errorBanner = nil
+            configure(enriched)
+            self.capabilities = capabilities
+            lastCapabilitiesAt = Date()
+            try await reloadSnapshot()
+        } catch {
+            startSSE()
+            throw error
+        }
+        _ = await syncNow(prefetchOffline: true)
+        startSSE()
+    }
+
+    private func prepareStorage() throws {
+        if sqliteStore == nil {
+            let directory = try FileManager.default.url(for: .applicationSupportDirectory,
+                                                       in: .userDomainMask, appropriateFor: nil, create: true)
+            sqliteStore = try SQLiteStore(url: directory.appendingPathComponent("suhui-ios.sqlite"))
+        }
+        if imageCache == nil {
+            let directory = try FileManager.default.url(for: .cachesDirectory,
+                                                       in: .userDomainMask, appropriateFor: nil, create: true)
+            imageCache = try ImageDiskCache(directory: directory.appendingPathComponent("suhui-images"))
+        }
+    }
+
+    private func configure(_ credentials: ServerCredentials) {
+        self.credentials = credentials
+        let client = SuhuiAPIClient(baseURL: credentials.baseURL, tokenProvider: { credentials.token },
+                                    onUnauthorized: unauthorizedHandler())
+        apiClient = client
+        if let sqliteStore, let imageCache {
+            syncEngine = SyncEngine(api: client, store: sqliteStore, imageCache: imageCache)
+        }
+    }
+
+    private func adoptCapabilities(_ caps: ServerCapabilities) throws {
+        capabilities = caps
+        lastCapabilitiesAt = Date()
+        if let creds = credentials {
+            let updated = creds.mergingServerCapabilities(caps)
+            if updated != creds {
+                try keychain.save(updated)
+                credentials = updated
+                if let sid = updated.serverId {
+                    defaults.set(sid, forKey: "server.lastID")
+                    lastServerId = sid
+                }
+            }
+        }
+    }
+
+    private func applyEndpointSwitch(to newURL: URL, capabilities caps: ServerCapabilities?) throws {
+        guard let creds = credentials, !isChangingConnection else { throw AppError.disconnected }
+        let updated = creds.switchingBaseURL(to: newURL, capabilities: caps)
+        try keychain.save(updated)
+        defaults.set(updated.baseURL, forKey: "server.lastURL")
+        lastServerURL = updated.baseURL
+        if let sid = updated.serverId {
+            defaults.set(sid, forKey: "server.lastID")
+            lastServerId = sid
+        }
+        if let caps {
+            capabilities = caps
+            lastCapabilitiesAt = Date()
+            if isOnline && !authenticationExpired { isConnected = true }
+        }
+        if updated.baseURL != creds.baseURL {
+            prefetchTask?.cancel()
+            configure(updated)
+            errorBanner = nil
+            stopSSE()
+            startSSE()
+        } else if updated != creds {
+            credentials = updated
+        }
+    }
+
+    private func probeAndSwitchEndpointIfNeeded(force: Bool) async -> Bool {
+        if let existing = endpointProbeTask { return await existing.value }
+        guard !isChangingConnection, isOnline, !authenticationExpired, let creds = credentials else { return false }
+        if !force && creds.alternateURLs.isEmpty { return false }
+        if !force, let lastFailed = lastAutoProbeFailedAt, Date().timeIntervalSince(lastFailed) < 3 { return false }
+
+        let session = sessionID
+        let task = Task {
+            isSwitchingEndpoint = true
+            defer {
+                isSwitchingEndpoint = false
+                endpointProbeTask = nil
+            }
+            let result = await SuhuiAPIClient.resolveReachableEndpoint(
+                candidates: creds.allURLs, token: creds.token, expectedServerId: creds.serverId
+            )
+            guard !Task.isCancelled, session == sessionID, !isChangingConnection,
+                  let current = credentials else { return false }
+            if let result, current.allURLs.contains(result.url),
+               current.serverId == nil || result.capabilities.serverId == current.serverId {
+                lastAutoProbeFailedAt = nil
+                do {
+                    try applyEndpointSwitch(to: result.url, capabilities: result.capabilities)
+                    return true
+                } catch {
+                    report(error)
+                    return false
+                }
+            }
+            lastAutoProbeFailedAt = Date()
+            return false
+        }
+        endpointProbeTask = task
+        return await task.value
+    }
+
+    func isKnownSameServer(url: URL) -> Bool {
+        credentials?.allURLs.contains(url) == true || lastServerURL == url
+    }
+
+    func reconnectNow() async {
+        errorBanner = nil
+        lastAutoProbeFailedAt = nil
+        let running = syncTask
+        running?.cancel()
+        stopSSE()
+        _ = await running?.value
+        _ = await probeAndSwitchEndpointIfNeeded(force: true)
+        startSSE()
+        _ = await syncNow()
+    }
+
+    func addAlternateServer(urlString: String) async throws -> URL {
+        guard let url = ServerEndpointURL.parseUserInput(urlString) else { throw AppError.invalidServer }
+        guard let creds = credentials, !isChangingConnection else { throw AppError.disconnected }
+        let session = sessionID
+        let client = SuhuiAPIClient(baseURL: url, tokenProvider: { creds.token })
+        let caps: ServerCapabilities?
+        do {
+            caps = try await client.capabilities(timeout: 3)
+        } catch SuhuiAPIError.networkError {
+            caps = nil
+        }
+        guard session == sessionID, let current = credentials, !isChangingConnection else { throw AppError.disconnected }
+
+        var updated = current.addingAlternateURL(url)
+        if let caps {
+            if let expectedId = current.serverId, caps.serverId != expectedId { throw AppError.mismatchedServer }
+            if !isConnected {
+                endpointProbeTask?.cancel()
+                try applyEndpointSwitch(to: url, capabilities: caps)
+                _ = await syncNow()
+                return url
+            }
+            updated = updated.mergingServerCapabilities(caps)
+        }
+        try keychain.save(updated)
+        credentials = updated
+        if let sid = updated.serverId {
+            defaults.set(sid, forKey: "server.lastID")
+            lastServerId = sid
+        }
+        return url
+    }
+
+    func removeAlternateServer(_ url: URL) {
+        guard let creds = credentials else { return }
+        let updated = creds.removingAlternateURL(url)
+        do {
+            try keychain.save(updated)
+            credentials = updated
+        } catch {
+            report(error)
+        }
+    }
+
+    func selectServerEndpoint(_ url: URL) async throws {
+        guard let creds = credentials, !isChangingConnection else { throw AppError.disconnected }
+        let session = sessionID
+        let client = SuhuiAPIClient(baseURL: url, tokenProvider: { creds.token })
+        let caps = try await client.capabilities(timeout: 5)
+        guard session == sessionID, let current = credentials, !isChangingConnection else { throw AppError.disconnected }
+        if let expectedId = current.serverId, caps.serverId != expectedId { throw AppError.mismatchedServer }
+        endpointProbeTask?.cancel()
+        try applyEndpointSwitch(to: url, capabilities: caps)
+        _ = await syncNow()
+    }
+
+    func disconnect(clearLocalData: Bool) async throws {
+        guard !isChangingConnection else { throw AppError.disconnected }
+        isChangingConnection = true
+        defer { isChangingConnection = false }
+        sessionID = UUID()
+        networkChangeTask?.cancel()
+        endpointProbeTask?.cancel()
+        networkChangedWhileInactive = false
+        backgroundedAt = nil
+        stopSSE()
+        let running = syncTask
+        running?.cancel()
+        _ = await running?.value
+        let prefetching = prefetchTask
+        prefetching?.cancel()
+        _ = await prefetching?.result
+        _ = await endpointProbeTask?.value
+        if let apiClient { _ = try? await apiClient.logout() }
+        try keychain.clear()
+        credentials = nil
+        apiClient = nil
+        syncEngine = nil
+        isConnected = false
+        authenticationExpired = false
+        capabilities = nil
+        latestTranslationProgress = nil
+        errorBanner = nil
+        if clearLocalData {
+            try await sqliteStore?.resetAll()
+            try await imageCache?.clearAll()
+            defaults.removeObject(forKey: "server.lastID")
+            lastServerId = nil
+            preferences.recentSearches = []
+            preferences.feedReadability = [:]
+        }
+        subscriptions = []
+        feedsById = [:]
+        unreadById = [:]
+        collections = []
+        readingQueue = []
+        lastSyncAt = nil
+        cachedEntriesCount = 0
+        pendingOpsCount = 0
+        imageCacheBytes = 0
+        pendingOps = []
+    }
+
+    func requireClient() throws -> SuhuiAPIClient {
+        guard let apiClient else { throw AppError.disconnected }
+        return apiClient
+    }
+
+    func setFeedReadability(feedId: String?, enabled: Bool) {
+        guard let feedId else { return }
+        preferences.feedReadability[feedId] = enabled
+        guard canUseServer, !isChangingConnection, let apiClient else { return }
+        feedReadabilityWrite = Task { [previous = feedReadabilityWrite, session = sessionID] in
+            await previous?.value
+            guard session == sessionID else { return }
+            _ = try? await apiClient.updateFeedReadability(feedId: feedId, enabled: enabled)
+        }
+    }
+
+    func resetFeedReadability() {
+        preferences.feedReadability = [:]
+        guard canUseServer, !isChangingConnection, let apiClient else { return }
+        feedReadabilityWrite = Task { [previous = feedReadabilityWrite, session = sessionID] in
+            await previous?.value
+            guard session == sessionID else { return }
+            _ = try? await apiClient.resetFeedReadability()
+        }
+    }
+
+    @discardableResult
+    func syncNow(prefetchOffline: Bool = false) async -> Bool {
+        guard !isChangingConnection, isOnline, !authenticationExpired, syncEngine != nil else { return false }
+        needsSync = true
+        if prefetchOffline { needsPrefetch = true }
+        return await runSync().value
+    }
+
+    private func runSync() -> Task<Bool, Never> {
+        if let syncTask { return syncTask }
+        let session = sessionID
+        let task = Task {
+            isSyncing = true
+            defer {
+                isSyncing = false
+                syncTask = nil
+                pendingReadStateIDs.removeAll()
+                needsSync = false
+                needsFlush = false
+                needsPrefetch = false
+            }
+            var hasAttemptedFailover = false
+            while (needsSync || needsFlush || !pendingReadStateIDs.isEmpty) && isOnline && !authenticationExpired {
+                guard let engine = self.syncEngine else { return false }
+                let failedReadIDs = pendingReadStateIDs
+                let wasSync = failedReadIDs.isEmpty && needsSync
+                let wasFlush = failedReadIDs.isEmpty && needsFlush
+                do {
+                    try Task.checkCancellation()
+                    let didRequest: Bool
+                    if !failedReadIDs.isEmpty {
+                        pendingReadStateIDs.removeAll()
+                        try await engine.reconcileReadStates(entryIds: Array(failedReadIDs))
+                        didRequest = true
+                    } else if wasSync {
+                        needsSync = false
+                        needsFlush = false
+                        if capabilities == nil || Date().timeIntervalSince(lastCapabilitiesAt ?? .distantPast) > 60 {
+                            let caps = try await requireClient().capabilities()
+                            guard session == sessionID else { return false }
+                            try adoptCapabilities(caps)
+                        }
+                        didRequest = try await engine.syncNow()
+                        let write = feedReadabilityWrite
+                        await write?.value
+                        let localReadability = preferences.feedReadability
+                        if !Task.isCancelled, write == feedReadabilityWrite,
+                           let remote = try? await requireClient().getSettings().feedReadability,
+                           !Task.isCancelled, session == sessionID, write == feedReadabilityWrite,
+                           localReadability == preferences.feedReadability {
+                            preferences.feedReadability.merge(remote) { _, server in server }
+                        }
+                    } else {
+                        needsFlush = false
+                        didRequest = try await engine.flushPendingOps()
+                    }
+                    try Task.checkCancellation()
+                    try await reloadSnapshot()
+                    if didRequest && isOnline && !authenticationExpired { isConnected = true }
+                } catch {
+                    guard session == sessionID, !Task.isCancelled else { return false }
+                    if case SuhuiAPIError.networkError = error,
+                       !hasAttemptedFailover, isOnline, !authenticationExpired,
+                       !(credentials?.alternateURLs.isEmpty ?? true) {
+                        hasAttemptedFailover = true
+                        let reachable = await probeAndSwitchEndpointIfNeeded(force: true)
+                        guard session == sessionID, !Task.isCancelled else { return false }
+                        if reachable {
+                            needsSync = needsSync || wasSync
+                            needsFlush = needsFlush || wasFlush
+                            pendingReadStateIDs.formUnion(failedReadIDs)
+                            continue
+                        }
+                    }
+                    isConnected = false
+                    report(error)
+                    return false
+                }
+            }
+            if needsPrefetch && !Task.isCancelled && isOnline && !authenticationExpired, let syncEngine {
+                needsPrefetch = false
+                startPrefetch(using: syncEngine)
+            }
+            return !Task.isCancelled && isOnline && !authenticationExpired
+        }
+        syncTask = task
+        return task
+    }
+
+    func backgroundRefresh() async -> Bool {
+        guard !Task.isCancelled else { return false }
+        let ok = await syncNow()
+        if ok, !Task.isCancelled, let syncEngine {
+            _ = await startPrefetch(using: syncEngine).result
+        }
+        return ok && !Task.isCancelled
+    }
+
+    func cancelSync() {
+        syncTask?.cancel()
+        prefetchTask?.cancel()
+    }
+
+    @discardableResult
+    private func startPrefetch(using engine: SyncEngine) -> Task<Void, Error> {
+        if let prefetchTask { return prefetchTask }
+        let session = sessionID
+        let maxUnread = preferences.offlineUnreadLimit
+        let translationLanguage = capabilities?.translation == true ? preferences.defaultTranslationLanguage : nil
+        let prefetchImages = preferences.offlinePrefetchImages
+        let task = Task {
+            defer { prefetchTask = nil }
+            try Task.checkCancellation()
+            guard session == sessionID, !isChangingConnection else { throw AppError.disconnected }
+            guard isOnline else { throw AppError.offline }
+            guard !authenticationExpired else { throw SuhuiAPIError.unauthorized }
+            let didFetch: Bool
+            do {
+                didFetch = try await engine.prefetchOfflineContent(
+                    maxUnread: maxUnread,
+                    translationLanguage: translationLanguage,
+                    prefetchImages: prefetchImages
+                )
+            } catch {
+                if !(error is CancellationError), session == sessionID {
+                    let previousCount = cachedEntriesCount
+                    try? await refreshCacheStats()
+                    if cachedEntriesCount != previousCount { dataRevision += 1 }
+                }
+                throw error
+            }
+            try Task.checkCancellation()
+            if didFetch { dataRevision += 1 }
+            try await refreshCacheStats()
+        }
+        prefetchTask = task
+        return task
+    }
+
+    private func reloadSnapshot() async throws {
+        guard let sqliteStore else { return }
+        let session = sessionID
+        while true {
+            let version = localMutationVersion
+            let snapshot = try await sqliteStore.loadSnapshot()
+            try Task.checkCancellation()
+            guard session == sessionID else { return }
+            guard version == localMutationVersion else { continue }
+            subscriptions = snapshot.subscriptions
+            feedsById = Dictionary(uniqueKeysWithValues: snapshot.feeds.map { ($0.id, $0) })
+            unreadById = Dictionary(uniqueKeysWithValues: snapshot.unread.map { ($0.id, $0.count) })
+            collections = Set(snapshot.collections.map(\.entryId))
+            readingQueue = snapshot.readingQueue
+            cachedEntriesCount = snapshot.cachedEntriesCount
+            pendingOps = snapshot.pendingOps
+            pendingOpsCount = snapshot.pendingOps.count
+            lastSyncAt = snapshot.lastSyncTime.map { Date(timeIntervalSince1970: Double($0) / 1_000) }
+            dataRevision += 1
+            return
+        }
+    }
+
+    func refreshAllFeeds() async throws {
+        let result = try await requireClient().refreshAllFeeds()
+        if result.failCount > 0 {
+            errorBanner = "已刷新 \(result.successCount) 个订阅源，\(result.failCount) 个失败"
+        }
+        await syncNow()
+    }
+
+    func refreshFeed(feedId: String) async throws {
+        _ = try await requireClient().refreshFeed(feedId: feedId)
+        await syncNow()
+    }
+
+    @discardableResult
+    func markEntriesRead(entryIds: [String], read: Bool) async -> Bool {
+        guard !isChangingConnection, let sqliteStore, !entryIds.isEmpty else { return false }
+        let session = sessionID
+        do {
+            for start in stride(from: 0, to: entryIds.count, by: 500) {
+                guard session == sessionID else { return false }
+                let batch = Array(entryIds[start..<min(start + 500, entryIds.count)])
+                try await sqliteStore.markEntriesRead(entryIds: batch, read: read, enqueue: true)
+            }
+            guard session == sessionID else { return false }
+            try await didChangeLocally()
+            return session == sessionID
+        } catch {
+            report(error)
+            return false
+        }
+    }
+
+    func toggleStar(entryId: String, feedId: String?, view: Int) async {
+        guard !isChangingConnection, let sqliteStore else { return }
+        let session = sessionID
+        do {
+            let starred = !collections.contains(entryId)
+            try await sqliteStore.setEntryStar(entryId: entryId, feedId: feedId, view: view, starred: starred)
+            guard session == sessionID else { return }
+            if starred { collections.insert(entryId) } else { collections.remove(entryId) }
+            try await didChangeLocally()
+        } catch { report(error) }
+    }
+
+    func toggleReadingQueue(entryId: String) async {
+        await updateReadingQueue(entryId: entryId, status: isQueued(entryId) ? nil : .pending)
+    }
+
+    func completeReadingQueue(entryId: String) async {
+        await updateReadingQueue(entryId: entryId, status: .completed)
+    }
+
+    func removeReadingQueue(entryId: String) async {
+        await updateReadingQueue(entryId: entryId, status: nil)
+    }
+
+    private func updateReadingQueue(entryId: String, status: ReadingQueueStatus?) async {
+        guard !isChangingConnection, let sqliteStore else { return }
+        let session = sessionID
+        do {
+            try await sqliteStore.changeReadingQueue(entryId: entryId, status: status)
+            guard session == sessionID else { return }
+            try await didChangeLocally()
+        } catch { report(error) }
+    }
+
+    func isQueued(_ entryId: String) -> Bool {
+        readingQueue.contains { $0.entryId == entryId && $0.status == .pending }
+    }
+
+    private func didChangeLocally() async throws {
+        localMutationVersion += 1
+        let session = sessionID
+        try await reloadSnapshot()
+        if session == sessionID, !isChangingConnection, isOnline, !authenticationExpired, syncEngine != nil {
+            needsFlush = true
+            _ = runSync()
+        }
+    }
+
+    func createNote(entryId: String, content: String) async throws {
+        guard !isChangingConnection, let sqliteStore else { throw AppError.disconnected }
+        let session = sessionID
+        let content = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !content.isEmpty else { throw AppError.emptyNote }
+        if canUseServer {
+            let note = try await requireClient().createNote(entryId: entryId, content: content)
+            guard session == sessionID else { return }
+            try await sqliteStore.upsertNote(note)
+            guard session == sessionID else { return }
+            dataRevision += 1
+        } else {
+            let now = Int64(Date().timeIntervalSince1970 * 1_000)
+            try await sqliteStore.stageNote(.init(id: UUID().uuidString, entryId: entryId, content: content,
+                                                 createdAt: now, updatedAt: now))
+            guard session == sessionID else { return }
+            try await didChangeLocally()
+        }
+    }
+
+    func updateNote(note: EntryNote, content: String, resolveConflict: Bool = false) async throws {
+        guard !isChangingConnection, let sqliteStore else { throw AppError.disconnected }
+        let session = sessionID
+        let content = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !content.isEmpty else { throw AppError.emptyNote }
+        if !resolveConflict && (pendingOps.contains(where: { $0.annotationID == note.id }) || !canUseServer) {
+            _ = await syncTask?.value
+            guard session == sessionID else { return }
+            let now = max(note.updatedAt + 1, Int64(Date().timeIntervalSince1970 * 1_000))
+            try await sqliteStore.stageNote(.init(id: note.id, entryId: note.entryId, content: content,
+                                                 createdAt: note.createdAt, updatedAt: now),
+                                            expectedUpdatedAt: note.updatedAt)
+            guard session == sessionID else { return }
+            try await didChangeLocally()
+            return
+        }
+
+        guard canUseServer else { throw AppError.offline }
+        let updated = try await requireClient().updateNote(id: note.id, content: content,
+                                                          expectedUpdatedAt: note.updatedAt)
+        guard session == sessionID else { return }
+        if resolveConflict {
+            try await sqliteStore.resolveNoteConflict(with: updated)
+            guard session == sessionID else { return }
+            localMutationVersion += 1
+            try await reloadSnapshot()
+        } else {
+            try await sqliteStore.upsertNote(updated)
+            guard session == sessionID else { return }
+            dataRevision += 1
+        }
+    }
+
+    func deleteNote(id: String) async throws {
+        guard !isChangingConnection, let sqliteStore else { throw AppError.disconnected }
+        let session = sessionID
+        if pendingOps.contains(where: { $0.annotationID == id }) || !canUseServer {
+            _ = await syncTask?.value
+            guard session == sessionID else { return }
+            try await sqliteStore.stageAnnotationDeletion(id: id, kind: .note)
+            guard session == sessionID else { return }
+            try await didChangeLocally()
+        } else {
+            try await requireClient().deleteNote(id: id)
+            guard session == sessionID else { return }
+            try await sqliteStore.markNoteDeleted(id: id)
+            guard session == sessionID else { return }
+            dataRevision += 1
+        }
+    }
+
+    func createHighlight(entryId: String, source: String, quote: String, prefix: String, suffix: String,
+                         startOffset: Int, endOffset: Int) async throws {
+        guard !isChangingConnection, let sqliteStore else { throw AppError.disconnected }
+        let session = sessionID
+        if canUseServer {
+            let highlight = try await requireClient().createHighlight(
+                entryId: entryId, source: source, quote: quote, prefix: prefix, suffix: suffix,
+                startOffset: startOffset, endOffset: endOffset
+            )
+            guard session == sessionID else { return }
+            try await sqliteStore.upsertHighlight(highlight)
+            guard session == sessionID else { return }
+            dataRevision += 1
+        } else {
+            let entry = try await sqliteStore.loadEntryDetail(id: entryId)
+            let html = source == "readability" ? entry?.readabilityContent : entry?.content
+            guard let html else { throw AppError.missingEntry }
+            let anchor = try SuhuiCore.createHighlightAnchor(text: articleText(html: html), quote: quote,
+                                                             prefix: prefix, suffix: suffix,
+                                                             startOffset: startOffset, endOffset: endOffset)
+            let now = Int64(Date().timeIntervalSince1970 * 1_000)
+            guard session == sessionID else { return }
+            try await sqliteStore.stageHighlight(.init(
+                id: UUID().uuidString, entryId: entryId, source: source, quote: anchor.quote,
+                prefix: anchor.prefix, suffix: anchor.suffix, startOffset: anchor.startOffset,
+                endOffset: anchor.endOffset, status: anchor.status, createdAt: now, updatedAt: now
+            ))
+            guard session == sessionID else { return }
+            try await didChangeLocally()
+        }
+    }
+
+    func deleteHighlight(id: String) async throws {
+        guard !isChangingConnection, let sqliteStore else { throw AppError.disconnected }
+        let session = sessionID
+        if pendingOps.contains(where: { $0.annotationID == id }) || !canUseServer {
+            _ = await syncTask?.value
+            guard session == sessionID else { return }
+            try await sqliteStore.stageAnnotationDeletion(id: id, kind: .highlight)
+            guard session == sessionID else { return }
+            try await didChangeLocally()
+        } else {
+            try await requireClient().deleteHighlight(id: id)
+            guard session == sessionID else { return }
+            try await sqliteStore.markHighlightDeleted(id: id)
+            guard session == sessionID else { return }
+            dataRevision += 1
+        }
+    }
+
+    func relocateHighlights(entryId: String) async throws {
+        guard !isChangingConnection, let sqliteStore else { throw AppError.disconnected }
+        let session = sessionID
+        if canUseServer {
+            let highlights = try await requireClient().relocateHighlights(entryId: entryId)
+            guard session == sessionID else { return }
+            try await sqliteStore.applyRelocatedHighlights(highlights)
+            guard session == sessionID else { return }
+            dataRevision += 1
+        } else {
+            _ = await syncTask?.value
+            guard session == sessionID else { return }
+            try await sqliteStore.stageHighlightRelocation(entryId: entryId)
+            guard session == sessionID else { return }
+            try await didChangeLocally()
+        }
+    }
+
+    func refreshNote(_ note: EntryNote) async throws -> EntryNote? {
+        guard !isChangingConnection, canUseServer else { throw AppError.offline }
+        let session = sessionID
+        let annotations = try await requireClient().listAnnotations(entryId: note.entryId)
+        guard session == sessionID else { return nil }
+        return annotations.notes.first { $0.id == note.id }
+    }
+
+    func prefetchOfflineNow() async throws {
+        guard let syncEngine else { throw AppError.disconnected }
+        do {
+            try await startPrefetch(using: syncEngine).value
+        } catch is CancellationError where !isOnline {
+            throw AppError.offline
+        }
+    }
+
+    func refreshCacheStats() async throws {
+        guard let sqliteStore else { return }
+        let stats = try await sqliteStore.cachedContentStats()
+        let ops = try await sqliteStore.loadPendingOps()
+        imageCacheBytes = try await imageCache?.totalBytes() ?? 0
+        cachedEntriesCount = stats.cachedEntries
+        pendingOpsCount = ops.count
+        pendingOps = ops
+    }
+
+    func clearOfflineCache() async throws {
+        _ = await syncTask?.value
+        let prefetching = prefetchTask
+        prefetching?.cancel()
+        _ = await prefetching?.result
+        try await sqliteStore?.clearCachedContent()
+        try await imageCache?.clearAll()
+        try await refreshCacheStats()
+        dataRevision += 1
+    }
+
+    func retryPendingOps() async throws {
+        guard isOnline, !authenticationExpired else { throw AppError.offline }
+        _ = await syncTask?.value
+        try await sqliteStore?.resetPendingOpFailures()
+        await syncNow()
+    }
+
+    func discardPendingOp(id: String) async throws {
+        _ = await syncTask?.value
+        guard let sqliteStore, let op = try await sqliteStore.loadPendingOps().first(where: { $0.id == id }) else { return }
+        let remote: EntryAnnotations?
+        if let entryID = try await sqliteStore.annotationEntryID(for: op) {
+            guard canUseServer else { throw AppError.offline }
+            remote = try await requireClient().listAnnotations(entryId: entryID)
+        } else {
+            remote = nil
+        }
+        try await sqliteStore.discardPendingOp(op, remote: remote)
+        try await refreshCacheStats()
+        dataRevision += 1
+        await syncNow()
+    }
+
+    func addSubscription(url: String, view: Int, category: String?, title: String?) async throws {
+        try await requireClient().createSubscription(url: url, view: view, category: category, title: title)
+        await syncNow()
+    }
+
+    func updateSubscription(id: String, title: String?, category: String?, view: Int) async throws {
+        try await requireClient().updateSubscription(id: id, title: .some(title), category: .some(category), view: view)
+        await syncNow()
+    }
+
+    func deleteSubscription(id: String) async throws {
+        try await requireClient().deleteSubscription(id: id)
+        await syncNow()
+    }
+
+    func becomeActive() async {
+        isActive = true
+        let wasAway = backgroundedAt.map { Date().timeIntervalSince($0) >= 2 } ?? false
+        backgroundedAt = nil
+        let hadBackgroundNetworkChange = networkChangedWhileInactive
+        networkChangedWhileInactive = false
+        guard !isBootstrapping else { return }
+        if isOnline && !authenticationExpired
+            && (!isConnected || hadBackgroundNetworkChange || wasAway)
+            && !(credentials?.alternateURLs.isEmpty ?? true) {
+            _ = await probeAndSwitchEndpointIfNeeded(force: hadBackgroundNetworkChange)
+        }
+        startSSE()
+        _ = await syncNow(prefetchOffline: true)
+    }
+
+    func enterBackground() {
+        isActive = false
+        backgroundedAt = Date()
+        networkChangeTask?.cancel()
+        stopSSE()
+    }
+
+    private func networkPathChanged(online: Bool, fingerprint: String) async {
+        guard fingerprint != lastNetworkFingerprint else { return }
+        let isFirst = lastNetworkFingerprint == nil
+        lastNetworkFingerprint = fingerprint
+        isOnline = online
+        if !online {
+            networkChangeTask?.cancel()
+            if !isFirst && !isActive { networkChangedWhileInactive = true }
+            isConnected = false
+            prefetchTask?.cancel()
+            stopSSE()
+            return
+        }
+        guard !isFirst else { return }
+        guard isActive else {
+            networkChangedWhileInactive = true
+            return
+        }
+        networkChangeTask?.cancel()
+        networkChangeTask = Task {
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            guard !Task.isCancelled, isOnline, isActive, !isChangingConnection,
+                  !authenticationExpired, credentials != nil else { return }
+            lastAutoProbeFailedAt = nil
+            let running = syncTask
+            running?.cancel()
+            prefetchTask?.cancel()
+            stopSSE()
+            _ = await running?.value
+            guard !Task.isCancelled else { return }
+            if !(credentials?.alternateURLs.isEmpty ?? true) {
+                _ = await probeAndSwitchEndpointIfNeeded(force: true)
+            }
+            guard !Task.isCancelled else { return }
+            startSSE()
+            _ = await syncNow()
+        }
+    }
+
+    func startSSE() {
+        guard !isChangingConnection, isActive, isOnline, !authenticationExpired,
+              sseTask == nil, let credentials else { return }
+        let session = sessionID
+        let client = SSEClient(
+            baseURL: credentials.baseURL, tokenProvider: { credentials.token },
+            onUnauthorized: unauthorizedHandler(),
+            onDisconnect: { [weak self] in
+                Task { @MainActor in
+                    guard let self, session == self.sessionID, self.credentials?.baseURL == credentials.baseURL,
+                          self.sseTask != nil else { return }
+                    self.sseConnected = false
+                    if self.isActive && self.isOnline && !self.authenticationExpired
+                        && !(self.credentials?.alternateURLs.isEmpty ?? true) {
+                        _ = await self.probeAndSwitchEndpointIfNeeded(force: false)
+                    }
+                }
+            }
+        )
+        sseTask = Task {
+            for await event in client.events() {
+                guard !Task.isCancelled else { break }
+                handleSSEEvent(event)
+            }
+            if !Task.isCancelled {
+                sseConnected = false
+                sseTask = nil
+            }
+        }
+    }
+
+    private func stopSSE() {
+        sseTask?.cancel()
+        sseTask = nil
+        heartbeatTask?.cancel()
+        eventSyncTask?.cancel()
+        sseConnected = false
+    }
+
+    func handleSSEEvent(_ event: SSEEvent) {
+        switch event {
+        case .ready, .ping:
+            sseConnected = true
+            heartbeatTask?.cancel()
+            heartbeatTask = Task {
+                do { try await Task.sleep(for: .seconds(35)) } catch { return }
+                sseConnected = false
+                if !(credentials?.alternateURLs.isEmpty ?? true) {
+                    _ = await probeAndSwitchEndpointIfNeeded(force: false)
+                }
+            }
+            if event == .ready { scheduleEventSync() }
+        case let .entriesUpdated(data):
+            struct Update: Decodable { let entryIds: [String] }
+            if !isChangingConnection, isOnline, !authenticationExpired, syncEngine != nil,
+               let update = try? JSONDecoder().decode(Update.self, from: data), !update.entryIds.isEmpty {
+                pendingReadStateIDs.formUnion(update.entryIds)
+                _ = runSync()
+            }
+            scheduleEventSync()
+        case .subscriptionsUpdated, .annotationsUpdated, .readingQueueUpdated:
+            scheduleEventSync()
+        case let .translationProgress(progress):
+            latestTranslationProgress = progress
+        case .unknown:
+            break
+        }
+    }
+
+    private func scheduleEventSync() {
+        eventSyncTask?.cancel()
+        eventSyncTask = Task {
+            do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+            await syncNow()
+        }
+    }
+
+    private func unauthorizedHandler() -> @Sendable () -> Void {
+        let id = sessionID
+        let baseURL = credentials?.baseURL
+        return { [weak self] in
+            Task { @MainActor in
+                guard let self, self.sessionID == id,
+                      let current = self.credentials, current.baseURL == baseURL else { return }
+                self.authenticationExpired = true
+                self.isConnected = false
+                self.stopSSE()
+            }
+        }
+    }
+
+    func articleCacheChanged() async throws {
+        if let sqliteStore { cachedEntriesCount = try await sqliteStore.cachedContentStats().cachedEntries }
+        dataRevision += 1
+    }
+
+    func report(_ error: Error) {
+        guard !(error is CancellationError) else { return }
+        errorBanner = Self.message(for: error)
+    }
+
+    static func message(for error: Error) -> String {
+        switch error {
+        case SuhuiAPIError.unauthorized: "密码或 Token 无效，或者登录已过期。"
+        case SuhuiAPIError.invalidURL: "服务器地址无效。"
+        case SuhuiAPIError.httpError(409, "NOTE_CONFLICT", _): "笔记已被修改。请刷新后重试。"
+        case let SuhuiAPIError.httpError(status, _, message): message ?? "服务器返回 HTTP \(status)。"
+        case let SuhuiAPIError.forbidden(message), let SuhuiAPIError.networkError(message),
+             let SuhuiAPIError.decodingError(message): message
+        case let error as SQLiteStore.StoreError: error.message
+        default: error.localizedDescription
+        }
+    }
+}

@@ -1,0 +1,1111 @@
+import Foundation
+import SQLite3
+
+public actor SQLiteStore {
+    public struct StoreError: Error, Sendable {
+        public let code: Int32
+        public let message: String
+    }
+
+    private let db: SQLiteConnection
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
+
+    public init(url: URL) throws {
+        let db = try SQLiteConnection(path: url.path)
+        try db.execute("""
+            PRAGMA foreign_keys = ON;
+            PRAGMA journal_mode = WAL;
+            CREATE TABLE IF NOT EXISTS feeds (id TEXT PRIMARY KEY, title TEXT, json TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS subscriptions (
+                id TEXT PRIMARY KEY, feed_id TEXT, view INTEGER NOT NULL, json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS unread (id TEXT PRIMARY KEY, count INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS collections (
+                entry_id TEXT PRIMARY KEY, feed_id TEXT, view INTEGER NOT NULL, created_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS reading_queue (
+                entry_id TEXT PRIMARY KEY, status TEXT NOT NULL, added_at INTEGER NOT NULL,
+                completed_at INTEGER, updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS entries (
+                id TEXT PRIMARY KEY, feed_id TEXT, title TEXT, url TEXT, description TEXT, author TEXT,
+                author_url TEXT, published_at INTEGER NOT NULL, inserted_at INTEGER NOT NULL,
+                read INTEGER NOT NULL, has_readability INTEGER NOT NULL, readability_updated_at INTEGER,
+                media_json TEXT, content TEXT, readability_content TEXT, content_cached_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS entries_recency ON entries (published_at DESC, inserted_at DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS entries_feed ON entries (feed_id);
+            CREATE TABLE IF NOT EXISTS notes (
+                id TEXT PRIMARY KEY, entry_id TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL, deleted_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS notes_entry ON notes (entry_id);
+            CREATE TABLE IF NOT EXISTS highlights (
+                id TEXT PRIMARY KEY, entry_id TEXT NOT NULL, source TEXT NOT NULL, quote TEXT NOT NULL,
+                prefix TEXT NOT NULL, suffix TEXT NOT NULL, start_offset INTEGER, end_offset INTEGER,
+                status TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, deleted_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS highlights_entry ON highlights (entry_id);
+            CREATE TABLE IF NOT EXISTS translations (
+                entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE, language TEXT NOT NULL,
+                title TEXT, description TEXT, content TEXT, readability_content TEXT, source_hash TEXT,
+                complete INTEGER NOT NULL, updated_at INTEGER NOT NULL, created_at TEXT,
+                completed_batches INTEGER, total_batches INTEGER, PRIMARY KEY(entry_id, language)
+            );
+            CREATE TABLE IF NOT EXISTS pending_ops (
+                id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL,
+                retry_count INTEGER NOT NULL, last_error TEXT
+            );
+            CREATE TABLE IF NOT EXISTS sync_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            """)
+        try db.registerSearchFunctions()
+        self.db = db
+    }
+
+    public func lastSyncTime() throws -> Int64? {
+        try db.rows("SELECT CAST(value AS INTEGER) FROM sync_meta WHERE key = 'last_sync_time'") {
+            $0.integer(0)!
+        }.first
+    }
+
+    public func applySyncDelta(_ delta: RemoteSyncDelta) throws {
+        try applySyncDelta(delta, checkpoint: delta.serverTime)
+    }
+
+    func applySyncDelta(_ delta: RemoteSyncDelta, checkpoint: Int64) throws {
+        try db.transaction {
+            let allPending = try loadPendingOps()
+            let pending = allPending.filter { !$0.hasConflict }
+            let pendingReads = readOverrides(pending)
+            var pendingStars: [String: Bool] = [:]
+            for op in pending {
+                if case let .star(entryId, starred, _) = op.action { pendingStars[entryId] = starred }
+            }
+            let pendingQueueIDs = Set(pending.compactMap { op -> String? in
+                switch op.action {
+                case let .queueAdd(id), let .queueComplete(id), let .queueRemove(id): id
+                default: nil
+                }
+            })
+            let localQueue = pendingQueueIDs.isEmpty
+                ? [] : try loadReadingQueue().filter { pendingQueueIDs.contains($0.entryId) }
+            let localStars = pendingStars.values.contains(true)
+                ? try loadCollections().filter { pendingStars[$0.entryId] == true } : []
+            try db.execute("""
+                DELETE FROM subscriptions;
+                DELETE FROM feeds;
+                DELETE FROM unread;
+                DELETE FROM collections;
+                DELETE FROM reading_queue;
+                """)
+            for subscription in delta.subscriptions {
+                try db.run("INSERT INTO subscriptions VALUES (?, ?, ?, ?)", [
+                    .text(subscription.id), .text(subscription.feedId), .integer(Int64(subscription.view)), .text(try json(subscription)),
+                ])
+            }
+            for feed in delta.feeds {
+                try db.run("INSERT INTO feeds VALUES (?, ?, ?)", [.text(feed.id), .text(feed.title), .text(try json(feed))])
+            }
+            for count in delta.unread {
+                try db.run("INSERT INTO unread VALUES (?, ?)", [.text(count.id), .integer(Int64(count.count))])
+            }
+            let localStarIDs = Set(localStars.map(\.entryId))
+            let collections = delta.collections.filter {
+                pendingStars[$0.entryId] != false && !localStarIDs.contains($0.entryId)
+            } + localStars
+            for collection in collections {
+                try db.run("INSERT INTO collections VALUES (?, ?, ?, ?)", [
+                    .text(collection.entryId), .text(collection.feedId), .integer(Int64(collection.view)), .text(collection.createdAt),
+                ])
+            }
+            for item in delta.readingQueue.filter({ !pendingQueueIDs.contains($0.entryId) }) + localQueue {
+                try upsertReadingQueueItem(item)
+            }
+            for entry in delta.entries {
+                try saveEntrySummary(entry, read: pendingReads[entry.id] ?? entry.read)
+            }
+            try recalculateUnreadCounts(feedIDs: feedIDs(for: pendingReads))
+            let queuedAnnotations = Set(allPending.compactMap(\.annotationID))
+            for note in delta.annotations.notes where !queuedAnnotations.contains(note.id) {
+                try db.run("""
+                    INSERT INTO notes VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET content = excluded.content,
+                        updated_at = excluded.updated_at, deleted_at = excluded.deleted_at
+                    WHERE excluded.updated_at >= notes.updated_at
+                    """, [
+                        .text(note.id), .text(note.entryId), .text(note.content),
+                        .integer(note.createdAt), .integer(note.updatedAt), .integer(note.deletedAt),
+                    ])
+            }
+            let queuedRelocations = Set(allPending.compactMap { op -> String? in
+                if case let .relocateHighlights(entryId) = op.action { return entryId }
+                return nil
+            })
+            for highlight in delta.annotations.highlights
+            where !queuedAnnotations.contains(highlight.id) && (highlight.deletedAt != nil || !queuedRelocations.contains(highlight.entryId)) {
+                try db.run("""
+                    INSERT INTO highlights VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET quote = excluded.quote, prefix = excluded.prefix, suffix = excluded.suffix,
+                        start_offset = excluded.start_offset, end_offset = excluded.end_offset, status = excluded.status,
+                        updated_at = excluded.updated_at, deleted_at = excluded.deleted_at
+                    WHERE excluded.updated_at >= highlights.updated_at
+                    """, [
+                        .text(highlight.id), .text(highlight.entryId), .text(highlight.source), .text(highlight.quote),
+                        .text(highlight.prefix), .text(highlight.suffix), .integer(highlight.startOffset.map(Int64.init)),
+                        .integer(highlight.endOffset.map(Int64.init)), .text(highlight.status), .integer(highlight.createdAt),
+                        .integer(highlight.updatedAt), .integer(highlight.deletedAt),
+                    ])
+            }
+            // Partial pages are safe to reapply if the next request fails.
+            if !delta.hasMoreEntries {
+                try db.run("INSERT OR REPLACE INTO sync_meta VALUES ('last_sync_time', ?)", [.text(String(checkpoint))])
+            }
+        }
+    }
+
+    public func applyReadStates(_ states: [String: RemoteReadState]) throws {
+        try db.transaction {
+            let pendingReads = try readOverrides(loadPendingOps().filter { !$0.hasConflict })
+            let affectedFeedIDs = try feedIDs(for: pendingReads)
+            for (id, state) in states {
+                if state.deleted {
+                    try db.run("DELETE FROM entries WHERE id = ?", [.text(id)])
+                } else {
+                    try db.run("""
+                        UPDATE entries SET read = ?, readability_updated_at = ?,
+                            has_readability = has_readability OR ? IS NOT NULL WHERE id = ?
+                        """, [
+                            .bool(pendingReads[id] ?? state.read), .integer(state.readabilityUpdatedAt),
+                            .integer(state.readabilityUpdatedAt), .text(id),
+                        ])
+                }
+            }
+            try recalculateUnreadCounts(feedIDs: affectedFeedIDs)
+        }
+    }
+
+    private static let contentUpdate = """
+        media_json = excluded.media_json,
+        content = excluded.content,
+        readability_content = COALESCE(excluded.readability_content, entries.readability_content),
+        has_readability = excluded.has_readability OR NULLIF(entries.readability_content, '') IS NOT NULL,
+        readability_updated_at = COALESCE(excluded.readability_updated_at, entries.readability_updated_at),
+        content_cached_at = COALESCE(
+            excluded.content_cached_at,
+            CASE WHEN NULLIF(entries.readability_content, '') IS NOT NULL THEN entries.content_cached_at END
+        )
+        """
+
+    public func saveBatchContent(_ items: [RemoteBatchContentItem], language: TranslationLanguage? = nil) throws {
+        try db.transaction {
+            for item in items {
+                let full = item.readabilityContent.flatMap { $0.allSatisfy(\.isWhitespace) ? nil : $0 }
+                try db.run("""
+                    INSERT INTO entries (
+                        id, feed_id, title, url, description, author, published_at, inserted_at, read,
+                        has_readability, readability_updated_at, media_json, content, readability_content, content_cached_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET feed_id = excluded.feed_id, title = excluded.title, url = excluded.url,
+                        description = excluded.description, author = excluded.author, published_at = excluded.published_at,
+                        \(Self.contentUpdate)
+                    """, [
+                        .text(item.id), .text(item.feedId), .text(item.title), .text(item.url), .text(item.description),
+                        .text(item.author), .integer(item.publishedAt),
+                        .bool(full?.isEmpty == false || item.readabilityUpdatedAt != nil),
+                        .integer(item.readabilityUpdatedAt), .text(try item.media.map(json)), .text(item.content),
+                        .text(full), .integer(cacheTime(content: item.content, readability: full)),
+                    ])
+                if let translation = item.translation, let language {
+                    let complete = translation.content?.isEmpty == false
+                        || (item.content?.isEmpty != false && translation.title?.isEmpty == false)
+                    try saveTranslation(PersistedEntryTranslation(
+                        entryId: item.id, language: language, title: translation.title, description: translation.description,
+                        content: translation.content, readabilityContent: translation.readabilityContent,
+                        sourceHash: translation.sourceHash, createdAt: translation.createdAt, complete: complete
+                    ))
+                }
+            }
+        }
+    }
+
+    public func saveEntrySummaries(_ entries: [EntrySummary]) throws {
+        try db.transaction {
+            for entry in entries {
+                try saveEntrySummary(entry, read: entry.read, preserveReadState: true)
+            }
+        }
+    }
+
+    private func saveEntrySummary(_ entry: EntrySummary, read: Bool, preserveReadState: Bool = false) throws {
+        try db.run("""
+            INSERT INTO entries (
+                id, feed_id, title, url, description, author, published_at, inserted_at,
+                read, has_readability, readability_updated_at, media_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET feed_id = excluded.feed_id, title = excluded.title, url = excluded.url,
+                description = excluded.description, author = excluded.author, published_at = excluded.published_at,
+                inserted_at = excluded.inserted_at,
+                read = CASE WHEN ? THEN entries.read ELSE excluded.read END,
+                has_readability = excluded.has_readability OR NULLIF(entries.readability_content, '') IS NOT NULL,
+                readability_updated_at = excluded.readability_updated_at, media_json = excluded.media_json
+            """, [
+                .text(entry.id), .text(entry.feedId), .text(entry.title), .text(entry.url), .text(entry.description),
+                .text(entry.author), .integer(entry.publishedAt), .integer(entry.insertedAt),
+                .bool(read),
+                .bool(entry.hasReadability), .integer(entry.readabilityUpdatedAt), .text(try entry.media.map(json)), .bool(preserveReadState),
+            ])
+    }
+
+    public func saveEntryDetail(_ detail: EntryDetail, preserveReadState: Bool = false) throws {
+        let full = detail.readabilityContent.flatMap { $0.allSatisfy(\.isWhitespace) ? nil : $0 }
+        try db.run("""
+            INSERT INTO entries (
+                id, feed_id, title, url, description, author, author_url, published_at, inserted_at, read,
+                has_readability, readability_updated_at, media_json, content, readability_content, content_cached_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET feed_id = excluded.feed_id, title = excluded.title, url = excluded.url,
+                description = excluded.description, author = excluded.author, author_url = excluded.author_url,
+                published_at = excluded.published_at, inserted_at = excluded.inserted_at, read = CASE WHEN ? THEN entries.read ELSE excluded.read END,
+                \(Self.contentUpdate)
+            """, [
+                .text(detail.id), .text(detail.feedId), .text(detail.title), .text(detail.url), .text(detail.description),
+                .text(detail.author), .text(detail.authorUrl), .integer(detail.publishedAt), .integer(detail.insertedAt), .bool(detail.read),
+                .bool(full?.isEmpty == false || detail.readabilityUpdatedAt != nil),
+                .integer(detail.readabilityUpdatedAt), .text(try detail.media.map(json)), .text(detail.content),
+                .text(full), .integer(cacheTime(content: detail.content, readability: full)), .bool(preserveReadState),
+            ])
+    }
+
+    public func saveReadability(entryId: String, content: String) throws {
+        try db.run("""
+            UPDATE entries SET readability_content = ?,
+                has_readability = ? OR readability_updated_at IS NOT NULL,
+                content_cached_at = CASE WHEN NULLIF(content, '') IS NULL AND ? = '' THEN NULL ELSE ? END
+            WHERE id = ?
+            """, [.text(content), .bool(!content.isEmpty), .text(content), .integer(Self.now), .text(entryId)])
+    }
+
+    public func saveTranslation(_ translation: PersistedEntryTranslation) throws {
+        try db.run("""
+            INSERT INTO translations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(entry_id, language) DO UPDATE SET title = excluded.title, description = excluded.description,
+                content = excluded.content, readability_content = excluded.readability_content, source_hash = excluded.source_hash,
+                complete = excluded.complete, updated_at = excluded.updated_at, created_at = excluded.created_at,
+                completed_batches = excluded.completed_batches, total_batches = excluded.total_batches
+            """, [
+                .text(translation.entryId), .text(translation.language.rawValue), .text(translation.title), .text(translation.description),
+                .text(translation.content), .text(translation.readabilityContent), .text(translation.sourceHash), .bool(translation.complete),
+                .integer(Self.now), .text(translation.createdAt), .integer(translation.completedBatches.map(Int64.init)),
+                .integer(translation.totalBatches.map(Int64.init)),
+            ])
+    }
+
+    public func loadSubscriptions() throws -> [SubscriptionItem] {
+        try db.rows("SELECT json FROM subscriptions ORDER BY id") { try decode(SubscriptionItem.self, $0.text(0)!) }
+    }
+
+    public func loadFeeds() throws -> [FeedItem] {
+        try db.rows("SELECT json FROM feeds ORDER BY id") { try decode(FeedItem.self, $0.text(0)!) }
+    }
+
+    public func loadUnreadCounts() throws -> [UnreadCountItem] {
+        try db.rows("SELECT id, count FROM unread ORDER BY id") {
+            UnreadCountItem(id: $0.text(0)!, count: Int($0.integer(1)!))
+        }
+    }
+
+    public func loadCollections() throws -> [CollectionItem] {
+        try db.rows("SELECT entry_id, feed_id, view, created_at FROM collections ORDER BY created_at DESC, entry_id DESC") {
+            CollectionItem(entryId: $0.text(0)!, feedId: $0.text(1), view: Int($0.integer(2)!), createdAt: $0.text(3))
+        }
+    }
+
+    public func loadReadingQueue(status: ReadingQueueStatus? = nil) throws -> [ReadingQueueItem] {
+        try db.rows("""
+            SELECT entry_id, status, added_at, completed_at, updated_at FROM reading_queue
+            WHERE (? IS NULL OR status = ?)
+            ORDER BY updated_at DESC, entry_id DESC
+            """, [.text(status?.rawValue), .text(status?.rawValue)]) {
+                ReadingQueueItem(
+                    entryId: $0.text(0)!, status: ReadingQueueStatus(rawValue: $0.text(1)!)!, addedAt: $0.integer(2)!,
+                    completedAt: $0.integer(3), updatedAt: $0.integer(4)!
+                )
+            }
+    }
+
+    public func loadSnapshot() throws -> (
+        subscriptions: [SubscriptionItem], feeds: [FeedItem], unread: [UnreadCountItem],
+        collections: [CollectionItem], readingQueue: [ReadingQueueItem], cachedEntriesCount: Int,
+        pendingOps: [PendingOutboxOp], lastSyncTime: Int64?
+    ) {
+        try (loadSubscriptions(), loadFeeds(), loadUnreadCounts(), loadCollections(), loadReadingQueue(),
+             cachedContentStats().cachedEntries, loadPendingOps(), lastSyncTime())
+    }
+
+    public enum EntryOrder: Sendable {
+        case newest, oldest, unreadFirst
+    }
+
+    private static let timeline = """
+        (e.feed_id IS NULL OR (
+            e.feed_id IN (SELECT id FROM feeds)
+            AND e.feed_id NOT IN (
+                SELECT feed_id FROM subscriptions
+                WHERE feed_id IS NOT NULL AND json_extract(json, '$.hideFromTimeline') = 1
+            )
+        ))
+        """
+
+    public func timelineCounts() throws -> (all: Int, unread: Int) {
+        try db.rows("""
+            SELECT count(*), count(CASE WHEN e.read = 0 THEN 1 END)
+            FROM entries e WHERE \(Self.timeline)
+            """) { (Int($0.integer(0)!), Int($0.integer(1)!)) }[0]
+    }
+
+    public func loadEntries(
+        feedId: String? = nil, view: Int? = nil, onlyUnread: Bool = false, starredOnly: Bool = false,
+        limit: Int = 50, offset: Int = 0, feedIDs: [String]? = nil, order: EntryOrder = .newest,
+        published: Range<Int64>? = nil
+    ) throws -> [EntrySummary] {
+        var filters = ["1 = 1"]
+        var arguments: [SQLValue] = []
+        if let feedId {
+            filters.append("e.feed_id = ?")
+            arguments.append(.text(feedId))
+        }
+        if starredOnly {
+            filters.append("c.entry_id IS NOT NULL")
+            if let view {
+                filters.append("c.view = ?")
+                arguments.append(.integer(Int64(view)))
+            }
+        } else if feedId == nil {
+            if let view {
+                filters.append("EXISTS (SELECT 1 FROM subscriptions s WHERE s.feed_id = e.feed_id AND s.view = ?)")
+                arguments.append(.integer(Int64(view)))
+            } else {
+                filters.append(
+                    feedIDs == nil
+                        ? Self.timeline
+                        : "(e.feed_id IS NULL OR EXISTS (SELECT 1 FROM feeds f WHERE f.id = e.feed_id))"
+                )
+            }
+        }
+        if let feedIDs {
+            if feedIDs.isEmpty { return [] }
+            filters.append("e.feed_id IN (SELECT value FROM json_each(?))")
+            arguments.append(.text(try json(feedIDs)))
+        }
+        if let published {
+            filters.append("e.published_at >= ? AND e.published_at < ?")
+            arguments += [.integer(published.lowerBound), .integer(published.upperBound)]
+        }
+        if onlyUnread { filters.append("e.read = 0") }
+        let sorting: String
+        switch order {
+        case .newest: sorting = "e.published_at DESC, e.inserted_at DESC, e.id DESC"
+        case .oldest: sorting = "e.published_at ASC, e.inserted_at ASC, e.id ASC"
+        case .unreadFirst: sorting = "e.read ASC, e.published_at DESC, e.inserted_at DESC, e.id DESC"
+        }
+        arguments.append(contentsOf: [.integer(Int64(max(0, limit))), .integer(Int64(max(0, offset)))])
+        return try db.rows("""
+            SELECT e.id, e.feed_id, e.title, e.url, e.description, e.author, e.published_at, e.inserted_at,
+                e.read, e.has_readability, e.readability_updated_at, e.media_json, c.entry_id IS NOT NULL,
+                e.content_cached_at IS NOT NULL
+            FROM entries e LEFT JOIN collections c ON c.entry_id = e.id
+            WHERE \(filters.joined(separator: " AND "))
+            ORDER BY \(sorting) LIMIT ? OFFSET ?
+            """, arguments) {
+                EntrySummary(
+                    id: $0.text(0)!, feedId: $0.text(1), title: $0.text(2), url: $0.text(3), description: $0.text(4),
+                    author: $0.text(5), publishedAt: $0.integer(6)!, insertedAt: $0.integer(7)!, read: $0.bool(8),
+                    hasReadability: $0.bool(9), readabilityUpdatedAt: $0.integer(10),
+                    media: try $0.text(11).map { try decode([EntryMedia].self, $0) }, starred: $0.bool(12),
+                    hasCachedContent: $0.bool(13)
+                )
+            }
+    }
+
+    public func hasCachedContent(entryID: String) throws -> Bool {
+        try db.rows("SELECT content_cached_at IS NOT NULL FROM entries WHERE id = ?", [.text(entryID)]) {
+            $0.bool(0)
+        }.first ?? false
+    }
+
+    public func loadEntryDetail(id: String) throws -> EntryDetail? {
+        try db.rows("""
+            SELECT id, feed_id, title, url, content, readability_content, readability_updated_at, description,
+                author, author_url, published_at, inserted_at, read, media_json
+            FROM entries WHERE id = ?
+            """, [.text(id)]) {
+                EntryDetail(
+                    id: $0.text(0)!, feedId: $0.text(1), title: $0.text(2), url: $0.text(3), content: $0.text(4),
+                    readabilityContent: $0.text(5), readabilityUpdatedAt: $0.integer(6), description: $0.text(7),
+                    author: $0.text(8), authorUrl: $0.text(9), publishedAt: $0.integer(10)!, insertedAt: $0.integer(11)!,
+                    read: $0.bool(12), media: try $0.text(13).map { try decode([EntryMedia].self, $0) }
+                )
+            }.first
+    }
+
+    public func loadAnnotations(entryId: String) throws -> EntryAnnotations {
+        let notes = try db.rows("""
+            SELECT id, content, created_at, updated_at FROM notes
+            WHERE entry_id = ? AND deleted_at IS NULL ORDER BY created_at, id
+            """, [.text(entryId)]) {
+                EntryNote(id: $0.text(0)!, entryId: entryId, content: $0.text(1)!, createdAt: $0.integer(2)!, updatedAt: $0.integer(3)!)
+            }
+        let highlights = try db.rows("""
+            SELECT id, source, quote, prefix, suffix, start_offset, end_offset, status, created_at, updated_at FROM highlights
+            WHERE entry_id = ? AND deleted_at IS NULL ORDER BY created_at, id
+            """, [.text(entryId)]) {
+                EntryHighlight(
+                    id: $0.text(0)!, entryId: entryId, source: $0.text(1)!, quote: $0.text(2)!, prefix: $0.text(3)!,
+                    suffix: $0.text(4)!, startOffset: $0.integer(5).map(Int.init), endOffset: $0.integer(6).map(Int.init),
+                    status: $0.text(7)!, createdAt: $0.integer(8)!, updatedAt: $0.integer(9)!
+                )
+            }
+        return EntryAnnotations(notes: notes, highlights: highlights)
+    }
+
+    public func loadAnnotationLibrary(
+        kind: AnnotationKind? = nil, limit: Int = 50, offset: Int = 0
+    ) throws -> [AnnotationLibraryItem] {
+        try db.rows("""
+            WITH annotations AS (
+                SELECT id, entry_id, 'note' AS kind, content, updated_at, NULL AS source, NULL AS status
+                FROM notes WHERE deleted_at IS NULL
+                UNION ALL
+                SELECT id, entry_id, 'highlight', quote, updated_at, source, status FROM highlights WHERE deleted_at IS NULL
+            )
+            SELECT a.id, a.entry_id, a.kind, a.content, a.updated_at, a.source, a.status, e.id, e.title, e.feed_id, f.title
+            FROM annotations a LEFT JOIN entries e ON e.id = a.entry_id LEFT JOIN feeds f ON f.id = e.feed_id
+            WHERE (? IS NULL OR a.kind = ?)
+            ORDER BY a.updated_at DESC, a.id DESC, a.kind DESC LIMIT ? OFFSET ?
+            """, [.text(kind?.rawValue), .text(kind?.rawValue), .integer(Int64(max(0, limit))), .integer(Int64(max(0, offset)))]) {
+                AnnotationLibraryItem(
+                    id: $0.text(0)!, entryId: $0.text(1)!, kind: AnnotationKind(rawValue: $0.text(2)!)!, content: $0.text(3)!,
+                    updatedAt: $0.integer(4)!, source: $0.text(5), status: $0.text(6), articleId: $0.text(7),
+                    articleTitle: $0.text(8), feedId: $0.text(9), feedTitle: $0.text(10)
+                )
+            }
+    }
+
+    public func loadTranslation(entryId: String, language: TranslationLanguage) throws -> PersistedEntryTranslation? {
+        try db.rows("""
+            SELECT title, description, content, readability_content, source_hash, complete, created_at, completed_batches, total_batches
+            FROM translations WHERE entry_id = ? AND language = ?
+            """, [.text(entryId), .text(language.rawValue)]) {
+                PersistedEntryTranslation(
+                    entryId: entryId, language: language, title: $0.text(0), description: $0.text(1), content: $0.text(2),
+                    readabilityContent: $0.text(3), sourceHash: $0.text(4), createdAt: $0.text(6), complete: $0.bool(5),
+                    completedBatches: $0.integer(7).map(Int.init), totalBatches: $0.integer(8).map(Int.init)
+                )
+            }.first
+    }
+
+    public func cachedContentStats() throws -> (cachedEntries: Int, pendingOps: Int) {
+        try db.rows("""
+            SELECT (SELECT count(*) FROM entries WHERE content_cached_at IS NOT NULL), (SELECT count(*) FROM pending_ops)
+            """) { (Int($0.integer(0)!), Int($0.integer(1)!)) }[0]
+    }
+
+    public func markEntriesRead(entryIds: [String], read: Bool, enqueue: Bool = true) throws {
+        if entryIds.isEmpty { return }
+        try db.transaction {
+            for id in entryIds {
+                try db.run("""
+                    UPDATE unread SET count = max(0, count + ?)
+                    WHERE id = (SELECT feed_id FROM entries WHERE id = ? AND read <> ?)
+                    """, [.integer(read ? -1 : 1), .text(id), .bool(read)])
+                try db.run("UPDATE entries SET read = ? WHERE id = ?", [.bool(read), .text(id)])
+            }
+            if enqueue { try enqueuePendingOp(.init(action: .markRead(entryIds: entryIds, read: read))) }
+        }
+    }
+
+    public func setEntryStar(
+        entryId: String, feedId: String?, view: Int, starred: Bool, enqueue: Bool = true
+    ) throws {
+        try db.transaction {
+            if starred {
+                try db.run("""
+                    INSERT INTO collections VALUES (?, ?, ?, ?)
+                    ON CONFLICT(entry_id) DO UPDATE SET feed_id = excluded.feed_id, view = excluded.view
+                    """, [
+                        .text(entryId), .text(feedId), .integer(Int64(view)), .text(Date().ISO8601Format()),
+                    ])
+            } else {
+                try db.run("DELETE FROM collections WHERE entry_id = ?", [.text(entryId)])
+            }
+            if enqueue { try enqueuePendingOp(.init(action: .star(entryId: entryId, starred: starred, view: view))) }
+        }
+    }
+
+    public func enqueuePendingOp(_ op: PendingOutboxOp) throws {
+        try db.run("INSERT INTO pending_ops VALUES (?, ?, ?, ?, ?, ?)", [
+            .text(op.id), .text(op.kind), .text(try json(op.action)), .integer(op.createdAt),
+            .integer(Int64(op.retryCount)), .text(op.lastError),
+        ])
+    }
+
+    public func loadPendingOps() throws -> [PendingOutboxOp] {
+        try db.rows("SELECT id, payload_json, created_at, retry_count, last_error FROM pending_ops ORDER BY created_at, rowid") {
+            PendingOutboxOp(
+                id: $0.text(0)!, action: try decode(PendingOutboxOp.Action.self, $0.text(1)!),
+                createdAt: $0.integer(2)!, retryCount: Int($0.integer(3)!), lastError: $0.text(4)
+            )
+        }
+    }
+
+    public func removePendingOp(id: String) throws {
+        try db.run("DELETE FROM pending_ops WHERE id = ?", [.text(id)])
+    }
+
+    public func recordPendingOpFailure(id: String, error: String) throws {
+        try db.run("UPDATE pending_ops SET retry_count = retry_count + 1, last_error = ? WHERE id = ?", [.text(error), .text(id)])
+    }
+
+    public func changeReadingQueue(entryId: String, status: ReadingQueueStatus?) throws {
+        try db.transaction {
+            let action: PendingOutboxOp.Action
+            switch status {
+            case .pending:
+                try upsertReadingQueueItem(.init(entryId: entryId, status: .pending, addedAt: Self.now, updatedAt: Self.now))
+                action = .queueAdd(entryId: entryId)
+            case .completed:
+                try db.run(
+                    "UPDATE reading_queue SET status = 'completed', completed_at = ?, updated_at = ? WHERE entry_id = ?",
+                    [.integer(Self.now), .integer(Self.now), .text(entryId)]
+                )
+                action = .queueComplete(entryId: entryId)
+            case nil:
+                try removeReadingQueueItem(entryId: entryId)
+                action = .queueRemove(entryId: entryId)
+            }
+            try enqueuePendingOp(.init(action: action))
+        }
+    }
+
+    public func upsertReadingQueueItem(_ item: ReadingQueueItem) throws {
+        try db.run("""
+            INSERT INTO reading_queue VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(entry_id) DO UPDATE SET status = excluded.status, added_at = excluded.added_at,
+                completed_at = excluded.completed_at, updated_at = excluded.updated_at
+            """, [
+                .text(item.entryId), .text(item.status.rawValue), .integer(item.addedAt),
+                .integer(item.completedAt), .integer(item.updatedAt),
+            ])
+    }
+
+    public func removeReadingQueueItem(entryId: String) throws {
+        try db.run("DELETE FROM reading_queue WHERE entry_id = ?", [.text(entryId)])
+    }
+
+    public func upsertNote(_ note: EntryNote) throws {
+        try db.run("""
+            INSERT INTO notes VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET content = excluded.content,
+                updated_at = excluded.updated_at, deleted_at = excluded.deleted_at
+            """, [
+                .text(note.id), .text(note.entryId), .text(note.content),
+                .integer(note.createdAt), .integer(note.updatedAt), .integer(note.deletedAt),
+            ])
+    }
+
+    public func markNoteDeleted(id: String, deletedAt: Int64 = Int64(Date().timeIntervalSince1970 * 1_000)) throws {
+        try db.run("UPDATE notes SET deleted_at = ?, updated_at = ? WHERE id = ?", [.integer(deletedAt), .integer(deletedAt), .text(id)])
+    }
+
+    public func upsertHighlight(_ highlight: EntryHighlight) throws {
+        try db.run("""
+            INSERT INTO highlights VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET quote = excluded.quote, prefix = excluded.prefix, suffix = excluded.suffix,
+                start_offset = excluded.start_offset, end_offset = excluded.end_offset, status = excluded.status,
+                updated_at = excluded.updated_at, deleted_at = excluded.deleted_at
+            """, [
+                .text(highlight.id), .text(highlight.entryId), .text(highlight.source), .text(highlight.quote),
+                .text(highlight.prefix), .text(highlight.suffix), .integer(highlight.startOffset.map(Int64.init)),
+                .integer(highlight.endOffset.map(Int64.init)), .text(highlight.status), .integer(highlight.createdAt),
+                .integer(highlight.updatedAt), .integer(highlight.deletedAt),
+            ])
+    }
+
+    public func markHighlightDeleted(id: String, deletedAt: Int64 = Int64(Date().timeIntervalSince1970 * 1_000)) throws {
+        try db.run("UPDATE highlights SET deleted_at = ?, updated_at = ? WHERE id = ?", [.integer(deletedAt), .integer(deletedAt), .text(id)])
+    }
+
+    public func stageNote(_ note: EntryNote, expectedUpdatedAt: Int64? = nil) throws {
+        try db.transaction {
+            let existing = try loadPendingOps().first { $0.annotationID == note.id }
+            let action: PendingOutboxOp.Action
+            if let expectedUpdatedAt {
+                let current = try db.rows("SELECT updated_at FROM notes WHERE id = ? AND deleted_at IS NULL",
+                                          [.text(note.id)]) { $0.integer(0) }.first ?? nil
+                guard current == expectedUpdatedAt, existing?.hasConflict != true else {
+                    throw SuhuiAPIError.httpError(statusCode: 409, code: "NOTE_CONFLICT", message: nil)
+                }
+                switch existing?.action {
+                case .createNote:
+                    action = .createNote(entryId: note.entryId, content: note.content)
+                case let .updateNote(_, _, originalTimestamp):
+                    action = .updateNote(id: note.id, content: note.content, expectedUpdatedAt: originalTimestamp)
+                default:
+                    action = .updateNote(id: note.id, content: note.content, expectedUpdatedAt: expectedUpdatedAt)
+                }
+            } else {
+                action = .createNote(entryId: note.entryId, content: note.content)
+            }
+            try upsertNote(note)
+            if let existing {
+                try db.run("UPDATE pending_ops SET payload_json = ? WHERE id = ?",
+                           [.text(try json(action)), .text(existing.id)])
+            } else {
+                try enqueuePendingOp(.init(id: expectedUpdatedAt == nil ? note.id : UUID().uuidString, action: action))
+            }
+        }
+    }
+
+    public func stageHighlight(_ highlight: EntryHighlight) throws {
+        try db.transaction {
+            try upsertHighlight(highlight)
+            try enqueuePendingOp(.init(id: highlight.id, action: .createHighlight(
+                entryId: highlight.entryId, source: highlight.source, quote: highlight.quote,
+                prefix: highlight.prefix, suffix: highlight.suffix,
+                startOffset: highlight.startOffset, endOffset: highlight.endOffset
+            )))
+        }
+    }
+
+    public func stageAnnotationDeletion(id: String, kind: AnnotationKind) throws {
+        try db.transaction {
+            let table = kind == .note ? "notes" : "highlights"
+            let exists = try db.rows("SELECT 1 FROM \(table) WHERE id = ? AND deleted_at IS NULL",
+                                     [.text(id)]) { $0.bool(0) }.first ?? false
+            guard exists else {
+                throw SuhuiAPIError.httpError(statusCode: 409, code: nil, message: "标注已变更，请刷新后重试。")
+            }
+            let pending = try loadPendingOps().filter { $0.annotationID == id }
+            for op in pending { try removePendingOp(id: op.id) }
+            switch kind {
+            case .note: try markNoteDeleted(id: id)
+            case .highlight: try markHighlightDeleted(id: id)
+            }
+            if !pending.contains(where: { $0.id == id }) {
+                try enqueuePendingOp(.init(action: kind == .note ? .deleteNote(id: id) : .deleteHighlight(id: id)))
+            }
+        }
+    }
+
+    public func stageHighlightRelocation(entryId: String) throws {
+        guard let entry = try loadEntryDetail(id: entryId),
+              entry.content != nil || entry.readabilityContent != nil else {
+            throw HighlightAnchorError.notFound
+        }
+        let rss = entry.content.map(articleText)
+        let readability = entry.readabilityContent.map(articleText)
+        try db.transaction {
+            for highlight in try loadAnnotations(entryId: entryId).highlights {
+                guard let source = highlight.source == "rss" ? rss : readability else { continue }
+                // An anchor that cannot be relocated still belongs in the library.
+                let anchor = try? createHighlightAnchor(text: source, quote: highlight.quote, prefix: highlight.prefix,
+                                                        suffix: highlight.suffix, startOffset: highlight.startOffset,
+                                                        endOffset: highlight.endOffset)
+                try upsertHighlight(.init(id: highlight.id, entryId: entryId, source: highlight.source,
+                                          quote: highlight.quote, prefix: anchor?.prefix ?? highlight.prefix,
+                                          suffix: anchor?.suffix ?? highlight.suffix, startOffset: anchor?.startOffset,
+                                          endOffset: anchor?.endOffset, status: anchor?.status ?? "orphaned",
+                                          createdAt: highlight.createdAt, updatedAt: highlight.updatedAt))
+            }
+            if try !loadPendingOps().contains(where: { $0.action == .relocateHighlights(entryId: entryId) }) {
+                try enqueuePendingOp(.init(action: .relocateHighlights(entryId: entryId)))
+            }
+        }
+    }
+
+    public func resetPendingOpFailures() throws {
+        try db.execute("UPDATE pending_ops SET last_error = NULL")
+    }
+
+    public func annotationEntryID(for op: PendingOutboxOp) throws -> String? {
+        switch op.action {
+        case let .updateNote(id, _, _), let .deleteNote(id):
+            try db.rows("SELECT entry_id FROM notes WHERE id = ?", [.text(id)]) { $0.text(0) }.first ?? nil
+        case let .deleteHighlight(id):
+            try db.rows("SELECT entry_id FROM highlights WHERE id = ?", [.text(id)]) { $0.text(0) }.first ?? nil
+        case let .relocateHighlights(entryId): entryId
+        default: nil
+        }
+    }
+
+    public func discardPendingOp(_ op: PendingOutboxOp, remote: EntryAnnotations?) throws {
+        try db.transaction {
+            switch op.action {
+            case .createNote: try db.run("DELETE FROM notes WHERE id = ?", [.text(op.id)])
+            case .createHighlight: try db.run("DELETE FROM highlights WHERE id = ?", [.text(op.id)])
+            case let .updateNote(id, _, _), let .deleteNote(id):
+                if let note = remote?.notes.first(where: { $0.id == id }) { try upsertNote(note) }
+                else { try db.run("DELETE FROM notes WHERE id = ?", [.text(id)]) }
+            case let .deleteHighlight(id):
+                if let highlight = remote?.highlights.first(where: { $0.id == id }) { try upsertHighlight(highlight) }
+                else { try db.run("DELETE FROM highlights WHERE id = ?", [.text(id)]) }
+            case .relocateHighlights:
+                try applyRelocatedHighlights(remote?.highlights ?? [])
+            default: break
+            }
+            try removePendingOp(id: op.id)
+        }
+    }
+
+    public func applyRelocatedHighlights(_ highlights: [EntryHighlight]) throws {
+        let pending = Set(try loadPendingOps().compactMap(\.annotationID))
+        for highlight in highlights where !pending.contains(highlight.id) { try upsertHighlight(highlight) }
+    }
+
+    public func resolveNoteConflict(with note: EntryNote) throws {
+        try db.transaction {
+            for op in try loadPendingOps() where op.annotationID == note.id && op.hasConflict {
+                try removePendingOp(id: op.id)
+            }
+            try upsertNote(note)
+        }
+    }
+
+    func finishNoteOp(_ op: PendingOutboxOp, note: EntryNote) throws {
+        try db.transaction {
+            try upsertNote(note)
+            if case .createNote = op.action, op.annotationID != note.id {
+                try db.run("DELETE FROM notes WHERE id = ?", [.text(op.id)])
+            }
+            try removePendingOp(id: op.id)
+        }
+    }
+
+    func finishHighlightOp(_ op: PendingOutboxOp, highlight: EntryHighlight) throws {
+        try db.transaction {
+            try upsertHighlight(highlight)
+            if op.annotationID != highlight.id {
+                try db.run("DELETE FROM highlights WHERE id = ?", [.text(op.id)])
+            }
+            try removePendingOp(id: op.id)
+        }
+    }
+
+    public func clearCachedContent() throws {
+        try db.transaction {
+            try db.execute("""
+                UPDATE entries SET content = NULL, readability_content = NULL, content_cached_at = NULL;
+                DELETE FROM translations;
+                """)
+        }
+    }
+
+    public func resetAll() throws {
+        try db.transaction {
+            try db.execute("""
+                DELETE FROM feeds;
+                DELETE FROM subscriptions;
+                DELETE FROM unread;
+                DELETE FROM collections;
+                DELETE FROM reading_queue;
+                DELETE FROM entries;
+                DELETE FROM notes;
+                DELETE FROM highlights;
+                DELETE FROM translations;
+                DELETE FROM pending_ops;
+                DELETE FROM sync_meta;
+                """)
+        }
+    }
+
+    public func entryIDsForReconciliation(limit: Int = 5000) throws -> [String] {
+        try db.rows("""
+            SELECT id FROM entries WHERE id <> ''
+            ORDER BY read ASC, published_at DESC, inserted_at DESC, id DESC
+            LIMIT max(?, (SELECT count(*) FROM entries WHERE read = 0 AND id <> ''))
+            """, [.integer(Int64(limit))]) { $0.text(0)! }
+    }
+
+    private let offlineEntryIDs = """
+        SELECT entry_id FROM reading_queue WHERE status = 'pending'
+        UNION
+        SELECT entry_id FROM collections
+        UNION
+        SELECT id FROM (
+            SELECT e.id FROM entries e WHERE e.read = 0
+                AND (e.feed_id IS NULL OR EXISTS (SELECT 1 FROM feeds WHERE id = e.feed_id))
+            ORDER BY e.published_at DESC, e.inserted_at DESC, e.id DESC LIMIT ?
+        )
+        """
+
+    func uncachedEntryIDs(maxUnread: Int) throws -> [String] {
+        try db.rows("""
+            SELECT wanted.entry_id FROM (\(offlineEntryIDs)) wanted
+            LEFT JOIN entries e ON e.id = wanted.entry_id
+            WHERE e.content_cached_at IS NULL
+            """, [.integer(Int64(max(0, maxUnread)))]) { $0.text(0)! }
+    }
+
+    func cachedEntriesForImagePrefetch(maxUnread: Int) throws -> [(html: String, url: String?)] {
+        try db.rows("""
+            SELECT e.content, e.readability_content, e.url
+            FROM entries e JOIN (\(offlineEntryIDs)) wanted ON wanted.entry_id = e.id
+            WHERE e.content_cached_at IS NOT NULL
+            """, [.integer(Int64(max(0, maxUnread)))]) {
+                ([$0.text(0), $0.text(1)].compactMap { $0 }.joined(separator: "\n"), $0.text(2))
+            }
+    }
+
+    private static var now: Int64 { Int64(Date().timeIntervalSince1970 * 1_000) }
+
+    private func readOverrides(_ pending: [PendingOutboxOp]) -> [String: Bool] {
+        var reads: [String: Bool] = [:]
+        for op in pending {
+            if case let .markRead(entryIds, read) = op.action {
+                for id in entryIds { reads[id] = read }
+            }
+        }
+        return reads
+    }
+
+    private func feedIDs(for pendingReads: [String: Bool]) throws -> [String] {
+        guard !pendingReads.isEmpty else { return [] }
+        return try db.rows("""
+            SELECT DISTINCT e.feed_id FROM entries e JOIN feeds f ON f.id = e.feed_id
+            WHERE e.id IN (SELECT value FROM json_each(?))
+            """, [.text(try json(Array(pendingReads.keys)))]) { $0.text(0)! }
+    }
+
+    private func recalculateUnreadCounts(feedIDs: [String]) throws {
+        for id in feedIDs {
+            try db.run("""
+                INSERT INTO unread (id, count) VALUES (?, (SELECT count(*) FROM entries WHERE feed_id = ? AND read = 0))
+                ON CONFLICT(id) DO UPDATE SET count = excluded.count
+                """, [.text(id), .text(id)])
+        }
+    }
+
+    private func cacheTime(content: String?, readability: String?) -> Int64? {
+        content?.isEmpty == false || readability?.isEmpty == false ? Self.now : nil
+    }
+
+    private func json<T: Encodable>(_ value: T) throws -> String {
+        String(decoding: try encoder.encode(value), as: UTF8.self)
+    }
+
+    private func decode<T: Decodable>(_ type: T.Type, _ string: String) throws -> T {
+        try decoder.decode(type, from: Data(string.utf8))
+    }
+
+    public func searchOffline(
+        query: String, scope: SearchScope = .all, feedId: String? = nil, limit: Int = 20
+    ) throws -> [SearchEntryResult] {
+        let keyword = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !keyword.isEmpty, limit > 0 else { return [] }
+
+        return try db.rows("""
+            WITH fields AS (
+                SELECT e.id, e.feed_id, f.title AS feed_title, e.title, e.url, e.author, e.published_at, e.inserted_at,
+                    e.read, c.entry_id IS NOT NULL AS starred,
+                    suhui_contains(suhui_plain_text(replace(e.title, '<', '&lt;')), ?1) AS title_hit,
+                    CASE WHEN ?2 THEN suhui_plain_text(e.readability_content) END AS readable,
+                    CASE WHEN ?2 THEN suhui_plain_text(e.content) END AS body,
+                    CASE WHEN ?2 THEN suhui_plain_text(e.description) END AS summary,
+                    CASE WHEN ?2 THEN (
+                        SELECT n.content FROM notes n WHERE n.entry_id = e.id AND n.deleted_at IS NULL
+                            AND suhui_contains(n.content, ?1) ORDER BY n.updated_at DESC, n.id DESC LIMIT 1
+                    ) END AS note,
+                    CASE WHEN ?2 THEN (
+                        SELECT h.quote FROM highlights h WHERE h.entry_id = e.id AND h.deleted_at IS NULL
+                            AND suhui_contains(h.quote, ?1) ORDER BY h.updated_at DESC, h.id DESC LIMIT 1
+                    ) END AS highlight
+                FROM entries e LEFT JOIN feeds f ON f.id = e.feed_id
+                LEFT JOIN collections c ON c.entry_id = e.id
+                WHERE (?3 IS NULL OR e.feed_id = ?3) AND (e.feed_id IS NULL OR f.id IS NOT NULL)
+            )
+            SELECT *, suhui_contains(readable, ?1) AS readable_hit, suhui_contains(body, ?1) AS body_hit,
+                suhui_contains(summary, ?1) AS summary_hit
+            FROM fields
+            WHERE title_hit OR readable_hit OR body_hit OR summary_hit OR note IS NOT NULL OR highlight IS NOT NULL
+            ORDER BY published_at DESC, inserted_at DESC, id DESC LIMIT ?4
+            """, [.text(keyword), .bool(scope == .all), .text(feedId), .integer(Int64(limit))]) { row in
+                var fields: [String] = row.bool(10) ? ["title"] : []
+                let contentHit = row.bool(16) ? row.text(11) : row.bool(17) ? row.text(12) : nil
+                let matches: [(String, String?)] = [
+                    ("content", contentHit), ("description", row.bool(18) ? row.text(13) : nil),
+                    ("note", row.text(14)), ("highlight", row.text(15)),
+                ]
+                var snippet: String?
+                for (name, match) in matches {
+                    if let match {
+                        fields.append(name)
+                        if snippet == nil, let range = searchRange(in: match, keyword: keyword) {
+                            let units = Array(match.utf16)
+                            let position = NSRange(range, in: match)
+                            let start = max(0, position.location - 60)
+                            let end = min(units.count, NSMaxRange(position) + 100)
+                            snippet = (start > 0 ? "…" : "") + String(decoding: units[start..<end], as: UTF16.self)
+                                + (end < units.count ? "…" : "")
+                        }
+                    }
+                }
+                if snippet == nil, let body = [row.text(11), row.text(12), row.text(13)].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
+                    snippet = String(decoding: body.utf16.prefix(160), as: UTF16.self)
+                }
+                return SearchEntryResult(
+                    id: row.text(0)!, feedId: row.text(1), feedTitle: row.text(2), title: row.text(3), url: row.text(4),
+                    author: row.text(5), publishedAt: row.integer(6)!, insertedAt: row.integer(7)!,
+                    read: row.bool(8), starred: row.bool(9), snippet: snippet, matchFields: fields
+                )
+            }
+    }
+}
+
+private enum SQLValue {
+    case text(String?)
+    case integer(Int64?)
+
+    static func bool(_ value: Bool) -> Self { .integer(value ? 1 : 0) }
+}
+
+private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+// The connection and its statements are only used synchronously by the owning actor.
+private final class SQLiteConnection: @unchecked Sendable {
+    private let handle: OpaquePointer
+
+    init(path: String) throws {
+        var handle: OpaquePointer?
+        let code = sqlite3_open_v2(path, &handle, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE, nil)
+        guard code == SQLITE_OK, let handle else {
+            let message = handle.map { String(cString: sqlite3_errmsg($0)) } ?? "Unable to open database"
+            sqlite3_close(handle)
+            throw SQLiteStore.StoreError(code: code, message: message)
+        }
+        self.handle = handle
+    }
+
+    deinit { sqlite3_close(handle) }
+
+    func execute(_ sql: String) throws {
+        let code = sqlite3_exec(handle, sql, nil, nil, nil)
+        if code != SQLITE_OK { throw error(code) }
+    }
+
+    func transaction(_ body: () throws -> Void) throws {
+        try execute("BEGIN IMMEDIATE")
+        do {
+            try body()
+            try execute("COMMIT")
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
+    }
+
+    func run(_ sql: String, _ bindings: [SQLValue]) throws {
+        let statement = try prepare(sql, bindings)
+        defer { sqlite3_finalize(statement) }
+        let code = sqlite3_step(statement)
+        if code != SQLITE_DONE { throw error(code) }
+    }
+
+    func rows<T>(_ sql: String, _ bindings: [SQLValue] = [], map: (SQLRow) throws -> T) throws -> [T] {
+        let statement = try prepare(sql, bindings)
+        defer { sqlite3_finalize(statement) }
+        var result: [T] = []
+        var code = sqlite3_step(statement)
+        while code == SQLITE_ROW {
+            result.append(try map(SQLRow(statement: statement)))
+            code = sqlite3_step(statement)
+        }
+        if code != SQLITE_DONE { throw error(code) }
+        return result
+    }
+
+    private func prepare(_ sql: String, _ bindings: [SQLValue]) throws -> OpaquePointer {
+        var statement: OpaquePointer?
+        let code = sqlite3_prepare_v2(handle, sql, -1, &statement, nil)
+        guard code == SQLITE_OK else { throw error(code) }
+        let prepared = statement!
+        for (offset, value) in bindings.enumerated() {
+            let position = Int32(offset + 1)
+            let status: Int32
+            switch value {
+            case .text(let text?):
+                status = text.withCString {
+                    sqlite3_bind_text64(prepared, position, $0, UInt64(text.utf8.count), sqliteTransient, UInt8(SQLITE_UTF8))
+                }
+            case .integer(let integer?):
+                status = sqlite3_bind_int64(prepared, position, integer)
+            case .text(nil), .integer(nil):
+                status = sqlite3_bind_null(prepared, position)
+            }
+            if status != SQLITE_OK {
+                let failure = error(status)
+                sqlite3_finalize(prepared)
+                throw failure
+            }
+        }
+        return prepared
+    }
+
+    private func error(_ code: Int32) -> SQLiteStore.StoreError {
+        SQLiteStore.StoreError(code: code, message: String(cString: sqlite3_errmsg(handle)))
+    }
+
+    func registerSearchFunctions() throws {
+        let flags = SQLITE_UTF8 | SQLITE_DETERMINISTIC
+        let plainText = sqlite3_create_function_v2(handle, "suhui_plain_text", 1, flags, nil, { context, _, args in
+            let value = args![0]
+            guard let bytes = sqlite3_value_text(value) else {
+                sqlite3_result_null(context)
+                return
+            }
+            let html = String(decoding: UnsafeBufferPointer(start: bytes, count: Int(sqlite3_value_bytes(value))), as: UTF8.self)
+            let source = html.replacingOccurrences(
+                of: #"<(script|style)\b[^>]*>[\s\S]*?</\1\s*>"#, with: " ", options: [.regularExpression, .caseInsensitive]
+            )
+            let blocks = source.replacingOccurrences(
+                of: #"</?(?:p|div|br|li|h[1-6]|tr|section|article|blockquote)\b[^>]*>"#,
+                with: " ", options: [.regularExpression, .caseInsensitive]
+            )
+            let untagged = blocks.replacingOccurrences(of: #"<[^>]*>"#, with: "", options: .regularExpression)
+            let text = collapseArticleWhitespace(decodeArticleEntities(untagged))
+            text.withCString { sqlite3_result_text64(context, $0, UInt64(text.utf8.count), sqliteTransient, UInt8(SQLITE_UTF8)) }
+        }, nil, nil, nil)
+        if plainText != SQLITE_OK { throw error(plainText) }
+
+        let contains = sqlite3_create_function_v2(handle, "suhui_contains", 2, flags, nil, { context, _, args in
+            let values = args!
+            guard let bytes = sqlite3_value_text(values[0]), let query = sqlite3_value_text(values[1]) else {
+                sqlite3_result_int(context, 0)
+                return
+            }
+            let text = String(decoding: UnsafeBufferPointer(start: bytes, count: Int(sqlite3_value_bytes(values[0]))), as: UTF8.self)
+            let keyword = String(decoding: UnsafeBufferPointer(start: query, count: Int(sqlite3_value_bytes(values[1]))), as: UTF8.self)
+            sqlite3_result_int(context, searchRange(in: text, keyword: keyword) == nil ? 0 : 1)
+        }, nil, nil, nil)
+        if contains != SQLITE_OK { throw error(contains) }
+    }
+}
+
+private struct SQLRow {
+    let statement: OpaquePointer
+
+    func text(_ column: Int32) -> String? {
+        guard let bytes = sqlite3_column_text(statement, column) else { return nil }
+        return String(decoding: UnsafeBufferPointer(start: bytes, count: Int(sqlite3_column_bytes(statement, column))), as: UTF8.self)
+    }
+
+    func integer(_ column: Int32) -> Int64? {
+        sqlite3_column_type(statement, column) == SQLITE_NULL ? nil : sqlite3_column_int64(statement, column)
+    }
+
+    func bool(_ column: Int32) -> Bool { sqlite3_column_int(statement, column) != 0 }
+}
+
+private func searchRange(in text: String, keyword: String) -> Range<String.Index>? {
+    text.range(of: keyword, options: [.caseInsensitive, .literal])
+}

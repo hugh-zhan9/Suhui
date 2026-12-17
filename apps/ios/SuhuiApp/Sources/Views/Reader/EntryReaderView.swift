@@ -1,0 +1,769 @@
+import SuhuiCore
+import SwiftUI
+import UIKit
+
+@MainActor
+struct EntryReaderView: View {
+    @Environment(AppState.self) private var state
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var entryID: String
+    let navigationIDs: [String]
+    @State private var initialHighlightID: String?
+    @State private var detail: EntryDetail?
+    @State private var isRead = false
+    @State private var manuallyKeptUnread = false
+    @State private var updatingReadState = false
+    @State private var annotations = EntryAnnotations(notes: [], highlights: [])
+    @State private var showingNotes = false
+    @State private var initialNote = ""
+    @State private var scrollRequest: ReaderWebView.HighlightRequest?
+    @State private var selectionClearRequest: UUID?
+    @State private var language: TranslationLanguage?
+    @State private var mode: ReaderPreferences.TranslationDisplayMode?
+    @State private var translation: PersistedEntryTranslation?
+    @State private var showTranslation = true
+    @State private var translationRequest: String?
+    @State private var translateNewLanguage = false
+    @State private var translationError: String?
+    @State private var selectedQuote: String?
+    @State private var selectedTranslation: String?
+    @State private var selectionRequest: UUID?
+
+    private enum Choice {
+        case automatic, rss, full
+    }
+
+    private var target: TranslationTarget { showingFullText ? .readabilityContent : .content }
+    private var selectedLanguage: TranslationLanguage { language ?? state.preferences.defaultTranslationLanguage }
+    private var translationMode: ReaderPreferences.TranslationDisplayMode { mode ?? state.preferences.translationDisplayMode }
+    private var translatedHTML: String? {
+        guard translation?.entryId == entryID, translation?.language == selectedLanguage else { return nil }
+        return showingFullText ? translation?.readabilityContent : translation?.content
+    }
+    @State private var fullText: String?
+    @State private var showingFullText = false
+    @State private var hasScrolledCurrentEntry = false
+    @State private var fullTextReadyBanner = false
+    @State private var loading = true
+    @State private var choice: Choice = .automatic
+    @State private var extractionID: UUID?
+    @State private var pendingHighlight: EntryHighlight?
+    @State private var showingAppearance = false
+    @State private var presentedURL: PresentedURL?
+    @State private var error: String?
+
+    private var wantsFull: Bool {
+        showingFullText || choice == .full
+    }
+
+    private var hasReadableBody: Bool {
+        fullText != nil || detail?.content?.allSatisfy(\.isWhitespace) == false ||
+            detail?.description?.allSatisfy(\.isWhitespace) == false
+    }
+
+    private var shouldAutoMarkRead: Bool {
+        state.preferences.autoMarkReadOnOpen && hasReadableBody && !isRead && !manuallyKeptUnread
+    }
+
+    private enum PresentedURL: Identifiable {
+        case image(URL), link(URL)
+        var id: URL {
+            switch self { case let .image(url), let .link(url): url }
+        }
+    }
+
+    init(entryID: String, navigationIDs: [String] = [], initialHighlightID: String? = nil) {
+        _entryID = State(initialValue: entryID)
+        self.navigationIDs = navigationIDs
+        _initialHighlightID = State(initialValue: initialHighlightID)
+    }
+
+    private var originalURL: URL? {
+        guard let address = detail?.url, let url = URL(string: address),
+              let scheme = url.scheme, ["http", "https"].contains(scheme.lowercased()),
+              url.host?.isEmpty == false else {
+            return nil
+        }
+        return url
+    }
+
+    private var theme: ReaderPreferences.Theme {
+        let preferred = state.preferences.theme
+        return preferred == .system ? (colorScheme == .dark ? .dark : .light) : preferred
+    }
+
+    private func readerTitle(_ detail: EntryDetail) -> String {
+        let original = displayTitle(detail.title)
+        guard showTranslation, translation?.entryId == detail.id, translation?.language == selectedLanguage,
+              let raw = translation?.title, let translated = decodeHTMLEntities(raw).subscriptionField else {
+            return original
+        }
+        return translationMode == .translatedOnly ? translated : "\(translated)\n\(original)"
+    }
+
+    var body: some View {
+        Group {
+            if let detail {
+                ReaderWebView(
+                    title: readerTitle(detail),
+                    byline: byline(detail),
+                    html: showingFullText ? fullText ?? "" :
+                        (detail.content?.allSatisfy(\.isWhitespace) == false ? detail.content : detail.description) ?? "",
+                    baseURL: originalURL,
+                    highlights: annotations.highlights.filter {
+                        $0.source == (showingFullText ? "readability" : "rss") && $0.status == "active"
+                    },
+                    translatedHTML: showTranslation ? translatedHTML : nil,
+                    translationMode: translationMode,
+                    scrollToHighlightRequest: scrollRequest,
+                    selectionClearRequest: selectionClearRequest,
+                    onSelection: handleSelection,
+                    appearance: .init(
+                        font: state.preferences.fontFamily,
+                        size: state.preferences.fontSize,
+                        lineHeight: state.preferences.lineHeight,
+                        theme: theme,
+                        palette: state.preferences.palette
+                    ),
+                    cache: state.imageCache,
+                    openImage: { presentedURL = .image($0) },
+                    openLink: { presentedURL = .link($0) },
+                    onError: { error = $0 },
+                    onUserScrolled: { hasScrolledCurrentEntry = true }
+                )
+                .id(entryID)
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if !state.canUseServer, detail.content?.isEmpty != false, fullText == nil {
+                        Text("正文尚未离线缓存，当前仅显示摘要")
+                            .font(.footnote)
+                            .frame(maxWidth: .infinity)
+                            .padding(8)
+                            .background(.regularMaterial)
+                    }
+                }
+            } else if loading {
+                ProgressView("正在载入文章")
+            } else {
+                ContentUnavailableView("无法打开文章", systemImage: "doc.text",
+                                       description: Text(error ?? "此文章尚未缓存。"))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(theme == .dark ? Color(white: 0.09) : theme == .sepia ?
+                    Color(red: 0.98, green: 0.94, blue: 0.87) : Color(white: 0.99))
+        .navigationTitle("阅读")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .tabBar)
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                if let detail {
+                    let title = state.displayFeedName(feedId: detail.feedId)
+                    let feed = detail.feedId.flatMap { state.feedsById[$0] }
+                    HStack(spacing: 5) {
+                        FeedAvatarView(feed: feed, title: title, size: 18)
+                        Text(title).font(.subheadline).lineLimit(1)
+                    }
+                }
+            }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button("上一篇", systemImage: "chevron.up") { move(-1) }.disabled(neighbor(-1) == nil)
+                Button("下一篇", systemImage: "chevron.down") { move(1) }.disabled(neighbor(1) == nil)
+            }
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            VStack(spacing: 0) {
+                if extractionID != nil || (loading && choice == .full && fullText == nil) {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text(choice == .rss ? "正在缓存全文" : "正在提取全文")
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 5)
+                    .background(.regularMaterial)
+                }
+                if fullTextReadyBanner {
+                    HStack(spacing: 8) {
+                        Button("全文已就绪，点击切换") { selectSource(full: true, remember: true) }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button("关闭全文提示", systemImage: "xmark") { fullTextReadyBanner = false }
+                            .labelStyle(.iconOnly)
+                    }
+                    .font(.footnote)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(.regularMaterial)
+                }
+                if detail != nil { translationStatus }
+            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                if let selectedQuote { selectionCard(quote: selectedQuote) }
+                if detail != nil {
+                    readerToolbar
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 5)
+                        .background(.regularMaterial)
+                }
+            }
+        }
+        .sheet(isPresented: $showingNotes) {
+            EntryNotesSheet(entryID: entryID, initialNote: initialNote) { highlight in
+                if highlight.source == "readability" && fullText == nil && state.preferences.autoReadabilityMode == .manual {
+                    error = "请先点击「提取全文」，再定位高亮。"
+                    return
+                }
+                locate(highlight)
+            }
+        }
+        .sheet(isPresented: $showingAppearance) { ReaderAppearanceSheet(preferences: state.preferences) }
+        .sheet(item: $presentedURL) { item in
+            switch item {
+            case let .image(url): ImageLightboxView(url: url, cache: state.imageCache)
+            case let .link(url): SafariView(url: url).ignoresSafeArea()
+            }
+        }
+        .alert("阅读提示", isPresented: Binding(
+            get: { detail != nil && error != nil }, set: { if !$0 { error = nil } }
+        )) {
+            Button("好", role: .cancel) {}
+        } message: { Text(error ?? "") }
+        .task(id: entryID) { [entryID] in await load(entryID) }
+        .task(id: shouldAutoMarkRead ? entryID : nil) { [entryID, session = state.sessionID] in
+            guard shouldAutoMarkRead else { return }
+            do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+            guard !Task.isCancelled, session == state.sessionID, entryID == self.entryID,
+                  shouldAutoMarkRead else { return }
+            await setRead(true, id: entryID)
+        }
+        .task(id: extractionID) { [extractionID, entryID, session = state.sessionID] in
+            if let extractionID {
+                await extract(extractionID, id: entryID, session: session)
+            }
+        }
+        .task(id: state.dataRevision) {
+            do { try await loadAnnotations(entryID) } catch { state.report(error) }
+        }
+        .task(id: [detail?.id ?? "", selectedLanguage.rawValue, target.rawValue, String(state.canUseServer)]) {
+            if detail != nil {
+                let startIfMissing = translateNewLanguage
+                translateNewLanguage = false
+                await restoreTranslation(startIfMissing: startIfMissing)
+            }
+        }
+        .onChange(of: state.latestTranslationProgress) { _, progress in
+            guard let progress, progress.entryId == entryID, progress.language == selectedLanguage,
+                  progress.requestId == translationRequest, progress.translation.batchState?.target == target else { return }
+            translation = snapshot(progress.translation)
+        }
+    }
+
+    private var readerToolbar: some View {
+        let p = state.preferences.palette
+        return HStack(spacing: 0) {
+            tool(wantsFull ? "订阅原文" : "提取全文", icon: showingFullText ? "doc.plaintext.fill" : "doc.plaintext") {
+                selectSource(full: !wantsFull, remember: true)
+            }
+            if translatedHTML != nil {
+                Menu { translationMenu } label: { toolbarIcon("globe") }
+                    .accessibilityLabel("翻译")
+            } else {
+                tool("翻译", icon: "globe") { startTranslation() }
+                    .disabled(translationRequest != nil)
+                    .contextMenu { translationMenu }
+            }
+            tool("笔记与高亮", icon: "note.text") {
+                initialNote = ""
+                showingNotes = true
+            }
+            .overlay(alignment: .topTrailing) {
+                let count = annotations.notes.count + annotations.highlights.count
+                if count > 0 {
+                    Text(count.formatted()).font(.system(size: 10, weight: .semibold))
+                        .padding(.horizontal, 5).padding(.vertical, 2)
+                        .foregroundStyle(.primary).background(p.accent.opacity(0.22), in: .capsule)
+                        .allowsHitTesting(false).accessibilityLabel("\(count) 项标注")
+                }
+            }
+            tool(state.collections.contains(entryID) ? "取消收藏" : "收藏",
+                 icon: state.collections.contains(entryID) ? "star.fill" : "star") {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                let id = entryID
+                let feedID = detail?.feedId
+                let view = state.subscriptions.first { $0.feedId == feedID }?.view ?? 0
+                Task { await state.toggleStar(entryId: id, feedId: feedID, view: view) }
+            }
+            .tint(state.collections.contains(entryID) ? p.ornament : p.accent)
+            tool("外观排版", icon: "textformat.size") { showingAppearance = true }
+            Menu {
+                Button(isRead ? "标为未读" : "标为已读", systemImage: isRead ? "envelope" : "envelope.open") {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    let id = entryID
+                    let read = !isRead
+                    if !read { manuallyKeptUnread = true }
+                    Task { await setRead(read, id: id) }
+                }
+                .disabled(updatingReadState)
+                if state.isQueued(entryID) {
+                    Button("完成稍后读", systemImage: "checkmark.circle") {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        let id = entryID
+                        Task { await state.completeReadingQueue(entryId: id) }
+                    }
+                }
+                Button(state.isQueued(entryID) ? "移出稍后读" : "稍后读", systemImage: "clock") {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    let id = entryID
+                    Task { await state.toggleReadingQueue(entryId: id) }
+                }
+                Divider()
+                if let originalURL {
+                    Button("在 Safari 查看原文", systemImage: "safari") { presentedURL = .link(originalURL) }
+                    ShareLink(item: originalURL)
+                } else if let title = detail?.title {
+                    ShareLink(item: displayTitle(title))
+                }
+            } label: { toolbarIcon("ellipsis.circle") }
+                .accessibilityLabel("更多")
+        }
+        .frame(maxWidth: .infinity)
+        .font(.title3)
+    }
+
+    private func toolbarIcon(_ name: String) -> some View {
+        Image(systemName: name).frame(minWidth: 44, maxWidth: .infinity, minHeight: 44).contentShape(.rect)
+    }
+
+    @ViewBuilder private var translationMenu: some View {
+        ForEach(ReaderPreferences.TranslationDisplayMode.allCases, id: \.self) { display in
+            Button(display.label, systemImage: display == translationMode && showTranslation ? "checkmark" : "globe") {
+                mode = display
+                showTranslation = true
+                if translatedHTML == nil { startTranslation() }
+            }
+        }
+        Menu("切换语言", systemImage: "globe") {
+            ForEach(TranslationLanguage.readerLanguages, id: \.self) { value in
+                Button(value.label, systemImage: value == selectedLanguage ? "checkmark" : "globe") {
+                    if selectedLanguage != value {
+                        language = value
+                        resetTranslation()
+                        translateNewLanguage = true
+                    }
+                }
+            }
+        }
+        Button("重新翻译全文", systemImage: "arrow.clockwise") { startTranslation(force: true) }
+            .disabled(translationRequest != nil)
+        Button("隐藏译文", systemImage: "eye.slash") {
+            showTranslation = false
+            translationError = nil
+        }
+        .disabled(!showTranslation)
+    }
+
+    @ViewBuilder private var translationStatus: some View {
+        if showTranslation && (translationRequest != nil || translationError != nil || translation?.complete == false) {
+            let p = state.preferences.palette
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    if translationRequest != nil { ProgressView().controlSize(.small) }
+                    if let total = translation?.totalBatches, total > 0 {
+                        Text("\(translation?.completedBatches ?? 0) / \(total)").monospacedDigit()
+                    } else if translationRequest != nil {
+                        Text("正在翻译")
+                    }
+                    Spacer(minLength: 0)
+                    ForEach(ReaderPreferences.TranslationDisplayMode.allCases, id: \.self) { display in
+                        Button(display.label) { mode = display }
+                            .buttonStyle(.plain)
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(translationMode == display ? p.accent.opacity(0.16) : .clear, in: .capsule)
+                    }
+                    Button("关闭译文", systemImage: "xmark") { showTranslation = false }.labelStyle(.iconOnly)
+                }
+                if let translationError {
+                    Text(translationError).foregroundStyle(.red).textSelection(.enabled)
+                    HStack {
+                        Button("复制错误", systemImage: "doc.on.doc") { UIPasteboard.general.string = translationError }
+                        Button("重试", systemImage: "arrow.clockwise") {
+                            startTranslation()
+                        }
+                        .disabled(translationRequest != nil)
+                    }
+                } else if translation?.complete == false, translationRequest == nil {
+                    Button("继续翻译", systemImage: "play") { startTranslation() }
+                }
+            }
+            .font(.footnote).padding(.horizontal, 12).padding(.vertical, 8)
+            .background(.regularMaterial)
+        }
+    }
+
+    private func selectionCard(quote: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("划词翻译").font(.subheadline.bold())
+                Spacer()
+                if let selectedTranslation {
+                    Button("复制译文", systemImage: "doc.on.doc") { UIPasteboard.general.string = selectedTranslation }
+                        .labelStyle(.iconOnly)
+                }
+                Button("关闭", systemImage: "xmark") {
+                    selectedQuote = nil
+                    selectionRequest = nil
+                }
+                .labelStyle(.iconOnly)
+            }
+            Text(quote).font(.footnote).foregroundStyle(.secondary).lineLimit(4)
+            if let selectedTranslation {
+                ScrollView { Text(selectedTranslation).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }
+                    .frame(maxHeight: 150)
+            } else { ProgressView() }
+        }
+        .padding(12).background(.regularMaterial, in: .rect(cornerRadius: 14))
+        .padding(.horizontal, 10).padding(.bottom, 4)
+    }
+
+    private func handleSelection(_ action: SuhuiWKWebView.SelectionAction, _ anchor: SuhuiWKWebView.SelectionAnchor) {
+        let id = entryID
+        let source = showingFullText ? "readability" : "rss"
+        switch action {
+        case .highlight:
+            Task {
+                do {
+                    try await state.createHighlight(entryId: id, source: source, quote: anchor.quote,
+                                                    prefix: anchor.prefix, suffix: anchor.suffix,
+                                                    startOffset: anchor.startOffset, endOffset: anchor.endOffset)
+                    if id == entryID { selectionClearRequest = UUID() }
+                } catch { if id == entryID { self.error = AppState.message(for: error) } }
+            }
+        case .note:
+            initialNote = anchor.quote
+            showingNotes = true
+            selectionClearRequest = UUID()
+        case .translate:
+            let request = UUID()
+            let language = selectedLanguage
+            selectionRequest = request
+            selectedQuote = anchor.quote
+            selectedTranslation = nil
+            selectionClearRequest = UUID()
+            Task {
+                do {
+                    guard state.canUseServer else { throw AppError.offline }
+                    let result = try await state.requireClient().translateSelection(text: anchor.quote, language: language)
+                    if selectionRequest == request { selectedTranslation = result }
+                } catch {
+                    if selectionRequest == request {
+                        selectedQuote = nil
+                        self.error = AppState.message(for: error)
+                    }
+                }
+            }
+        }
+    }
+
+    private func locate(_ highlight: EntryHighlight) {
+        guard highlight.entryId == entryID else { return }
+        if highlight.status == "orphaned" {
+            error = "原文已变动，无法定位此高亮。"
+            return
+        }
+        selectSource(full: highlight.source == "readability", highlight: highlight)
+    }
+
+    private func resetTranslation() {
+        translation = nil
+        translationRequest = nil
+        translationError = nil
+        showTranslation = true
+    }
+
+    private func restoreTranslation(startIfMissing: Bool) async {
+        let id = entryID
+        let language = selectedLanguage
+        let target = target
+        let session = state.sessionID
+        guard let store = state.sqliteStore, translationRequest == nil else { return }
+        let client = state.canUseServer && state.capabilities?.translation == true ? state.apiClient : nil
+        let previous = translation
+        async let remote = client?.getPersistedTranslation(entryId: id, language: language, target: target)
+        do {
+            let cached = try await store.loadTranslation(entryId: id, language: language)
+            guard !Task.isCancelled, id == entryID, language == selectedLanguage, target == self.target,
+                  translationRequest == nil, translation == previous else { return }
+            translation = cached
+            if client != nil {
+                let saved = try await remote
+                guard !Task.isCancelled, id == entryID, language == selectedLanguage, target == self.target,
+                      session == state.sessionID, translationRequest == nil, translation == cached else { return }
+                translation = saved
+                if let saved { try await store.saveTranslation(saved) }
+                if startIfMissing && translatedHTML == nil { startTranslation() }
+            }
+        } catch SuhuiAPIError.networkError {
+            // Keep the SQLite translation visible when the server is unreachable.
+        } catch {
+            if !Task.isCancelled, id == entryID, language == selectedLanguage, target == self.target {
+                translationError = AppState.message(for: error)
+            }
+        }
+    }
+
+    private func startTranslation(force: Bool = false) {
+        showTranslation = true
+        guard translationRequest == nil else { return }
+        guard state.canUseServer else {
+            translationError = AppError.offline.localizedDescription
+            return
+        }
+        let request = UUID().uuidString
+        let id = entryID
+        let language = selectedLanguage
+        let target = target
+        let session = state.sessionID
+        translationRequest = request
+        translationError = nil
+        Task {
+            defer { if translationRequest == request { translationRequest = nil } }
+            do {
+                let generated = try await state.requireClient().generateTranslation(entryId: id, language: language,
+                                                                                    withContent: true, target: target,
+                                                                                    force: force, requestId: request)
+                guard session == state.sessionID, translationRequest == request else { return }
+                let result = snapshot(generated)
+                translation = result
+                try await state.sqliteStore?.saveTranslation(result)
+                if let failures = generated.batchState?.failedBatches, !failures.isEmpty {
+                    translationError = failures.map(\.error).joined(separator: "\n")
+                }
+            } catch {
+                if translationRequest == request { translationError = AppState.message(for: error) }
+            }
+        }
+    }
+
+    private func snapshot(_ generated: GeneratedEntryTranslation) -> PersistedEntryTranslation {
+        let batch = generated.batchState
+        let complete = batch.map { $0.failedBatches.isEmpty && $0.completedBatches == $0.totalBatches } ?? true
+        return .init(entryId: generated.entryId, language: generated.language, title: generated.title,
+                     description: generated.description ?? translation?.description,
+                     content: generated.content ?? (target == .readabilityContent ? translation?.content : nil),
+                     readabilityContent: generated.readabilityContent ?? (target == .content ? translation?.readabilityContent : nil),
+                     complete: complete, completedBatches: batch?.completedBatches, totalBatches: batch?.totalBatches)
+    }
+
+    private func tool(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon).frame(minWidth: 44, maxWidth: .infinity, minHeight: 44).contentShape(.rect)
+        }
+        .accessibilityLabel(title)
+    }
+
+    private func byline(_ detail: EntryDetail) -> String {
+        let feed = state.displayFeedName(feedId: detail.feedId)
+        let date = detail.publishedAt > 0
+            ? Date(timeIntervalSince1970: Double(detail.publishedAt) / 1_000).formatted(date: .abbreviated, time: .omitted)
+            : nil
+        let metadata = [detail.author, date]
+            .compactMap { $0?.subscriptionField }
+            .map { decodeHTMLEntities($0) }
+        return ([feed] + metadata).joined(separator: " · ")
+    }
+
+    private func setRead(_ read: Bool, id: String) async {
+        guard id == entryID, !updatingReadState else { return }
+        let session = state.sessionID
+        updatingReadState = true
+        let changed = await state.markEntriesRead(entryIds: [id], read: read)
+        guard id == entryID, session == state.sessionID else { return }
+        if changed { isRead = read }
+        updatingReadState = false
+    }
+
+    private func neighbor(_ offset: Int) -> String? {
+        guard let position = navigationIDs.firstIndex(of: entryID), navigationIDs.indices.contains(position + offset) else {
+            return nil
+        }
+        return navigationIDs[position + offset]
+    }
+
+    private func move(_ offset: Int) {
+        guard let next = neighbor(offset) else { return }
+        initialHighlightID = nil
+        detail = nil
+        isRead = false
+        manuallyKeptUnread = false
+        updatingReadState = false
+        annotations = .init(notes: [], highlights: [])
+        fullText = nil
+        showingFullText = false
+        hasScrolledCurrentEntry = false
+        fullTextReadyBanner = false
+        resetTranslation()
+        language = nil
+        mode = nil
+        scrollRequest = nil
+        selectionRequest = nil
+        selectedQuote = nil
+        loading = true
+        choice = .automatic
+        extractionID = nil
+        pendingHighlight = nil
+        error = nil
+        entryID = next
+    }
+
+    private func applyDetail(_ value: EntryDetail) {
+        detail = value
+        if let html = value.readabilityContent, !html.allSatisfy(\.isWhitespace) {
+            fullText = html
+        }
+        let feedPref = value.feedId.flatMap { state.preferences.feedReadability[$0] }
+        let automatic = feedPref ?? (state.preferences.autoReadabilityMode != .manual)
+        let onlyFull = value.content?.allSatisfy(\.isWhitespace) != false &&
+            value.description?.allSatisfy(\.isWhitespace) != false
+        let useFull = choice == .full || (choice == .automatic && (automatic || onlyFull))
+        showSource(full: useFull && fullText != nil)
+    }
+
+    private func showSource(full: Bool) {
+        if full && !showingFullText && choice == .automatic && (hasScrolledCurrentEntry || selectedQuote != nil) {
+            fullTextReadyBanner = true
+            return
+        }
+        if showingFullText != full {
+            resetTranslation()
+            selectionRequest = nil
+            selectedQuote = nil
+            scrollRequest = nil
+            showingFullText = full
+        }
+        if let h = pendingHighlight, (h.source == "readability") == full {
+            pendingHighlight = nil
+            if translationMode == .translatedOnly { showTranslation = false }
+            scrollRequest = .init(highlight: h)
+        }
+    }
+
+    private func selectSource(full: Bool, highlight: EntryHighlight? = nil, remember: Bool = false) {
+        if remember { state.setFeedReadability(feedId: detail?.feedId, enabled: full) }
+        choice = full ? .full : .rss
+        fullTextReadyBanner = false
+        pendingHighlight = highlight
+        if !full || fullText != nil {
+            showSource(full: full)
+        } else if !loading && extractionID == nil {
+            extractionID = UUID()
+        }
+    }
+
+    private func extract(_ token: UUID, id: String, session: UUID) async {
+        func current() -> Bool {
+            !Task.isCancelled && token == extractionID && session == state.sessionID && id == entryID
+        }
+        defer { if extractionID == token { extractionID = nil } }
+        guard current(), let store = state.sqliteStore else { return }
+        do {
+            guard state.isOnline, !state.authenticationExpired else { throw AppError.offline }
+            guard originalURL != nil else { throw AppError.missingReadability }
+            let html = try await state.requireClient().ensureReadability(entryId: id)
+            guard current() else { return }
+            guard let html, !html.allSatisfy(\.isWhitespace) else { throw AppError.missingReadability }
+            try await store.saveReadability(entryId: id, content: html)
+            guard current() else { return }
+            try await state.articleCacheChanged()
+            guard current() else { return }
+            fullText = html
+            if choice != .rss { showSource(full: true) }
+        } catch {
+            guard current(), choice == .full else { return }
+            choice = .rss
+            pendingHighlight = nil
+            self.error = AppState.message(for: error)
+        }
+    }
+
+    private func load(_ id: String) async {
+        guard let store = state.sqliteStore else { return }
+        let session = state.sessionID
+        func current() -> Bool {
+            !Task.isCancelled && id == entryID && session == state.sessionID
+        }
+        loading = true
+        do {
+            let cached = try await store.loadEntryDetail(id: id)
+            guard current() else { return }
+            if let cached {
+                isRead = cached.read
+                applyDetail(cached)
+            }
+            if state.isOnline {
+                do {
+                    guard let remote = try await state.requireClient().getEntry(id: id), remote.id == id else {
+                        throw AppError.missingEntry
+                    }
+                    guard current() else { return }
+                    try await store.saveEntryDetail(remote, preserveReadState: cached != nil)
+                    guard current() else { return }
+                    if cached == nil { isRead = remote.read }
+                    applyDetail(remote)
+                    try await state.articleCacheChanged()
+                } catch SuhuiAPIError.networkError where hasReadableBody {
+                    // Keep reading the cached article when the refresh is unavailable.
+                }
+            }
+            guard current() else { return }
+            loading = false
+            try await loadAnnotations(id)
+        } catch {
+            guard current() else { return }
+            self.error = AppState.message(for: error)
+            loading = false
+            if choice == .full, fullText == nil {
+                choice = .rss
+                pendingHighlight = nil
+            }
+            return
+        }
+        guard current() else { return }
+        guard let detail, fullText == nil, extractionID == nil else { return }
+        if choice == .full {
+            extractionID = UUID()
+            return
+        }
+        guard choice == .automatic,
+              state.isOnline,
+              !state.authenticationExpired,
+              originalURL != nil else { return }
+        let feedPref = detail.feedId.flatMap { state.preferences.feedReadability[$0] }
+        switch feedPref {
+        case true?:
+            break
+        case false?:
+            guard detail.content?.allSatisfy(\.isWhitespace) != false,
+                  detail.description?.allSatisfy(\.isWhitespace) != false else { return }
+        case nil:
+            guard await state.preferences.autoReadabilityMode.shouldExtract(detail.content) else { return }
+        }
+        guard current(), choice == .automatic else { return }
+        extractionID = UUID()
+    }
+
+    private func loadAnnotations(_ id: String) async throws {
+        let session = state.sessionID
+        let values = try await state.sqliteStore?.loadAnnotations(entryId: id)
+        guard session == state.sessionID else { return }
+        try Task.checkCancellation()
+        guard id == entryID, let values else { return }
+        annotations = values
+        if !loading, detail != nil, let initialHighlightID,
+           let highlight = annotations.highlights.first(where: { $0.id == initialHighlightID }) {
+            self.initialHighlightID = nil
+            locate(highlight)
+        }
+    }
+}

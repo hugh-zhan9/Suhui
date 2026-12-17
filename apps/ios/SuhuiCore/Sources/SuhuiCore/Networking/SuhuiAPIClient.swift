@@ -1,0 +1,469 @@
+import Foundation
+
+public enum SuhuiAPIError: Error, Sendable, Equatable {
+    case invalidURL
+    case unauthorized
+    case forbidden(String)
+    case httpError(statusCode: Int, code: String?, message: String?)
+    case decodingError(String)
+    case networkError(String)
+}
+
+public struct EndpointProbeResult: Sendable, Equatable {
+    public let url: URL
+    public let capabilities: ServerCapabilities
+}
+
+public struct SuhuiAPIClient: Sendable {
+    private let baseURL: URL
+    private let tokenProvider: @Sendable () -> String?
+    private let session: URLSession
+    private let onUnauthorized: (@Sendable () -> Void)?
+
+    public init(
+        baseURL: URL,
+        tokenProvider: @escaping @Sendable () -> String?,
+        session: URLSession = .shared,
+        onUnauthorized: (@Sendable () -> Void)? = nil
+    ) {
+        self.baseURL = baseURL
+        self.tokenProvider = tokenProvider
+        self.session = session
+        self.onUnauthorized = onUnauthorized
+    }
+
+    public func health() async throws -> Bool {
+        let response: Acknowledgment = try await request("GET", "/health", timeoutInterval: 8)
+        return response.ok
+    }
+
+    public func authStatus() async throws -> AuthStatus {
+        try await data("GET", "/api/auth/status", timeoutInterval: 8)
+    }
+
+    public func login(password: String, deviceName: String? = nil) async throws -> LoginResponse {
+        try await data("POST", "/api/auth/login", body: ["password": password, "deviceName": deviceName])
+    }
+
+    public func claimPairingCode(code: String, deviceName: String? = nil) async throws -> PairingClaimResponse {
+        let client = SuhuiAPIClient(baseURL: baseURL, tokenProvider: { nil }, session: session)
+        return try await client.data("POST", "/api/auth/pair/claim", body: ["code": code, "deviceName": deviceName])
+    }
+
+    @discardableResult
+    public func logout() async throws -> Bool {
+        let response: LogoutResponse = try await request("POST", "/api/auth/logout")
+        return response.revoked
+    }
+
+    public func sseTicket() async throws -> SseTicket {
+        try await data("POST", "/api/auth/sse-ticket")
+    }
+
+    public func capabilities(timeout: TimeInterval = 8) async throws -> ServerCapabilities {
+        try await data("GET", "/api/capabilities", timeoutInterval: timeout)
+    }
+
+    public static func resolveReachableEndpoint(
+        candidates: [URL], token: String?, expectedServerId: String?,
+        timeout: TimeInterval = 3.0, session: URLSession? = nil
+    ) async -> EndpointProbeResult? {
+        let urls = ServerEndpointURL.deduplicate(candidates)
+        guard !urls.isEmpty else { return nil }
+
+        let probeSession: URLSession
+        if let session {
+            probeSession = session
+        } else {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.timeoutIntervalForRequest = timeout
+            configuration.timeoutIntervalForResource = timeout + 1
+            configuration.waitsForConnectivity = false
+            configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+            probeSession = URLSession(configuration: configuration)
+        }
+        defer { if session == nil { probeSession.finishTasksAndInvalidate() } }
+
+        return await withTaskGroup(of: EndpointProbeResult?.self) { group in
+            for url in urls {
+                group.addTask {
+                    let client = SuhuiAPIClient(baseURL: url, tokenProvider: { token }, session: probeSession)
+                    guard let capabilities = try? await client.capabilities(timeout: timeout),
+                          expectedServerId == nil || capabilities.serverId == expectedServerId else { return nil }
+                    return EndpointProbeResult(url: url, capabilities: capabilities)
+                }
+            }
+            for await result in group {
+                if let result {
+                    group.cancelAll()
+                    return result
+                }
+            }
+            return nil
+        }
+    }
+
+    public func getSettings() async throws -> ServerSettings {
+        try await data("GET", "/api/settings")
+    }
+
+    public func updateFeedReadability(feedId: String, enabled: Bool) async throws -> ServerSettings {
+        try await data("PATCH", "/api/settings", body: ["feedReadability": [feedId: enabled]])
+    }
+
+    public func resetFeedReadability() async throws -> ServerSettings {
+        try await data("PATCH", "/api/settings", body: ["feedReadability": NSNull()])
+    }
+
+    public func bootstrap() async throws -> BootstrapPayload {
+        try await data("GET", "/api/bootstrap")
+    }
+
+    public func listEntries(
+        feedId: String? = nil, view: Int? = nil, isCollection: Bool? = nil,
+        read: Bool? = nil, limit: Int? = nil, cursor: String? = nil
+    ) async throws -> (items: [EntrySummary], page: EntryListPage) {
+        let response: EntriesResponse = try await request("GET", "/api/entries", query: [
+            ("feedId", feedId), ("view", view.map(String.init)), ("isCollection", isCollection.map(String.init)),
+            ("read", read.map(String.init)), ("limit", limit.map(String.init)), ("cursor", cursor),
+        ])
+        return (response.data, response.page)
+    }
+
+    public func getEntry(id: String) async throws -> EntryDetail? {
+        try await data("GET", "/api/entries/\(pathSegment(id))")
+    }
+
+    public func ensureReadability(entryId: String) async throws -> String? {
+        let response: ReadabilityResponse = try await data(
+            "POST", "/api/entries/\(pathSegment(entryId))/readability", timeoutInterval: 60
+        )
+        return response.content
+    }
+
+    public func updateReadStatus(entryIds: [String], read: Bool) async throws {
+        let _: Acknowledgment = try await request("POST", "/api/entries/read", body: ["entryIds": entryIds, "read": read])
+    }
+
+    public func updateEntryStar(entryId: String, starred: Bool, view: Int) async throws {
+        let _: Acknowledgment = try await request("POST", "/api/entries/star", body: [
+            "entryId": entryId, "starred": starred, "view": view,
+        ])
+    }
+
+    public func previewFeed(url: String, allowPublicRsshub: Bool? = nil) async throws -> FeedPreviewResult {
+        try await data(
+            "POST", "/api/feeds/preview", body: ["url": url, "allowPublicRsshub": allowPublicRsshub], timeoutInterval: 60
+        )
+    }
+
+    @discardableResult
+    public func createSubscription(
+        url: String, view: Int, category: String? = nil, title: String? = nil
+    ) async throws -> CreateSubscriptionResult {
+        try await data("POST", "/api/subscriptions", body: [
+            "url": url, "view": view, "category": category, "title": title,
+        ], timeoutInterval: 60)
+    }
+
+    /// Pass .some(nil) to clear a field. An omitted argument leaves it as-is.
+    @discardableResult
+    public func updateSubscription(
+        id: String, title: String?? = nil, category: String?? = nil, view: Int? = nil
+    ) async throws -> SubscriptionItem? {
+        try await data("PATCH", "/api/subscriptions/\(pathSegment(id))", body: [
+            "title": title.map { ($0 as Any?) ?? NSNull() },
+            "category": category.map { ($0 as Any?) ?? NSNull() },
+            "view": view,
+        ])
+    }
+
+    public func deleteSubscription(id: String) async throws {
+        let _: Acknowledgment = try await request("DELETE", "/api/subscriptions/\(pathSegment(id))")
+    }
+
+    @discardableResult
+    public func refreshFeed(feedId: String) async throws -> FeedRefreshResult {
+        try await data("POST", "/api/feeds/\(pathSegment(feedId))/refresh", timeoutInterval: 60)
+    }
+
+    @discardableResult
+    public func refreshAllFeeds() async throws -> FeedRefreshAllResult {
+        try await data("POST", "/api/feeds/refresh-all", timeoutInterval: 120)
+    }
+
+    @discardableResult
+    public func loadFeedHistory(feedId: String) async throws -> FeedHistoryResult {
+        try await data("POST", "/api/feeds/\(pathSegment(feedId))/history", timeoutInterval: 60)
+    }
+
+    public func search(
+        query: String, scope: SearchScope = .all, feedId: String? = nil, limit: Int? = nil, cursor: String? = nil
+    ) async throws -> SearchEntriesPage {
+        try await data("GET", "/api/search", query: [
+            ("q", query), ("scope", scope.rawValue), ("feedId", feedId), ("limit", limit.map(String.init)), ("cursor", cursor),
+        ])
+    }
+
+    public func listAnnotations(entryId: String) async throws -> EntryAnnotations {
+        try await data("GET", "/api/entries/\(pathSegment(entryId))/annotations")
+    }
+
+    public func listAnnotationLibrary(
+        kind: AnnotationKind? = nil, limit: Int? = nil, cursor: AnnotationLibraryCursor? = nil
+    ) async throws -> AnnotationLibraryPage {
+        let encoded = try cursor.map {
+            try JSONEncoder().encode($0).base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+        }
+        return try await data("GET", "/api/annotations", query: [
+            ("kind", kind?.rawValue), ("limit", limit.map(String.init)), ("cursor", encoded),
+        ])
+    }
+
+    @discardableResult
+    public func createNote(entryId: String, content: String, id: String? = nil) async throws -> EntryNote {
+        try await data("POST", "/api/notes", body: ["entryId": entryId, "content": content, "id": id])
+    }
+
+    @discardableResult
+    public func updateNote(id: String, content: String, expectedUpdatedAt: Int64) async throws -> EntryNote {
+        try await data("PATCH", "/api/notes/\(pathSegment(id))", body: [
+            "content": content, "expectedUpdatedAt": expectedUpdatedAt,
+        ])
+    }
+
+    public func deleteNote(id: String) async throws {
+        let _: Acknowledgment = try await request("DELETE", "/api/notes/\(pathSegment(id))")
+    }
+
+    @discardableResult
+    public func createHighlight(
+        entryId: String, source: String, quote: String, prefix: String? = nil, suffix: String? = nil,
+        startOffset: Int? = nil, endOffset: Int? = nil, id: String? = nil
+    ) async throws -> EntryHighlight {
+        try await data("POST", "/api/highlights", body: [
+            "entryId": entryId, "source": source, "quote": quote, "prefix": prefix,
+            "suffix": suffix, "startOffset": startOffset, "endOffset": endOffset, "id": id,
+        ])
+    }
+
+    public func deleteHighlight(id: String) async throws {
+        let _: Acknowledgment = try await request("DELETE", "/api/highlights/\(pathSegment(id))")
+    }
+
+    @discardableResult
+    public func relocateHighlights(entryId: String) async throws -> [EntryHighlight] {
+        try await data("POST", "/api/entries/\(pathSegment(entryId))/highlights/relocate")
+    }
+
+    public func listReadingQueue(status: ReadingQueueStatus = .pending, limit: Int? = nil) async throws -> [ReadingQueueItem] {
+        try await data("GET", "/api/reading-queue", query: [("status", status.rawValue), ("limit", limit.map(String.init))])
+    }
+
+    public func readingQueueStats() async throws -> ReadingQueueStats {
+        try await data("GET", "/api/reading-queue/stats")
+    }
+
+    @discardableResult
+    public func addToReadingQueue(entryId: String) async throws -> ReadingQueueItem {
+        try await data("PUT", "/api/reading-queue/\(pathSegment(entryId))")
+    }
+
+    @discardableResult
+    public func completeReadingQueue(entryId: String) async throws -> ReadingQueueItem {
+        try await data("POST", "/api/reading-queue/\(pathSegment(entryId))/complete")
+    }
+
+    public func removeFromReadingQueue(entryId: String) async throws {
+        let _: Acknowledgment = try await request("DELETE", "/api/reading-queue/\(pathSegment(entryId))")
+    }
+
+    public func getTranslationConfig() async throws -> TranslationProviderConfigView {
+        try await data("GET", "/api/translation/config")
+    }
+
+    @discardableResult
+    public func setTranslationConfig(_ config: TranslationProviderConfigInput) async throws -> TranslationProviderConfigView {
+        let encoded = try JSONEncoder().encode(config)
+        let response: Envelope<TranslationProviderConfigView> = try await request(
+            "PUT", "/api/translation/config", encodedBody: encoded
+        )
+        return response.data
+    }
+
+    public func testTranslationConfig() async throws -> String {
+        let response: TranslationResponse = try await data("POST", "/api/translation/test", timeoutInterval: 60)
+        return response.translatedText
+    }
+
+    public func translateSelection(text: String, language: TranslationLanguage) async throws -> String {
+        let response: TranslationResponse = try await data(
+            "POST", "/api/translation/selection", body: ["text": text, "language": language.rawValue],
+            timeoutInterval: 60
+        )
+        return response.translatedText
+    }
+
+    public func getPersistedTranslation(
+        entryId: String, language: TranslationLanguage, target: TranslationTarget = .content
+    ) async throws -> PersistedEntryTranslation? {
+        try await data("GET", "/api/entries/\(pathSegment(entryId))/translation", query: [
+            ("lang", language.rawValue), ("target", target.rawValue),
+        ])
+    }
+
+    @discardableResult
+    public func generateTranslation(
+        entryId: String, language: TranslationLanguage, withContent: Bool? = nil,
+        target: TranslationTarget = .content, force: Bool? = nil, requestId: String? = nil
+    ) async throws -> GeneratedEntryTranslation {
+        try await data("POST", "/api/entries/\(pathSegment(entryId))/translation", body: [
+            "language": language.rawValue, "withContent": withContent, "target": target.rawValue,
+            "force": force, "requestId": requestId,
+        ], timeoutInterval: 120)
+    }
+
+    public func syncDelta(
+        since: Int64? = nil, entryLimit: Int? = nil, entryCursor: String? = nil
+    ) async throws -> RemoteSyncDelta {
+        try await data("GET", "/api/sync/delta", query: [
+            ("since", since.map(String.init)), ("entryLimit", entryLimit.map(String.init)), ("entryCursor", entryCursor),
+        ])
+    }
+
+    public func syncReadStates(entryIds: [String]) async throws -> [String: RemoteReadState] {
+        let response: ReadStatesResponse = try await data("POST", "/api/sync/read-states", body: ["entryIds": entryIds])
+        return response.states
+    }
+
+    public func syncBatchContent(
+        entryIds: [String], translationLanguage: TranslationLanguage? = nil
+    ) async throws -> [RemoteBatchContentItem] {
+        let response: BatchContentResponse = try await data("POST", "/api/sync/batch-content", body: [
+            "entryIds": entryIds, "translationLanguage": translationLanguage?.rawValue,
+        ], timeoutInterval: 60)
+        return response.items
+    }
+
+    private func data<Value: Decodable>(
+        _ method: String, _ path: String, query: [(String, String?)] = [], body: [String: Any?]? = nil,
+        timeoutInterval: TimeInterval = 15
+    ) async throws -> Value {
+        let response: Envelope<Value> = try await request(method, path, query: query, body: body,
+                                                          timeoutInterval: timeoutInterval)
+        return response.data
+    }
+
+    private func request<Value: Decodable>(
+        _ method: String, _ path: String, query: [(String, String?)] = [],
+        body: [String: Any?]? = nil, encodedBody: Data? = nil, timeoutInterval: TimeInterval = 15
+    ) async throws -> Value {
+        var request = try makeRequest(path: path, query: query, accept: "application/json", timeoutInterval: timeoutInterval)
+        request.httpMethod = method
+        if let body {
+            request.httpBody = try JSONSerialization.data(withJSONObject: body.compactMapValues { $0 })
+        } else {
+            request.httpBody = encodedBody
+        }
+        if request.httpBody != nil {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+
+        let bytes: Data
+        let response: URLResponse
+        do {
+            (bytes, response) = try await session.data(for: request)
+        } catch {
+            try Task.checkCancellation()
+            throw SuhuiAPIError.networkError(error.localizedDescription)
+        }
+        try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse else {
+            throw SuhuiAPIError.networkError("Expected an HTTP response")
+        }
+        if http.statusCode == 401 {
+            onUnauthorized?()
+            throw SuhuiAPIError.unauthorized
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            let error = try? JSONDecoder().decode(ErrorEnvelope.self, from: bytes)
+            if http.statusCode == 403 {
+                throw SuhuiAPIError.forbidden(error?.error.message ?? error?.error.code ?? "Forbidden")
+            }
+            throw SuhuiAPIError.httpError(statusCode: http.statusCode, code: error?.error.code, message: error?.error.message)
+        }
+        do {
+            return try JSONDecoder().decode(Value.self, from: bytes)
+        } catch {
+            throw SuhuiAPIError.decodingError(String(describing: error))
+        }
+    }
+
+    func makeRequest(
+        path: String, query: [(String, String?)] = [], accept: String, timeoutInterval: TimeInterval = 15
+    ) throws -> URLRequest {
+        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: true),
+              let scheme = components.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              components.host != nil else {
+            throw SuhuiAPIError.invalidURL
+        }
+        if components.percentEncodedPath.hasSuffix("/") {
+            components.percentEncodedPath.removeLast()
+        }
+        components.percentEncodedPath += path
+        let items = query.compactMap { name, value in
+            value.map { URLQueryItem(name: name, value: $0) }
+        }
+        components.queryItems = items.isEmpty ? nil : items
+        // URLSearchParams decodes bare plus signs as spaces.
+        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        components.fragment = nil
+        guard let url = components.url else { throw SuhuiAPIError.invalidURL }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = min(timeoutInterval, session.configuration.timeoutIntervalForRequest)
+        request.setValue(accept, forHTTPHeaderField: "Accept")
+        if let token = tokenProvider() {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        return request
+    }
+
+    private func pathSegment(_ value: String) -> String {
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+    }
+}
+
+private struct Envelope<Value: Decodable>: Decodable { let data: Value }
+private struct Acknowledgment: Decodable { let ok: Bool }
+private struct LogoutResponse: Decodable { let revoked: Bool }
+private struct EntriesResponse: Decodable { let data: [EntrySummary]; let page: EntryListPage }
+private struct ReadabilityResponse: Decodable { let content: String? }
+private struct TranslationResponse: Decodable { let translatedText: String }
+private struct ReadStatesResponse: Decodable { let states: [String: RemoteReadState] }
+private struct BatchContentResponse: Decodable { let items: [RemoteBatchContentItem] }
+
+private struct ErrorEnvelope: Decodable {
+    let error: Payload
+
+    struct Payload: Decodable {
+        let code: String?
+        let message: String?
+
+        private enum CodingKeys: String, CodingKey { case code, message }
+
+        init(from decoder: Decoder) throws {
+            if let string = try? decoder.singleValueContainer().decode(String.self) {
+                code = string
+                message = nil
+            } else {
+                let values = try decoder.container(keyedBy: CodingKeys.self)
+                code = try values.decodeIfPresent(String.self, forKey: .code)
+                message = try values.decodeIfPresent(String.self, forKey: .message)
+            }
+        }
+    }
+}
