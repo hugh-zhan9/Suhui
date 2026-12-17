@@ -18,6 +18,8 @@ struct EntryListView: View {
     let filter: EntryFilter
 
     @State private var entries: [EntrySummary] = []
+    @State private var rowModels: [EntryRowModel] = []
+    @State private var entryIDs: [String] = []
     @State private var query = Query()
     @State private var limit = 50
     @State private var hasLocalMore = false
@@ -60,13 +62,23 @@ struct EntryListView: View {
             if entries.isEmpty && (initialized || state.isSyncing || state.subscriptions.isEmpty) {
                 emptyState.listRowBackground(Color.clear)
             }
-            ForEach(entries, id: \.id) { entry in
+            ForEach(rowModels) { model in
+                let entry = model.entry
                 let starred = state.collections.contains(entry.id)
                 let queued = state.isQueued(entry.id)
                 NavigationLink {
-                    EntryReaderView(entryID: entry.id, navigationIDs: entries.map(\.id))
+                    EntryReaderView(entryID: entry.id, navigationIDs: entryIDs)
                 } label: {
-                    EntryRowView(entry: entry, starred: starred, queued: queued, showUnreadDot: filter != .unread)
+                    EntryRowView(
+                        model: model,
+                        starred: starred,
+                        queued: queued,
+                        showUnreadDot: filter != .unread,
+                        palette: p,
+                        imageCache: state.imageCache,
+                        isOnline: state.isOnline
+                    )
+                    .equatable()
                 }
                 .listRowBackground(p.card)
                 .listRowSeparator(.hidden)
@@ -203,9 +215,24 @@ struct EntryListView: View {
         let currentQuery = query
         let rows = try await localEntries(limit: limit + 1, unread: onlyUnread)
         try Task.checkCancellation()
+        let sliced = Array(rows.prefix(limit))
+        let feedsById = state.feedsById
+        let feedNamesById = state.feedNamesById
+        let feedAvatarURLsById = state.feedAvatarURLsById
+        let built = await Task.detached(priority: .userInitiated) {
+            EntryRowModel.buildBatch(
+                entries: sliced,
+                feedsById: feedsById,
+                feedNamesById: feedNamesById,
+                feedAvatarURLsById: feedAvatarURLsById
+            )
+        }.value
+        try Task.checkCancellation()
         guard currentQuery == query else { return }
         hasLocalMore = rows.count > limit
-        entries = Array(rows.prefix(limit))
+        entries = sliced
+        rowModels = built
+        entryIDs = sliced.map(\.id)
     }
 
     private func reset() async {

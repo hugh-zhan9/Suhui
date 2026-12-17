@@ -82,14 +82,18 @@ final class AppState {
 
     private(set) var subscriptions: [SubscriptionItem] = []
     private(set) var feedsById: [String: FeedItem] = [:]
+    private(set) var feedNamesById: [String: String] = [:]
+    private(set) var feedAvatarURLsById: [String: URL] = [:]
     private(set) var unreadById: [String: Int] = [:]
     private(set) var collections: Set<String> = []
     private(set) var readingQueue: [ReadingQueueItem] = []
+    private(set) var pendingQueueIDs: Set<String> = []
     private(set) var capabilities: ServerCapabilities?
     private(set) var latestTranslationProgress: TranslationProgressEvent?
 
     func displayFeedName(feedId: String?, fallback: String = "未知来源") -> String {
         guard let feedId else { return fallback }
+        if let cached = feedNamesById[feedId] { return cached }
         let feed = feedsById[feedId]
         let title = subscriptions.first { $0.feedId == feedId }?.title
         return displayTitle(title, fallback: displayTitle(feed?.title, fallback: feed?.url ?? fallback))
@@ -496,9 +500,12 @@ final class AppState {
         }
         subscriptions = []
         feedsById = [:]
+        feedNamesById = [:]
+        feedAvatarURLsById = [:]
         unreadById = [:]
         collections = []
         readingQueue = []
+        pendingQueueIDs = []
         lastSyncAt = nil
         cachedEntriesCount = 0
         pendingOpsCount = 0
@@ -690,10 +697,33 @@ final class AppState {
             guard session == sessionID else { return }
             guard version == localMutationVersion else { continue }
             subscriptions = snapshot.subscriptions
-            feedsById = Dictionary(uniqueKeysWithValues: snapshot.feeds.map { ($0.id, $0) })
+            let feedsMap = Dictionary(uniqueKeysWithValues: snapshot.feeds.map { ($0.id, $0) })
+            feedsById = feedsMap
+            var subTitleByFeed: [String: String] = [:]
+            for sub in snapshot.subscriptions {
+                if let fid = sub.feedId, let title = sub.title, !title.isEmpty {
+                    subTitleByFeed[fid] = title
+                }
+            }
+            var names: [String: String] = [:]
+            var avatars: [String: URL] = [:]
+            names.reserveCapacity(feedsMap.count)
+            avatars.reserveCapacity(feedsMap.count)
+            for (fid, feed) in feedsMap {
+                names[fid] = displayTitle(subTitleByFeed[fid], fallback: displayTitle(feed.title, fallback: feed.url))
+                if let avatarURL = resolvedWebURL(feed.image, relativeTo: feed.siteUrl, feed.url) {
+                    avatars[fid] = avatarURL
+                }
+            }
+            for (fid, subTitle) in subTitleByFeed where names[fid] == nil {
+                names[fid] = displayTitle(subTitle, fallback: "未知来源")
+            }
+            feedNamesById = names
+            feedAvatarURLsById = avatars
             unreadById = Dictionary(uniqueKeysWithValues: snapshot.unread.map { ($0.id, $0.count) })
             collections = Set(snapshot.collections.map(\.entryId))
             readingQueue = snapshot.readingQueue
+            pendingQueueIDs = Set(snapshot.readingQueue.compactMap { $0.status == .pending ? $0.entryId : nil })
             cachedEntriesCount = snapshot.cachedEntriesCount
             pendingOps = snapshot.pendingOps
             pendingOpsCount = snapshot.pendingOps.count
@@ -770,7 +800,7 @@ final class AppState {
     }
 
     func isQueued(_ entryId: String) -> Bool {
-        readingQueue.contains { $0.entryId == entryId && $0.status == .pending }
+        pendingQueueIDs.contains(entryId)
     }
 
     private func didChangeLocally() async throws {
@@ -956,6 +986,7 @@ final class AppState {
         _ = await prefetching?.result
         try await sqliteStore?.clearCachedContent()
         try await imageCache?.clearAll()
+        ImageMemoryCache.shared.clearAll()
         try await refreshCacheStats()
         dataRevision += 1
     }

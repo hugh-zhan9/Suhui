@@ -6,6 +6,7 @@ struct TranslationConfigView: View {
     @Environment(\.dismiss) private var dismiss
     var isPresentedInSheet: Bool = false
 
+    @State private var editMode: EditMode = .inactive
     @State private var showingAddProfile = false
     @State private var testingLocal = false
     @State private var localNotice: String?
@@ -37,6 +38,7 @@ struct TranslationConfigView: View {
                 updated.executionMode = newMode
                 do {
                     try state.saveLocalTranslationConfig(updated)
+                    editMode = .inactive
                     localError = nil
                     localNotice = nil
                 } catch {
@@ -48,7 +50,7 @@ struct TranslationConfigView: View {
 
     var body: some View {
         let p = state.preferences.palette
-        Form {
+        List {
             Section {
                 Picker("翻译方式", selection: executionModeBinding) {
                     Text("本机直连").tag(TranslationExecutionMode.local)
@@ -72,14 +74,20 @@ struct TranslationConfigView: View {
                 serverSections(palette: p)
             }
         }
+        .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .background(p.canvas)
+        .environment(\.editMode, $editMode)
         .navigationTitle("翻译服务配置")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if executionMode == .local && state.localTranslationConfig.profiles.count > 1 {
                 ToolbarItem(placement: isPresentedInSheet ? .topBarLeading : .topBarTrailing) {
-                    EditButton()
+                    Button(editMode == .active ? "完成排序" : "排序") {
+                        withAnimation {
+                            editMode = editMode == .active ? .inactive : .active
+                        }
+                    }
                 }
             }
             if isPresentedInSheet {
@@ -93,6 +101,8 @@ struct TranslationConfigView: View {
                 TranslationProfileEditorView(
                     initialProfile: .defaultOpenAI(),
                     isNew: true,
+                    currentIndex: state.localTranslationConfig.profiles.count,
+                    totalCount: state.localTranslationConfig.profiles.count + 1,
                     onSave: { newProfile in
                         var updated = state.localTranslationConfig
                         updated.profiles.append(newProfile)
@@ -106,6 +116,11 @@ struct TranslationConfigView: View {
         .task(id: executionMode) {
             if executionMode == .server && serverConfig == nil {
                 loadServerConfig()
+            }
+        }
+        .onChange(of: state.localTranslationConfig.profiles.count) { _, newCount in
+            if newCount <= 1 && editMode == .active {
+                editMode = .inactive
             }
         }
     }
@@ -124,10 +139,13 @@ struct TranslationConfigView: View {
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(profiles) { profile in
+                    let index = profiles.firstIndex(where: { $0.id == profile.id }) ?? 0
                     NavigationLink {
                         TranslationProfileEditorView(
                             initialProfile: profile,
                             isNew: false,
+                            currentIndex: index,
+                            totalCount: profiles.count,
                             onSave: { edited in
                                 var updated = state.localTranslationConfig
                                 if let idx = updated.profiles.firstIndex(where: { $0.id == edited.id }) {
@@ -137,6 +155,12 @@ struct TranslationConfigView: View {
                                 localNotice = "已保存线路「\(edited.displayName)」"
                                 localError = nil
                             },
+                            onPromoteToPrimary: {
+                                promoteProfile(id: profile.id)
+                            },
+                            onMoveBy: { delta in
+                                moveProfile(id: profile.id, by: delta)
+                            },
                             onDelete: {
                                 removeProfile(id: profile.id)
                             }
@@ -144,9 +168,19 @@ struct TranslationConfigView: View {
                     } label: {
                         profileRow(profile, priorityIndex: activeOrder[profile.id], palette: p)
                     }
+                    .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                        if index > 0 {
+                            Button {
+                                promoteProfile(id: profile.id)
+                            } label: {
+                                Label("设为主用", systemImage: "arrow.up.to.line")
+                            }
+                            .tint(p.accent)
+                        }
+                    }
                     .contextMenu {
-                        if profiles.first?.id != profile.id {
-                            Button("设为优先（移至顶部）", systemImage: "arrow.up.to.line") {
+                        if index > 0 {
+                            Button("设为主用（移至顶部）", systemImage: "arrow.up.to.line") {
                                 promoteProfile(id: profile.id)
                             }
                         }
@@ -171,7 +205,7 @@ struct TranslationConfigView: View {
         } header: {
             Text("模型与 API 线路（按优先级自动回退）")
         } footer: {
-            Text("请求按从上到下顺序发起；当主线路超时、限流、鉴权失败或返回异常时自动切换到下一条可用线路，并短时冷却故障线路避免重复等待。所有 API Key 仅加密保存在本机钥匙串中。")
+            Text("点右上角「排序」拖拽、右滑备用线路点「设为主用」，或点进线路即可切换主备优先级。主线路超时、限流、鉴权失败或异常时自动回退到下一条可用线路并短时冷却故障线路。所有 API Key 仅加密保存在本机钥匙串中。")
         }
         .listRowBackground(p.card)
 
@@ -317,6 +351,17 @@ struct TranslationConfigView: View {
         guard let idx = updated.profiles.firstIndex(where: { $0.id == id }), idx > 0 else { return }
         let item = updated.profiles.remove(at: idx)
         updated.profiles.insert(item, at: 0)
+        persistLocal(updated)
+        localNotice = "已将「\(item.displayName)」设为主用线路"
+    }
+
+    private func moveProfile(id: String, by delta: Int) {
+        var updated = state.localTranslationConfig
+        guard let idx = updated.profiles.firstIndex(where: { $0.id == id }) else { return }
+        let target = idx + delta
+        guard updated.profiles.indices.contains(target) else { return }
+        let item = updated.profiles.remove(at: idx)
+        updated.profiles.insert(item, at: target)
         persistLocal(updated)
     }
 
@@ -487,10 +532,14 @@ private struct TranslationProfileEditorView: View {
     @Environment(\.dismiss) private var dismiss
 
     let isNew: Bool
+    let totalCount: Int
     let onSave: (LocalTranslationProfile) throws -> Void
+    var onPromoteToPrimary: (() -> Void)?
+    var onMoveBy: ((Int) -> Void)?
     var onDelete: (() -> Void)?
 
     private let profileID: String
+    @State private var currentIndex: Int
     @State private var name: String
     @State private var enabled: Bool
     @State private var provider: LocalTranslationProviderKind
@@ -507,13 +556,21 @@ private struct TranslationProfileEditorView: View {
     init(
         initialProfile: LocalTranslationProfile,
         isNew: Bool,
+        currentIndex: Int,
+        totalCount: Int,
         onSave: @escaping (LocalTranslationProfile) throws -> Void,
+        onPromoteToPrimary: (() -> Void)? = nil,
+        onMoveBy: ((Int) -> Void)? = nil,
         onDelete: (() -> Void)? = nil
     ) {
         self.isNew = isNew
+        self.totalCount = totalCount
         self.onSave = onSave
+        self.onPromoteToPrimary = onPromoteToPrimary
+        self.onMoveBy = onMoveBy
         self.onDelete = onDelete
         profileID = initialProfile.id
+        _currentIndex = State(initialValue: currentIndex)
         _name = State(initialValue: initialProfile.name)
         _enabled = State(initialValue: initialProfile.enabled)
         _provider = State(initialValue: initialProfile.provider)
@@ -570,7 +627,63 @@ private struct TranslationProfileEditorView: View {
                 }
             }
 
-            Section(provider == .deepl ? "DeepL 参数" : "OpenAI 兼容参数") {
+            if !isNew && totalCount > 1 {
+                Section("主备优先级") {
+                    LabeledContent("当前顺位", value: currentIndex == 0 ? "第 1 位（主用）" : "第 \(currentIndex + 1) / \(totalCount) 位")
+                    if currentIndex > 0, let onPromoteToPrimary {
+                        Button {
+                            do {
+                                let draft = draftProfile
+                                try onSave(draft)
+                                storedKey = draft.apiKey
+                                keyInput = ""
+                                onPromoteToPrimary()
+                                currentIndex = 0
+                                notice = "已设为优先主用线路"
+                            } catch {
+                                self.error = AppState.message(for: error)
+                            }
+                        } label: {
+                            Label("设为主用（移至首位）", systemImage: "arrow.up.to.line")
+                        }
+                    }
+                    if currentIndex > 0, let onMoveBy {
+                        Button {
+                            do {
+                                let draft = draftProfile
+                                try onSave(draft)
+                                storedKey = draft.apiKey
+                                keyInput = ""
+                                onMoveBy(-1)
+                                currentIndex -= 1
+                            } catch {
+                                self.error = AppState.message(for: error)
+                            }
+                        } label: {
+                            Label("上移一位", systemImage: "arrow.up")
+                        }
+                    }
+                    if currentIndex + 1 < totalCount, let onMoveBy {
+                        Button {
+                            do {
+                                let draft = draftProfile
+                                try onSave(draft)
+                                storedKey = draft.apiKey
+                                keyInput = ""
+                                onMoveBy(1)
+                                currentIndex += 1
+                            } catch {
+                                self.error = AppState.message(for: error)
+                            }
+                        } label: {
+                            Label("下移一位", systemImage: "arrow.down")
+                        }
+                    }
+                }
+                .listRowBackground(p.card)
+            }
+
+            Section {
                 TextField(
                     provider == .deepl ? "https://api-free.deepl.com" : "https://api.openai.com/v1",
                     text: $baseUrl
@@ -580,7 +693,7 @@ private struct TranslationProfileEditorView: View {
                 .autocorrectionDisabled()
 
                 if provider == .openAICompatible {
-                    TextField("Model（如 gpt-4.1-mini / grok-4.7）", text: $model)
+                    TextField("Model（如 grok-chat-fast / gpt-4.1-mini）", text: $model)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     Picker("API 协议", selection: $apiProtocol) {
@@ -599,6 +712,12 @@ private struct TranslationProfileEditorView: View {
                         storedKey = ""
                         keyInput = ""
                     }
+                }
+            } header: {
+                Text(provider == .deepl ? "DeepL 参数" : "OpenAI 兼容参数")
+            } footer: {
+                if provider == .openAICompatible {
+                    Text("Base URL 建议填写带 /v1 的地址（如 https://host/v1）；若只填根域名，客户端也会在检测到网页或 404 时自动补全 /v1。")
                 }
             }
             .listRowBackground(p.card)

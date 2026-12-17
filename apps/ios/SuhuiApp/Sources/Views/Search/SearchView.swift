@@ -62,9 +62,10 @@ struct SearchView: View {
                     ContentUnavailableView.search(text: query)
                         .listRowBackground(Color.clear)
                 }
+                let resultIDs = results.map(\.id)
                 ForEach(results, id: \.id) { item in
                     NavigationLink {
-                        EntryReaderView(entryID: item.id, navigationIDs: results.map(\.id))
+                        EntryReaderView(entryID: item.id, navigationIDs: resultIDs)
                     } label: {
                         let feed = item.feedId.flatMap { state.feedsById[$0] }
                         let source = state.displayFeedName(feedId: item.feedId, fallback: displayTitle(item.feedTitle, fallback: ""))

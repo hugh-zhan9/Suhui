@@ -10,7 +10,16 @@ public actor ImageDiskCache {
 
     private let directory: URL
     private let maxBytes: Int
+    private var writesSincePrune = 0
+    private var bytesSincePrune = 0
     public nonisolated var maxImageBytes: Int { min(maxBytes, 25 * 1024 * 1024) }
+
+    private static let imgTagRegex = try! NSRegularExpression(
+        pattern: #"<!--[\s\S]*?-->|<img(?=\s)((?:[^"'<>]|"[^"]*"|'[^']*')*)>"#, options: .caseInsensitive
+    )
+    private static let imgAttrRegex = try! NSRegularExpression(
+        pattern: #"\s+([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+)))?"#
+    )
 
     public init(directory: URL, maxBytes: Int = 200 * 1024 * 1024) throws {
         self.directory = directory
@@ -19,17 +28,13 @@ public actor ImageDiskCache {
     }
 
     public nonisolated static func imageURLs(fromHTML html: String, baseURL: URL? = nil) -> [URL] {
-        let tags = try! NSRegularExpression(
-            pattern: #"<!--[\s\S]*?-->|<img(?=\s)((?:[^"'<>]|"[^"]*"|'[^']*')*)>"#, options: .caseInsensitive
-        )
-        let attributes = try! NSRegularExpression(pattern: #"\s+([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+)))?"#)
         let source = html as NSString
         var seen = Set<URL>()
-        return tags.matches(in: html, range: NSRange(location: 0, length: source.length)).compactMap { tag in
+        return imgTagRegex.matches(in: html, range: NSRange(location: 0, length: source.length)).compactMap { tag in
             let attributeRange = tag.range(at: 1)
             guard attributeRange.location != NSNotFound else { return nil }
             var lazyURL: URL?
-            for attribute in attributes.matches(in: html, range: attributeRange) {
+            for attribute in imgAttrRegex.matches(in: html, range: attributeRange) {
                 let name = source.substring(with: attribute.range(at: 1)).lowercased()
                 guard name == "src" || name == "data-src",
                       let capture = (2...4).map({ attribute.range(at: $0) }).first(where: { $0.location != NSNotFound }) else {
@@ -51,6 +56,11 @@ public actor ImageDiskCache {
     public func cacheImage(for url: URL, data: Data) throws {
         guard data.count <= maxBytes else { return }
         try data.write(to: fileURL(for: url), options: .atomic)
+        writesSincePrune += 1
+        bytesSincePrune += data.count
+        guard writesSincePrune >= 16 || bytesSincePrune >= max(1, maxBytes / 10) else { return }
+        writesSincePrune = 0
+        bytesSincePrune = 0
         let files = try cachedFiles()
         var bytes = files.reduce(0) { $0 + $1.size }
         for file in files.sorted(by: { ($0.modified, $0.url.lastPathComponent) < ($1.modified, $1.url.lastPathComponent) }) {
@@ -80,19 +90,15 @@ public actor ImageDiskCache {
     ) async -> (data: Data, mimeType: String?)? {
         if let cached = try? await loadCachedImage(for: url) { return cached }
         do {
-            let (bytes, response) = try await session.bytes(from: url)
-            defer { bytes.task.cancel() }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 20
+            let (data, response) = try await session.data(for: request)
             let status = (response as? HTTPURLResponse)?.statusCode
             let mime = response.mimeType?.lowercased()
             guard let status, (200..<300).contains(status),
                   mime?.hasPrefix("text/") != true,
-                  response.expectedContentLength <= Int64(maxImageBytes) else { return nil }
-            var data = Data()
-            for try await byte in bytes {
-                data.append(byte)
-                if data.count > maxImageBytes { return nil }
-            }
-            guard !Task.isCancelled, !data.isEmpty, let detectedMime = Self.detectImageMIMEType(in: data) else {
+                  !data.isEmpty, data.count <= maxImageBytes else { return nil }
+            guard !Task.isCancelled, let detectedMime = Self.detectImageMIMEType(in: data) else {
                 return nil
             }
             try? await cacheImage(for: url, data: data)

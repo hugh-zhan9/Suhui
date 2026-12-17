@@ -19,6 +19,22 @@ public enum HighlightAnchorError: String, Error, Sendable, LocalizedError {
 
 private let blockTags = #"</?(?:address|article|aside|blockquote|br|caption|center|dd|details|dialog|div|dl|dt|fieldset|figcaption|figure|footer|form|h[1-6]|header|hgroup|hr|legend|li|main|menu|nav|ol|p|pre|section|summary|table|tbody|td|tfoot|th|thead|tr|ul)(?=[^a-zA-Z0-9_]|$)[^>]*>"#
 private let whitespace = #"\u0009-\u000D\u0020\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF"#
+private let htmlEntityRegex = try! NSRegularExpression(
+    pattern: #"&(?:#([0-9]+)|#x([0-9a-f]+)|nbsp|amp|quot|apos|lt|gt|ldquo|rdquo|lsquo|rsquo|mdash|ndash|hellip);"#,
+    options: .caseInsensitive
+)
+private let htmlEntityMap: [String: String] = [
+    "&nbsp;": " ", "&amp;": "&", "&quot;": "\"", "&apos;": "'", "&lt;": "<", "&gt;": ">",
+    "&ldquo;": "\u{201C}", "&rdquo;": "\u{201D}", "&lsquo;": "\u{2018}", "&rsquo;": "\u{2019}",
+    "&mdash;": "\u{2014}", "&ndash;": "\u{2013}", "&hellip;": "\u{2026}",
+]
+private let articleEntityRegex = try! NSRegularExpression(
+    pattern: #"&(?:#([0-9]+)|#x([0-9a-f]+)|nbsp|amp|quot|apos|lt|gt);"#,
+    options: .caseInsensitive
+)
+private let articleEntityMap: [String: String] = [
+    "&nbsp;": " ", "&amp;": "&", "&quot;": "\"", "&apos;": "'", "&lt;": "<", "&gt;": ">",
+]
 
 public func articleText(html: String) -> String {
     let untagged = html
@@ -33,20 +49,12 @@ func collapseArticleWhitespace(_ text: String) -> String {
 }
 
 public func decodeHTMLEntities(_ text: String, maxDepth: Int = 4) -> String {
+    guard text.contains("&") else { return text }
     var current = text
-    let regex = try! NSRegularExpression(
-        pattern: #"&(?:#([0-9]+)|#x([0-9a-f]+)|nbsp|amp|quot|apos|lt|gt|ldquo|rdquo|lsquo|rsquo|mdash|ndash|hellip);"#,
-        options: .caseInsensitive
-    )
-    let entities = [
-        "&nbsp;": " ", "&amp;": "&", "&quot;": "\"", "&apos;": "'", "&lt;": "<", "&gt;": ">",
-        "&ldquo;": "\u{201C}", "&rdquo;": "\u{201D}", "&lsquo;": "\u{2018}", "&rsquo;": "\u{2019}",
-        "&mdash;": "\u{2014}", "&ndash;": "\u{2013}", "&hellip;": "\u{2026}",
-    ]
     for _ in 0..<max(1, maxDepth) {
         guard current.contains("&") else { break }
         let result = NSMutableString(string: current)
-        for match in regex.matches(in: current, range: NSRange(location: 0, length: result.length)).reversed() {
+        for match in htmlEntityRegex.matches(in: current, range: NSRange(location: 0, length: result.length)).reversed() {
             let decimal = match.range(at: 1)
             let hex = match.range(at: 2)
             let replacement: String?
@@ -56,7 +64,7 @@ public func decodeHTMLEntities(_ text: String, maxDepth: Int = 4) -> String {
                     .flatMap(UnicodeScalar.init)
                     .map(String.init)
             } else {
-                replacement = entities[result.substring(with: match.range).lowercased()]
+                replacement = htmlEntityMap[result.substring(with: match.range).lowercased()]
             }
             if let replacement { result.replaceCharacters(in: match.range, with: replacement) }
         }
@@ -68,12 +76,9 @@ public func decodeHTMLEntities(_ text: String, maxDepth: Int = 4) -> String {
 }
 
 func decodeArticleEntities(_ text: String) -> String {
-    let regex = try! NSRegularExpression(
-        pattern: #"&(?:#([0-9]+)|#x([0-9a-f]+)|nbsp|amp|quot|apos|lt|gt);"#, options: .caseInsensitive
-    )
+    guard text.contains("&") else { return text }
     let result = NSMutableString(string: text)
-    let entities = ["&nbsp;": " ", "&amp;": "&", "&quot;": "\"", "&apos;": "'", "&lt;": "<", "&gt;": ">"]
-    for match in regex.matches(in: text, range: NSRange(location: 0, length: result.length)).reversed() {
+    for match in articleEntityRegex.matches(in: text, range: NSRange(location: 0, length: result.length)).reversed() {
         let decimal = match.range(at: 1)
         let hex = match.range(at: 2)
         let replacement: String?
@@ -83,7 +88,7 @@ func decodeArticleEntities(_ text: String) -> String {
                 .flatMap(UnicodeScalar.init)
                 .map(String.init)
         } else {
-            replacement = entities[result.substring(with: match.range).lowercased()]
+            replacement = articleEntityMap[result.substring(with: match.range).lowercased()]
         }
         if let replacement { result.replaceCharacters(in: match.range, with: replacement) }
     }

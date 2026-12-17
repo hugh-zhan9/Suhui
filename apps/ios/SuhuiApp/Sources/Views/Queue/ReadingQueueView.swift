@@ -25,6 +25,7 @@ struct ReadingQueueView: View {
     var body: some View {
         let p = state.preferences.palette
         let items = state.readingQueue.filter { $0.status == status }
+        let itemIDs = items.map(\.entryId)
         List {
             Section {
                 Picker("状态", selection: $status) {
@@ -48,7 +49,7 @@ struct ReadingQueueView: View {
             }
             ForEach(items, id: \.entryId) { item in
                 NavigationLink {
-                    EntryReaderView(entryID: item.entryId, navigationIDs: items.map(\.entryId))
+                    EntryReaderView(entryID: item.entryId, navigationIDs: itemIDs)
                 } label: {
                     QueueRow(item: item)
                 }
