@@ -12,7 +12,7 @@ describe("rss dedup", () => {
     expect(duplicate?.id).toBe("f1")
   })
 
-  it("同一站点 host 的不同 feed url 视为重复", () => {
+  it("同一站点 host 同目录下的标准订阅源别名视为重复", () => {
     const duplicate = findDuplicateFeed(
       [{ id: "f1", url: "https://example.com/feed.xml", siteUrl: "https://example.com" }],
       "https://example.com/rss",
@@ -26,6 +26,82 @@ describe("rss dedup", () => {
       [{ id: "f1", url: "https://example.com/feed.xml", siteUrl: "https://example.com" }],
       "https://other.example/rss",
       "https://other.example/posts",
+    )
+    expect(duplicate).toBeUndefined()
+  })
+
+  it("同一目标站点下的不同 rsshub:// 路由不应视为重复", () => {
+    const duplicate = findDuplicateFeed(
+      [
+        {
+          id: "f1",
+          url: "rsshub://everia/category/chinese",
+          siteUrl: "https://everia.club/category/chinese/",
+        },
+      ],
+      "rsshub://everia/category/korea",
+      "https://everia.club/category/korea/",
+    )
+    expect(duplicate).toBeUndefined()
+  })
+
+  it("同一 rsshub:// 路由（忽略尾斜杠与域名大小写）视为重复，但不同 query 参数不视为重复", () => {
+    const same = findDuplicateFeed(
+      [{ id: "f1", url: "rsshub://Everia/category/chinese/", siteUrl: "https://everia.club" }],
+      "rsshub://everia/category/chinese",
+      "https://everia.club",
+    )
+    expect(same?.id).toBe("f1")
+
+    const differentQuery = findDuplicateFeed(
+      [
+        {
+          id: "f2",
+          url: "rsshub://github/trending?language=go",
+          siteUrl: "https://github.com/trending",
+        },
+      ],
+      "rsshub://github/trending?language=rust",
+      "https://github.com/trending",
+    )
+    expect(differentQuery).toBeUndefined()
+  })
+
+  it("同一站点不同子目录/分类的订阅源不应视为重复", () => {
+    const duplicate = findDuplicateFeed(
+      [
+        {
+          id: "f1",
+          url: "https://nasdaddy.com/categories/nas%E6%95%99%E7%A8%8B/index.xml",
+          siteUrl: "https://nasdaddy.com/categories/nas%E6%95%99%E7%A8%8B/",
+        },
+      ],
+      "https://nasdaddy.com/posts/index.xml",
+      "https://nasdaddy.com/posts/",
+    )
+    expect(duplicate).toBeUndefined()
+  })
+
+  it("sitescrape 源与同站点真实订阅源不应因 siteUrl 视为重复", () => {
+    const duplicate = findDuplicateFeed(
+      [{ id: "f1", url: "https://example.com/rss.xml", siteUrl: "https://example.com" }],
+      "sitescrape:https://example.com/news",
+      "https://example.com",
+    )
+    expect(duplicate).toBeUndefined()
+  })
+
+  it("外部 RSSHub 实例 HTTP URL 上的不同路由不应因目标 siteUrl 视为重复", () => {
+    const duplicate = findDuplicateFeed(
+      [
+        {
+          id: "f1",
+          url: "https://rsshub.example.com/everia/category/chinese",
+          siteUrl: "https://everia.club/category/chinese/",
+        },
+      ],
+      "https://rsshub.example.com/everia/category/korea",
+      "https://everia.club/category/korea/",
     )
     expect(duplicate).toBeUndefined()
   })

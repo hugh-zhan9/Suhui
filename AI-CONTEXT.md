@@ -142,7 +142,7 @@
 - 新增订阅优先走 IPC：`db.addFeed`
 - 主进程抓取：Electron `session.defaultSession.fetch`（`ipc/services/feed-fetch.ts`，手动跟随重定向）
 - 解析：本地 XML 解析（`rss-parser.ts` 保持零依赖，不引入 `linkedom`）
-- 去重：feed URL + 站点 host 双重判定
+- 去重：先按归一 feed URL 精确判定（`rsshub://` 保留 query、`sitescrape:` 保留前缀），未命中时仅对同站点同目录下的标准订阅源别名（如 `/atom.xml` 与 `/rss.xml`）复用身份；不同 `rsshub://` 路由、`sitescrape:` 源以及同站不同子目录/分类源互不覆盖（`rss-dedup.ts`）
 - 入库：`feeds/subscriptions/entries`（本地）
 - 重新添加命中已有订阅时，也要先验证本次地址，再用解析后的订阅源地址去重；保留旧 feed ID，更新为验证通过的 URL，并补入预览中的缺失文章。写入与刷新共用 feed 串行协调器，已有文章（含软删除）不覆盖。修复 `senjianlu.com/rss.xml` 被旧 `atom.xml` 替换，以及 CodeSky 正常 `/feed` 被旧的 404 `/feed/` 替换、添加返回 0 篇文章的问题（2026-09-15，尚未安装）。
 - 报错订阅的错误图标与右键菜单提供「重新查找订阅源」，通过 `db.repairFeed` 显式执行。先检查站点地址再尝试站点根路径，保留博客子域与子目录；只接受验证过且有文章的 RSS/Atom，不回退网页抓取。成功后保留 feed ID，事务更新地址、清除错误并补入缺失文章，按 GUID/ID 和文章 URL 保留已读与软删除记录；失败保持原订阅。RSSHub 使用地址编辑/外部实例设置修复，普通刷新仍禁止自动发现（2026-09-15，尚未安装）。

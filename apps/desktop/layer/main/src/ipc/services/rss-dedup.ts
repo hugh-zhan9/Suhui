@@ -6,6 +6,8 @@ type FeedLike = {
   siteUrl: string | null
 }
 
+const STANDARD_SITE_FEED_FILENAME = /^(?:feed|rss|rss2|atom|index)(?:\.(?:xml|rss|atom|json))?$/i
+
 export const normalizeFeedUrlForDedup = (value?: string | null): string | null => {
   if (!value) return null
 
@@ -20,20 +22,64 @@ export const normalizeFeedUrlForDedup = (value?: string | null): string | null =
   try {
     const url = new URL(value)
     url.hash = ""
+    const pathname = url.pathname.replace(/\/+$/, "")
+    if (url.protocol === "rsshub:") {
+      // rsshub:// routes encode filter parameters in query strings
+      return `${url.protocol}//${url.host.toLowerCase()}${pathname}${url.search}`
+    }
     // 站点去重不依赖 query，避免同一 RSS 因追踪参数重复
     url.search = ""
-    const pathname = url.pathname.replace(/\/+$/, "")
-    return `${url.protocol}//${url.host}${pathname}`
+    return `${url.protocol}//${url.host.toLowerCase()}${pathname}`
   } catch {
     return value.trim().replace(/\/+$/, "")
   }
 }
 
+const normalizeHost = (hostname: string) => hostname.toLowerCase().replace(/^www\./, "")
+
 const normalizeSiteHostForDedup = (value?: string | null) => {
   if (!value) return null
   try {
     const url = new URL(value)
-    return url.hostname.toLowerCase().replace(/^www\./, "")
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null
+    return normalizeHost(url.hostname)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Only standard same-directory feed aliases on the site's own host (e.g.
+ * `/atom.xml` vs `/rss.xml` on `senjianlu.com`) should reuse an existing feed
+ * identity. Distinct `rsshub://` routes, `sitescrape:` targets, and category /
+ * sub-path feeds on the same host must coexist as separate subscriptions.
+ */
+const getStandardFeedAliasScope = (
+  feedUrl?: string | null,
+  siteUrl?: string | null,
+): string | null => {
+  if (!feedUrl || parseSiteScrapeUrl(feedUrl)) return null
+
+  try {
+    const parsedFeed = new URL(feedUrl)
+    if (parsedFeed.protocol !== "http:" && parsedFeed.protocol !== "https:") {
+      return null
+    }
+    if (parsedFeed.search) return null
+
+    const siteHost = normalizeSiteHostForDedup(siteUrl)
+    const feedHost = normalizeHost(parsedFeed.hostname)
+    if (!siteHost || feedHost !== siteHost) return null
+
+    const trimmedPath = parsedFeed.pathname.replace(/\/+$/, "")
+    const lastSlash = trimmedPath.lastIndexOf("/")
+    if (lastSlash === -1) return null
+
+    const filename = trimmedPath.slice(lastSlash + 1)
+    if (!STANDARD_SITE_FEED_FILENAME.test(filename)) return null
+
+    const parentDir = trimmedPath.slice(0, lastSlash)
+    return `${feedHost}${parentDir}`
   } catch {
     return null
   }
@@ -52,8 +98,10 @@ export const findDuplicateFeed = (
   )
   if (duplicateByFeedUrl) return duplicateByFeedUrl
 
-  const nextSiteHost = normalizeSiteHostForDedup(nextSiteUrl)
-  if (!nextSiteHost) return
+  const nextAliasScope = getStandardFeedAliasScope(nextFeedUrl, nextSiteUrl)
+  if (!nextAliasScope) return
 
-  return existingFeeds.find((feed) => normalizeSiteHostForDedup(feed.siteUrl) === nextSiteHost)
+  return existingFeeds.find(
+    (feed) => getStandardFeedAliasScope(feed.url, feed.siteUrl) === nextAliasScope,
+  )
 }
