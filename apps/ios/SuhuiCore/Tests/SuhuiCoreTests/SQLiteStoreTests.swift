@@ -283,6 +283,62 @@ final class SQLiteStoreTests: XCTestCase {
         XCTAssertEqual(counts.unread, 1)
     }
 
+    func testViewScopedTimelineCountsStarredAndHideFromTimeline() async throws {
+        let temp = try TempDirectory()
+        let store = try SQLiteStore(url: temp.url.appending(path: "views.sqlite"))
+        try await store.applySyncDelta(.init(
+            serverTime: 10,
+            subscriptions: [
+                .init(id: "s0", feedId: "f0", userId: "u", view: 0, type: "feed"),
+                .init(id: "s0h", feedId: "f0h", userId: "u", view: 0, hideFromTimeline: true, type: "feed"),
+                .init(id: "s5", feedId: "f5", userId: "u", view: 5, type: "feed"),
+            ],
+            feeds: [
+                .init(id: "f0", title: "Article", url: "https://article.invalid"),
+                .init(id: "f0h", title: "Hidden Article", url: "https://hidden.invalid"),
+                .init(id: "f5", title: "Notify", url: "https://notify.invalid"),
+            ],
+            unread: [],
+            collections: [
+                .init(entryId: "e0", feedId: "f0", view: 0),
+                .init(entryId: "e5", feedId: "f5", view: 5),
+            ],
+            readingQueue: [],
+            entries: [
+                .init(id: "e0", feedId: "f0", publishedAt: 1, insertedAt: 2, read: false),
+                .init(id: "e0r", feedId: "f0", publishedAt: 2, insertedAt: 3, read: true),
+                .init(id: "e0h", feedId: "f0h", publishedAt: 3, insertedAt: 4, read: false),
+                .init(id: "e5", feedId: "f5", publishedAt: 4, insertedAt: 5, read: false),
+            ],
+            hasMoreEntries: false,
+            annotations: .init(notes: [], highlights: [])
+        ))
+
+        let allCounts = try await store.timelineCounts()
+        let articleCounts = try await store.timelineCounts(view: 0)
+        let notifyCounts = try await store.timelineCounts(view: 5)
+        XCTAssertEqual(allCounts.all, 3)
+        XCTAssertEqual(allCounts.unread, 2)
+        XCTAssertEqual(articleCounts.all, 2)
+        XCTAssertEqual(articleCounts.unread, 1)
+        XCTAssertEqual(notifyCounts.all, 1)
+        XCTAssertEqual(notifyCounts.unread, 1)
+
+        let articleEntries = try await store.loadEntries(view: 0)
+        let hiddenCategoryEntries = try await store.loadEntries(view: 0, feedIDs: ["f0h"])
+        let notifyEntries = try await store.loadEntries(view: 5)
+        let starredNotify = try await store.loadEntries(view: 5, starredOnly: true)
+        XCTAssertEqual(Set(articleEntries.map(\.id)), ["e0", "e0r"])
+        XCTAssertEqual(hiddenCategoryEntries.map(\.id), ["e0h"])
+        XCTAssertEqual(notifyEntries.map(\.id), ["e5"])
+        XCTAssertEqual(starredNotify.map(\.id), ["e5"])
+
+        let totalStarred = try await store.starredCount()
+        let notifyStarred = try await store.starredCount(view: 5)
+        XCTAssertEqual(totalStarred, 2)
+        XCTAssertEqual(notifyStarred, 1)
+    }
+
     func testEmptyReadabilityDoesNotOverwriteCachedFullTextAndPublishedRangeFilters() async throws {
         let temp = try TempDirectory()
         let store = try SQLiteStore(url: temp.url.appending(path: "readability.sqlite"))

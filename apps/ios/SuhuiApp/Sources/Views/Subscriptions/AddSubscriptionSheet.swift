@@ -4,13 +4,19 @@ import SwiftUI
 struct AddSubscriptionSheet: View {
     @Environment(AppState.self) private var state
     @Environment(\.dismiss) private var dismiss
+    private let initialView: Int
     @State private var url = ""
     @State private var title = ""
     @State private var category = ""
-    @State private var view = 0
+    @State private var view: Int
     @State private var preview: FeedPreviewResult?
     @State private var busy = false
     @State private var error: String?
+
+    init(initialView: Int = 0) {
+        self.initialView = initialView
+        _view = State(initialValue: initialView)
+    }
 
     var body: some View {
         let p = state.preferences.palette
@@ -74,7 +80,7 @@ struct AddSubscriptionSheet: View {
             preview = result
             title = result.subscription?.title ?? ""
             category = result.subscription?.category ?? ""
-            view = result.subscription?.view ?? result.analytics?.view ?? 0
+            view = result.subscription?.view ?? (initialView != 0 ? initialView : (result.analytics?.view ?? 0))
         } catch { self.error = AppState.message(for: error) }
     }
 

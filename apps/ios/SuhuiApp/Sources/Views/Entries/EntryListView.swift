@@ -2,11 +2,37 @@ import SuhuiCore
 import SwiftUI
 
 enum EntryFilter: Hashable {
-    case all, unread, todayUnread, starred, feed(String), category(SubscriptionCategory)
+    case all(view: Int? = nil)
+    case unread(view: Int? = nil)
+    case todayUnread
+    case starred(view: Int? = nil)
+    case feed(String)
+    case category(SubscriptionCategory, view: Int? = nil)
 
     var feedID: String? {
         if case let .feed(id) = self { return id }
         return nil
+    }
+
+    var view: Int? {
+        switch self {
+        case let .all(view), let .unread(view), let .starred(view), let .category(_, view):
+            view
+        case .todayUnread, .feed:
+            nil
+        }
+    }
+
+    var isUnreadOnly: Bool {
+        switch self {
+        case .unread, .todayUnread: true
+        case .all, .starred, .feed, .category: false
+        }
+    }
+
+    var isStarred: Bool {
+        if case .starred = self { return true }
+        return false
     }
 }
 
@@ -36,7 +62,7 @@ struct EntryListView: View {
         var ordering = SQLiteStore.EntryOrder.newest
     }
 
-    private var onlyUnread: Bool { filter == .unread || filter == .todayUnread || query.unread }
+    private var onlyUnread: Bool { filter.isUnreadOnly || query.unread }
 
     private var showsUnreadFilter: Bool {
         switch filter {
@@ -46,14 +72,18 @@ struct EntryListView: View {
     }
 
     private var today: Range<Int64>? {
-        guard filter == .todayUnread,
+        guard case .todayUnread = filter,
               let day = Calendar.current.dateInterval(of: .day, for: Date()) else { return nil }
         return Int64(day.start.timeIntervalSince1970 * 1_000)..<Int64(day.end.timeIntervalSince1970 * 1_000)
     }
 
     private var categoryFeedIDs: [String]? {
-        guard case let .category(category) = filter else { return nil }
-        return Set(state.subscriptions.filter { SubscriptionCategory($0.category) == category }.compactMap(\.feedId)).sorted()
+        guard case let .category(category, view) = filter else { return nil }
+        return Set(
+            state.subscriptions
+                .filter { SubscriptionCategory($0.category) == category && (view == nil || $0.view == view) }
+                .compactMap(\.feedId)
+        ).sorted()
     }
 
     var body: some View {
@@ -73,7 +103,7 @@ struct EntryListView: View {
                         model: model,
                         starred: starred,
                         queued: queued,
-                        showUnreadDot: filter != .unread,
+                        showUnreadDot: !filter.isUnreadOnly,
                         palette: p,
                         imageCache: state.imageCache,
                         isOnline: state.isOnline
@@ -167,7 +197,7 @@ struct EntryListView: View {
             ContentUnavailableView {
                 Label("还没有订阅", systemImage: "dot.radiowaves.left.and.right")
             } actions: {
-                if filter == .unread && isPresented {
+                if case .unread = filter, isPresented {
                     Button("前往订阅") { dismiss() }
                 }
             }
@@ -206,7 +236,7 @@ struct EntryListView: View {
     private func localEntries(limit: Int, unread: Bool) async throws -> [EntrySummary] {
         guard let store = state.sqliteStore else { return [] }
         return try await store.loadEntries(
-            feedId: filter.feedID, onlyUnread: unread, starredOnly: filter == .starred,
+            feedId: filter.feedID, view: filter.view, onlyUnread: unread, starredOnly: filter.isStarred,
             limit: limit, feedIDs: categoryFeedIDs, order: query.ordering, published: today
         )
     }
@@ -264,7 +294,8 @@ struct EntryListView: View {
                     return
                 }
                 let (rows, page) = try await state.requireClient().listEntries(
-                    feedId: feedID, isCollection: filter == .starred ? true : nil,
+                    feedId: feedID, view: feedID == nil ? filter.view : nil,
+                    isCollection: filter.isStarred ? true : nil,
                     read: onlyUnread ? false : nil, limit: 50, cursor: remoteCursor
                 )
                 try Task.checkCancellation()

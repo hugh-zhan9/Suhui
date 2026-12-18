@@ -11,29 +11,93 @@ struct SubscriptionCategory: Hashable, Identifiable {
     }
 }
 
-enum SubscriptionsOverviewTarget: String, Hashable, Identifiable {
-    case all = "全部文章"
-    case unread = "未读"
-    case starred = "收藏"
-    case queue = "稍后读"
-    var id: Self { self }
+enum SubscriptionViewKind {
+    static func label(for view: Int?) -> String {
+        switch view {
+        case nil: "全部"
+        case 0: "文章"
+        case 1: "社交"
+        case 2: "图片"
+        case 3: "视频"
+        case 4: "音频"
+        case 5: "通知"
+        case let other?: "视图 \(other)"
+        }
+    }
+
+    static func icon(for view: Int?) -> String {
+        switch view {
+        case nil: "square.grid.2x2"
+        case 0: "doc.text"
+        case 1: "bubble.left.and.bubble.right"
+        case 2: "photo"
+        case 3: "play.rectangle"
+        case 4: "headphones"
+        case 5: "bell"
+        case .some: "folder"
+        }
+    }
+}
+
+enum SubscriptionsOverviewTarget: Hashable {
+    case all(Int? = nil)
+    case unread(Int? = nil)
+    case starred(Int? = nil)
+    case queue
+
+    var title: String {
+        switch self {
+        case let .all(view):
+            guard let view else { return "全部文章" }
+            return "全部\(SubscriptionViewKind.label(for: view))"
+        case let .unread(view):
+            guard let view else { return "未读" }
+            return "\(SubscriptionViewKind.label(for: view))未读"
+        case let .starred(view):
+            guard let view else { return "收藏" }
+            return "\(SubscriptionViewKind.label(for: view))收藏"
+        case .queue:
+            return "稍后读"
+        }
+    }
 }
 
 struct SubscriptionsView: View {
     @Environment(AppState.self) private var state
     @Binding var path: NavigationPath
+    @State private var selectedView: Int?
     @State private var collapsed: Set<SubscriptionCategory> = []
     @State private var counts: (all: Int, unread: Int)?
+    @State private var starredCount: Int?
     @State private var showingAdd = false
     @State private var showingSettings = false
     @State private var editing: SubscriptionItem?
     @State private var deleting: SubscriptionItem?
     @State private var feedError: String?
 
+    private var feedSubscriptions: [SubscriptionItem] {
+        state.subscriptions.filter { $0.feedId != nil }
+    }
+
+    private var availableViews: [Int?] {
+        let present = Set(feedSubscriptions.map(\.view)).sorted()
+        guard !present.isEmpty else { return [] }
+        return [nil] + present.map(Optional.some)
+    }
+
+    private var filteredSubscriptions: [SubscriptionItem] {
+        guard let selectedView else { return feedSubscriptions }
+        return feedSubscriptions.filter { $0.view == selectedView }
+    }
+
     private var groups: [SubscriptionCategory: [SubscriptionItem]] {
-        Dictionary(grouping: state.subscriptions.filter { $0.feedId != nil }) {
+        Dictionary(grouping: filteredSubscriptions) {
             SubscriptionCategory($0.category)
         }
+    }
+
+    private var countTaskKey: String {
+        "\(state.dataRevision)|\(selectedView.map(String.init) ?? "all")"
     }
 
     var body: some View {
@@ -60,7 +124,7 @@ struct SubscriptionsView: View {
                         }
                     } label: {
                         NavigationLink {
-                            EntryListView(title: displayTitle(category.title), filter: .category(category))
+                            EntryListView(title: displayTitle(category.title), filter: .category(category, view: selectedView))
                         } label: {
                             HStack {
                                 Label(displayTitle(category.title), systemImage: "folder")
@@ -76,12 +140,17 @@ struct SubscriptionsView: View {
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .background(p.canvas)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if availableViews.count > 1 {
+                viewTabBar
+            }
+        }
         .navigationTitle("订阅")
         .navigationDestination(for: SubscriptionsOverviewTarget.self) { target in
             switch target {
-            case .all: EntryListView(title: target.rawValue, filter: .all)
-            case .unread: EntryListView(title: target.rawValue, filter: .unread)
-            case .starred: EntryListView(title: target.rawValue, filter: .starred)
+            case let .all(view): EntryListView(title: target.title, filter: .all(view: view))
+            case let .unread(view): EntryListView(title: target.title, filter: .unread(view: view))
+            case let .starred(view): EntryListView(title: target.title, filter: .starred(view: view))
             case .queue: ReadingQueueView()
             }
         }
@@ -93,17 +162,25 @@ struct SubscriptionsView: View {
                 Button("添加订阅", systemImage: "plus") { showingAdd = true }
             }
         }
-        .sheet(isPresented: $showingAdd) { AddSubscriptionSheet() }
+        .sheet(isPresented: $showingAdd) { AddSubscriptionSheet(initialView: selectedView ?? 0) }
         .sheet(isPresented: $showingSettings) { SettingsView() }
         .sheet(item: Binding(
             get: { editing.map { EditingSubscription(item: $0) } },
             set: { editing = $0?.item }
         )) { EditSubscriptionSheet(subscription: $0.item) }
-        .task(id: state.dataRevision) {
+        .onChange(of: availableViews) { _, views in
+            if let selectedView, !views.contains(selectedView) {
+                self.selectedView = nil
+            }
+        }
+        .task(id: countTaskKey) {
             do {
-                let value = try await state.sqliteStore?.timelineCounts()
+                let targetView = selectedView
+                let value = try await state.sqliteStore?.timelineCounts(view: targetView)
+                let starred = try await state.sqliteStore?.starredCount(view: targetView)
                 try Task.checkCancellation()
                 counts = value
+                starredCount = starred
             } catch {
                 if !(error is CancellationError) { state.report(error) }
             }
@@ -135,12 +212,75 @@ struct SubscriptionsView: View {
         var id: String { item.id }
     }
 
+    private var viewTabBar: some View {
+        let p = state.preferences.palette
+        return VStack(spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(availableViews, id: \.self) { view in
+                        let isSelected = selectedView == view
+                        let unread = unreadCount(for: view)
+                        Button {
+                            guard selectedView != view else { return }
+                            UISelectionFeedbackGenerator().selectionChanged()
+                            withAnimation(.snappy(duration: 0.2)) {
+                                selectedView = view
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: SubscriptionViewKind.icon(for: view))
+                                    .font(.caption.weight(.semibold))
+                                Text(SubscriptionViewKind.label(for: view))
+                                    .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                                if unread > 0 {
+                                    Text(unread > 999 ? "999+" : unread.formatted())
+                                        .font(.caption2.monospacedDigit().weight(.semibold))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1.5)
+                                        .foregroundStyle(isSelected ? p.accent : Color.secondary)
+                                        .background(
+                                            isSelected ? p.accent.opacity(0.16) : Color.primary.opacity(0.07),
+                                            in: .capsule
+                                        )
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .foregroundStyle(isSelected ? p.accent : Color.primary)
+                            .background(isSelected ? p.accent.opacity(0.14) : p.card, in: .capsule)
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(isSelected ? p.accent.opacity(0.32) : Color.primary.opacity(0.06), lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+            }
+            Divider().opacity(0.35)
+        }
+        .background(p.canvas)
+    }
+
+    private func unreadCount(for view: Int?) -> Int {
+        let feedIDs = Set(
+            feedSubscriptions
+                .filter { view == nil || $0.view == view }
+                .compactMap(\.feedId)
+        )
+        return feedIDs.reduce(0) { $0 + state.unreadById[$1, default: 0] }
+    }
+
     private var overview: some View {
         let p = state.preferences.palette
+        let displayedStarred = selectedView == nil ? state.collections.count : starredCount
         return LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-            tile(.all, "tray.full.fill", counts?.all, p.accent)
-            tile(.unread, "circle.fill", counts?.unread, p.accent)
-            tile(.starred, "star.fill", state.collections.count, p.ornament)
+            tile(.all(selectedView), "tray.full.fill", counts?.all, p.accent)
+            tile(.unread(selectedView), "circle.fill", counts?.unread, p.accent)
+            tile(.starred(selectedView), "star.fill", displayedStarred, p.ornament)
             tile(.queue, "clock.fill", state.readingQueue.count { $0.status == .pending }, p.ornament)
         }
         .buttonStyle(.plain)
@@ -163,7 +303,7 @@ struct SubscriptionsView: View {
                         .font(.headline.monospacedDigit())
                         .foregroundStyle(.primary)
                 }
-                Text(target.rawValue)
+                Text(target.title)
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
             }

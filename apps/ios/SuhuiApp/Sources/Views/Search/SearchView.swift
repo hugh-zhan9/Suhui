@@ -207,7 +207,7 @@ struct SearchView: View {
 
         Section("快捷入口") {
             NavigationLink {
-                EntryListView(title: "已收藏文章", filter: .starred)
+                EntryListView(title: "已收藏文章", filter: .starred())
             } label: {
                 Label {
                     Text("已收藏文章")

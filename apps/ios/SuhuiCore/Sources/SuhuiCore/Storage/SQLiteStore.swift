@@ -357,11 +357,34 @@ public actor SQLiteStore {
         ))
         """
 
-    public func timelineCounts() throws -> (all: Int, unread: Int) {
-        try db.rows("""
+    public func timelineCounts(view: Int? = nil) throws -> (all: Int, unread: Int) {
+        if let view {
+            return try db.rows("""
+                SELECT count(*), count(CASE WHEN e.read = 0 THEN 1 END)
+                FROM entries e
+                WHERE e.feed_id IN (SELECT id FROM feeds)
+                  AND EXISTS (
+                      SELECT 1 FROM subscriptions s
+                      WHERE s.feed_id = e.feed_id
+                        AND s.view = ?
+                        AND COALESCE(json_extract(s.json, '$.hideFromTimeline'), 0) != 1
+                  )
+                """, [.integer(Int64(view))]) { (Int($0.integer(0)!), Int($0.integer(1)!)) }[0]
+        }
+        return try db.rows("""
             SELECT count(*), count(CASE WHEN e.read = 0 THEN 1 END)
             FROM entries e WHERE \(Self.timeline)
             """) { (Int($0.integer(0)!), Int($0.integer(1)!)) }[0]
+    }
+
+    public func starredCount(view: Int? = nil) throws -> Int {
+        if let view {
+            return try db.rows(
+                "SELECT count(*) FROM collections WHERE view = ?",
+                [.integer(Int64(view))]
+            ) { Int($0.integer(0)!) }[0]
+        }
+        return try db.rows("SELECT count(*) FROM collections") { Int($0.integer(0)!) }[0]
     }
 
     public func loadEntries(
@@ -383,7 +406,26 @@ public actor SQLiteStore {
             }
         } else if feedId == nil {
             if let view {
-                filters.append("EXISTS (SELECT 1 FROM subscriptions s WHERE s.feed_id = e.feed_id AND s.view = ?)")
+                if feedIDs == nil {
+                    filters.append("""
+                        e.feed_id IN (SELECT id FROM feeds)
+                        AND EXISTS (
+                            SELECT 1 FROM subscriptions s
+                            WHERE s.feed_id = e.feed_id
+                              AND s.view = ?
+                              AND COALESCE(json_extract(s.json, '$.hideFromTimeline'), 0) != 1
+                        )
+                        """)
+                } else {
+                    filters.append("""
+                        e.feed_id IN (SELECT id FROM feeds)
+                        AND EXISTS (
+                            SELECT 1 FROM subscriptions s
+                            WHERE s.feed_id = e.feed_id
+                              AND s.view = ?
+                        )
+                        """)
+                }
                 arguments.append(.integer(Int64(view)))
             } else {
                 filters.append(

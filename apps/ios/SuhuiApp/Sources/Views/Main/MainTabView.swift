@@ -3,7 +3,7 @@ import SwiftUI
 
 struct MainTabView: View {
     @Environment(AppState.self) private var state
-    @State private var subscriptionPath = NavigationPath([SubscriptionsOverviewTarget.unread])
+    @State private var subscriptionPath = NavigationPath([SubscriptionsOverviewTarget.unread(nil)])
     @State private var signingOut = false
 
     var body: some View {
