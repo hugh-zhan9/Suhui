@@ -17,7 +17,11 @@ import type { JSX } from "react/jsx-runtime"
 import { ENTRY_CONTENT_RENDER_CONTAINER_ID } from "~/constants/dom"
 import { htmlParserClient } from "~/lib/html-parser-client"
 import { renderHtmlTree } from "~/lib/parse-html"
-import { normalizeReaderDarkColors, readerDarkColorStyles } from "~/lib/reader-dark-colors"
+import {
+  normalizeReaderDarkColors,
+  normalizeReaderSvgColors,
+  readerDarkColorStyles,
+} from "~/lib/reader-dark-colors"
 import { useWrappedElementSize } from "~/providers/wrapped-element-provider"
 
 import { MediaContainerWidthProvider } from "../media/MediaContainerWidthProvider"
@@ -130,7 +134,11 @@ const HTMLImpl = <A extends keyof JSX.IntrinsicElements = "div">(props: HTMLProp
         (canRetainParsed ? parsed.tree : undefined))
     : undefined
   const markdownElement = useMemo(
-    () => hastTree && renderHtmlTree(isDark ? normalizeReaderDarkColors(hastTree) : hastTree),
+    () =>
+      hastTree &&
+      renderHtmlTree(
+        normalizeReaderSvgColors(isDark ? normalizeReaderDarkColors(hastTree) : hastTree, isDark),
+      ),
     [hastTree, isDark],
   )
 

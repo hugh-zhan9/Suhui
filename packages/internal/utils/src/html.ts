@@ -88,6 +88,7 @@ export const parseHtmlToHast = (content: string, options?: ParseHtmlTreeOptions)
       "iframe",
       "style",
       "figure",
+      "figcaption",
       // SVG
       "svg",
       "g",

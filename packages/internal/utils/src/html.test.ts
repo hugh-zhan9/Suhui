@@ -125,3 +125,15 @@ describe("style elements in SVG and MathML", () => {
     expect(styleTextsOf(`<style>${css}</style><p>Text</p>`)).toEqual([[css]])
   })
 })
+
+describe("figure and figcaption", () => {
+  it("preserves figcaption blocks including bilingual translation captions", () => {
+    const tree = parseHtmlToHast(
+      '<figure><svg viewBox="0 0 10 10"></svg><figcaption>A sketch.</figcaption><figcaption data-suhui-translation="true">一个草图。</figcaption></figure>',
+    )
+    const output = JSON.stringify(tree)
+    expect(output).toContain('"tagName":"figure"')
+    expect(output).toContain('"tagName":"figcaption"')
+    expect(output).toContain('"dataSuhuiTranslation":"true"')
+  })
+})
