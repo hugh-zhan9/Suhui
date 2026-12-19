@@ -199,7 +199,7 @@ type RemoteServerDependencies = {
     category?: string | null
     view?: number
   }) => Promise<void>
-  updateReadStatus: (payload: { entryIds: string[]; read: boolean }) => Promise<void>
+  updateReadStatus: (payload: { entryIds: string[]; read: boolean }) => Promise<string[] | void>
   updateEntryStar: (payload: { entryId: string; starred: boolean; view: number }) => Promise<void>
   refreshFeed: (feedId: string) => Promise<unknown>
   refreshAllFeeds: () => Promise<unknown>
@@ -1903,11 +1903,11 @@ ${renderQrSvg(pairUri)}
       }
       const mutation = await completeRemoteMutation({
         operation: () => deps.updateReadStatus(payload),
-        buildChange: () => ({
+        buildChange: (affectedEntryIds) => ({
           reason: "read",
           scope: "all",
           feedIds: [],
-          entryIds: payload.entryIds,
+          entryIds: Array.isArray(affectedEntryIds) ? affectedEntryIds : payload.entryIds,
         }),
         event: "entries.updated",
         broadcast,
@@ -2992,7 +2992,7 @@ class RemoteServerManagerStatic {
       previewFeed: (payload) => feedApplicationService.previewFeed(payload),
       updateReadStatus: async (payload) => {
         const { entryApplicationService } = await import("~/application/entry/service")
-        await entryApplicationService.updateReadStatus(payload)
+        return entryApplicationService.updateReadStatus(payload)
       },
       updateEntryStar: async (payload) => {
         await collectionApplicationService.updateEntryStar(payload)

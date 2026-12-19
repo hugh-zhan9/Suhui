@@ -75,6 +75,14 @@ export type FeedRefreshBatchItemResult = {
   skipReason?: string
 }
 
+const X_TWEET_GUID_PREFIX = "x:tweet:"
+const SQL_IN_CHUNK_SIZE = 400
+
+const isXTweetGuid = (guid: unknown): guid is string =>
+  typeof guid === "string" &&
+  guid.startsWith(X_TWEET_GUID_PREFIX) &&
+  guid.length > X_TWEET_GUID_PREFIX.length
+
 const isXAccountPauseOrThrottleError = (error: unknown): boolean =>
   error instanceof XPollThrottledError ||
   error instanceof XNotConnectedError ||
@@ -335,16 +343,53 @@ export class FeedRefreshService {
           },
         })
         const existingReuseIndex = buildExistingEntryReuseIndex(existingEntries as any)
+        const existingById = new Map(existingEntries.map((entry) => [entry.id, entry]))
+
+        const incomingXGuids = Array.from(
+          new Set(entries.map((entry) => entry.guid).filter(isXTweetGuid)),
+        )
+        const alreadyReadGuids = new Set<string>()
+        for (let i = 0; i < incomingXGuids.length; i += SQL_IN_CHUNK_SIZE) {
+          const chunk = incomingXGuids.slice(i, i + SQL_IN_CHUNK_SIZE)
+          const readRows = await db.query.entriesTable.findMany({
+            where: (entriesTable, { inArray }) =>
+              and(
+                isNull(entriesTable.deletedAt),
+                inArray(entriesTable.guid, chunk),
+                eq(entriesTable.read, true),
+              ),
+            columns: { guid: true },
+          })
+          for (const row of readRows) {
+            if (row.guid) alreadyReadGuids.add(row.guid)
+          }
+        }
+
+        const splitReadEntryIdsToMarkRead = new Set<string>()
         const entriesToSave = entries.map((entry) => {
           const existingEntryId = resolveExistingEntryIdForRefresh(existingReuseIndex, entry as any)
           const resolvedId = existingEntryId || entry.id
+          const existing = existingEntryId ? existingById.get(existingEntryId) : undefined
+          const parsedExistingInsertedAt = toTimestampMs(existing?.insertedAt)
+          const existingInsertedAt =
+            parsedExistingInsertedAt !== null && parsedExistingInsertedAt > 0
+              ? parsedExistingInsertedAt
+              : null
+          const existingRead = existingReuseIndex.readById.get(existingEntryId || "") ?? false
+          const isAlreadyReadAcrossX =
+            typeof entry.guid === "string" && alreadyReadGuids.has(entry.guid)
+
+          if (existingEntryId && !existingRead && isAlreadyReadAcrossX) {
+            splitReadEntryIdsToMarkRead.add(existingEntryId)
+          }
+
           return {
             ...entry,
             id: resolvedId,
             feedId,
-            read: existingReuseIndex.readById.get(existingEntryId || "") ?? entry.read,
+            read: existingRead || isAlreadyReadAcrossX || Boolean(entry.read),
             publishedAt: toTimestampMs(entry.publishedAt) ?? 0,
-            insertedAt: toTimestampMs(entry.insertedAt) ?? Date.now(),
+            insertedAt: existingInsertedAt ?? toTimestampMs(entry.insertedAt) ?? Date.now(),
             readabilityUpdatedAt: toTimestampMs(entry.readabilityUpdatedAt),
           }
         })
@@ -355,6 +400,15 @@ export class FeedRefreshService {
           preserveExtra: true,
           preserveCorrectedPublishedAt: true,
         })
+        if (splitReadEntryIdsToMarkRead.size > 0) {
+          const splitIds = Array.from(splitReadEntryIdsToMarkRead)
+          for (let i = 0; i < splitIds.length; i += SQL_IN_CHUNK_SIZE) {
+            await EntryService.patchMany({
+              entry: { read: true },
+              entryIds: splitIds.slice(i, i + SQL_IN_CHUNK_SIZE),
+            })
+          }
+        }
         const newEntryIds = entriesToSave
           .filter((entry) => !existingReuseIndex.readById.has(entry.id))
           .map((entry) => entry.id)

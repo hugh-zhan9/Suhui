@@ -13,6 +13,24 @@ import { syncLogger } from "~/manager/sync-logger"
 
 import { entryQueryService } from "./query-service"
 
+const X_TWEET_GUID_PREFIX = "x:tweet:"
+const SQL_IN_CHUNK_SIZE = 400
+
+const isXTweetGuid = (guid: unknown): guid is string =>
+  typeof guid === "string" &&
+  guid.startsWith(X_TWEET_GUID_PREFIX) &&
+  guid.length > X_TWEET_GUID_PREFIX.length
+
+const chunkStrings = (values: string[], size = SQL_IN_CHUNK_SIZE): string[][] => {
+  if (values.length === 0) return []
+  if (values.length <= size) return [values]
+  const chunks: string[][] = []
+  for (let i = 0; i < values.length; i += size) {
+    chunks.push(values.slice(i, i + size))
+  }
+  return chunks
+}
+
 export class EntryApplicationService {
   async getEntry(entryId: string) {
     return entryQueryService.getDetail(entryId, "desktop-non-deleted")
@@ -138,21 +156,132 @@ export class EntryApplicationService {
     return page.items
   }
 
-  async updateReadStatus(payload: { entryIds: string[]; read: boolean }) {
-    const { entryIds, read } = payload
-    if (!entryIds || entryIds.length === 0) return
+  private async expandReadStatusEntryIds(entryIds: string[]): Promise<string[]> {
+    const requestedIds = Array.from(
+      new Set(entryIds.filter((id): id is string => typeof id === "string" && id.length > 0)),
+    )
+    if (requestedIds.length === 0) return []
 
-    await EntryService.patchMany({
-      entry: { read },
-      entryIds,
-    })
-    for (const entryId of entryIds) {
+    const db = DBManager.getDB()
+    const targetEntries: Array<{ id: string; guid: string }> = []
+    for (const chunk of chunkStrings(requestedIds)) {
+      const rows = await db.query.entriesTable.findMany({
+        where: (entries, { inArray }) => and(inArray(entries.id, chunk), isNull(entries.deletedAt)),
+        columns: { id: true, guid: true },
+      })
+      targetEntries.push(...rows)
+    }
+
+    if (targetEntries.length === 0) return []
+
+    const affectedEntryIds = new Set<string>()
+    const queriedXGuids = new Set<string>()
+    const initialXGuids: string[] = []
+
+    for (const entry of targetEntries) {
+      affectedEntryIds.add(entry.id)
+      if (isXTweetGuid(entry.guid) && !queriedXGuids.has(entry.guid)) {
+        queriedXGuids.add(entry.guid)
+        initialXGuids.push(entry.guid)
+      }
+    }
+
+    // 1. Expand X tweets across all feeds sharing the exact x:tweet:* guid (even before clustering).
+    if (initialXGuids.length > 0) {
+      for (const chunk of chunkStrings(initialXGuids)) {
+        const siblingXEntries = await db.query.entriesTable.findMany({
+          where: (entries, { inArray }) =>
+            and(inArray(entries.guid, chunk), isNull(entries.deletedAt)),
+          columns: { id: true },
+        })
+        for (const sibling of siblingXEntries) {
+          affectedEntryIds.add(sibling.id)
+        }
+      }
+    }
+
+    // 2. Expand folded cluster siblings across all clusters containing any affected entry.
+    const clusterIds = new Set<string>()
+    for (const chunk of chunkStrings(Array.from(affectedEntryIds))) {
+      const memberships = await db.query.contentClusterMembersTable.findMany({
+        where: (member, { inArray }) => inArray(member.entryId, chunk),
+        columns: { clusterId: true },
+      })
+      for (const membership of memberships) {
+        if (membership.clusterId) clusterIds.add(membership.clusterId)
+      }
+    }
+
+    if (clusterIds.size > 0) {
+      const candidateMemberIds = new Set<string>()
+      for (const chunk of chunkStrings(Array.from(clusterIds))) {
+        const members = await db.query.contentClusterMembersTable.findMany({
+          where: (member, { inArray }) => inArray(member.clusterId, chunk),
+          columns: { entryId: true },
+        })
+        for (const member of members) {
+          if (member.entryId && !affectedEntryIds.has(member.entryId)) {
+            candidateMemberIds.add(member.entryId)
+          }
+        }
+      }
+
+      if (candidateMemberIds.size > 0) {
+        const newlyDiscoveredXGuids: string[] = []
+        for (const chunk of chunkStrings(Array.from(candidateMemberIds))) {
+          const activeMembers = await db.query.entriesTable.findMany({
+            where: (entries, { inArray }) =>
+              and(inArray(entries.id, chunk), isNull(entries.deletedAt)),
+            columns: { id: true, guid: true },
+          })
+          for (const member of activeMembers) {
+            affectedEntryIds.add(member.id)
+            if (isXTweetGuid(member.guid) && !queriedXGuids.has(member.guid)) {
+              queriedXGuids.add(member.guid)
+              newlyDiscoveredXGuids.push(member.guid)
+            }
+          }
+        }
+
+        if (newlyDiscoveredXGuids.length > 0) {
+          for (const chunk of chunkStrings(newlyDiscoveredXGuids)) {
+            const extraXSiblings = await db.query.entriesTable.findMany({
+              where: (entries, { inArray }) =>
+                and(inArray(entries.guid, chunk), isNull(entries.deletedAt)),
+              columns: { id: true },
+            })
+            for (const sibling of extraXSiblings) {
+              affectedEntryIds.add(sibling.id)
+            }
+          }
+        }
+      }
+    }
+
+    return Array.from(affectedEntryIds)
+  }
+
+  async updateReadStatus(payload: { entryIds: string[]; read: boolean }): Promise<string[]> {
+    const { entryIds, read } = payload
+    if (!entryIds || entryIds.length === 0) return []
+
+    const affectedEntryIds = await this.expandReadStatusEntryIds(entryIds)
+    if (affectedEntryIds.length === 0) return []
+
+    for (const chunk of chunkStrings(affectedEntryIds)) {
+      await EntryService.patchMany({
+        entry: { read },
+        entryIds: chunk,
+      })
+    }
+    for (const entryId of affectedEntryIds) {
       syncLogger.record({
         type: read ? "entry.mark_read" : "entry.mark_unread",
         entityType: "entry",
         entityId: entryId,
       })
     }
+    return affectedEntryIds
   }
 }
 

@@ -15,7 +15,7 @@ import {
 import type { Hydratable, Resetable } from "../../lib/base"
 import { createTransaction, createZustandStore } from "../../lib/helper"
 import { getEntry } from "../entry/getter"
-import { entryActions } from "../entry/store"
+import { entryActions, useEntryStore } from "../entry/store"
 import { setFeedUnreadDirty } from "../feed/hooks"
 import { getListFeedIds } from "../list/getters"
 import { getSubscribedFeedIdAndInboxHandlesByView } from "../subscription/getter"
@@ -41,8 +41,16 @@ export const useUnreadStore = createZustandStore<UnreadState>("unread")(() => in
 const get = useUnreadStore.getState
 const set = useUnreadStore.setState
 
+const X_TWEET_GUID_PREFIX = "x:tweet:"
+
+const isXTweetGuid = (guid: unknown): guid is string =>
+  typeof guid === "string" &&
+  guid.startsWith(X_TWEET_GUID_PREFIX) &&
+  guid.length > X_TWEET_GUID_PREFIX.length
+
 class UnreadSyncService {
   private readonly markReadInFlight = new Set<string>()
+  private pendingUnreadRefresh = false
 
   async resetFromRemote() {
     const { getRuntimeEnv } = await import("../../remote/env")
@@ -269,39 +277,139 @@ class UnreadSyncService {
     })
   }
 
+  private collectLoadedSiblingEntries(
+    entryId: string,
+    entry: NonNullable<ReturnType<typeof getEntry>>,
+    read: boolean,
+  ) {
+    const entryMap = useEntryStore.getState().data
+    const clusterCandidateIds = new Set<string>(entry.cluster?.entryIds ?? [])
+    const isXTweet = isXTweetGuid(entry.guid)
+    const siblingMap = new Map<string, typeof entry>([[entryId, entry]])
+
+    for (const candidate of Object.values(entryMap)) {
+      if (!candidate?.id) continue
+      const inForwardCluster = clusterCandidateIds.has(candidate.id)
+      const inReverseCluster = candidate.cluster?.entryIds?.includes(entryId) ?? false
+      const sameXTweetGuid = isXTweet && candidate.guid === entry.guid
+
+      if (inForwardCluster || inReverseCluster || sameXTweetGuid) {
+        if (candidate.cluster?.entryIds) {
+          for (const cid of candidate.cluster.entryIds) {
+            clusterCandidateIds.add(cid)
+          }
+        }
+        if (candidate.id === entryId || candidate.read !== read) {
+          siblingMap.set(candidate.id, candidate)
+        }
+      }
+    }
+
+    for (const cid of clusterCandidateIds) {
+      if (siblingMap.has(cid)) continue
+      const candidate = entryMap[cid]
+      if (candidate && candidate.read !== read) {
+        siblingMap.set(cid, candidate)
+      }
+    }
+
+    const hasUnloadedClusterSibling = Array.from(clusterCandidateIds).some(
+      (cid) => cid !== entryId && !entryMap[cid],
+    )
+
+    return {
+      siblingEntries: Array.from(siblingMap.values()),
+      hasUnloadedClusterSibling,
+      isXTweet,
+    }
+  }
+
   private async markEntryReadStatus({ entryId, read }: { entryId: string; read: boolean }) {
     const entry = getEntry(entryId)
     if (!entry || entry.read === read || (!entry.feedId && !entry.inboxHandle)) return
 
-    const id: FeedIdOrInboxHandle = entry.inboxHandle || entry.feedId || ""
+    const { siblingEntries, hasUnloadedClusterSibling, isXTweet } =
+      this.collectLoadedSiblingEntries(entryId, entry, read)
+    const siblingIds = siblingEntries.map((item) => item.id)
+    const siblingIdSet = new Set(siblingIds)
 
-    entryActions.markEntryReadStatusInSession({ entryIds: [entryId], read })
-    if (read) {
-      unreadActions.removeUnread(id)
-    } else {
-      unreadActions.addUnread(id)
+    const unreadDeltasBySource = new Map<FeedIdOrInboxHandle, number>()
+    const affectedFeedIds = new Set<string>()
+    for (const sibling of siblingEntries) {
+      const targetId: FeedIdOrInboxHandle = sibling.inboxHandle || sibling.feedId || ""
+      if (targetId) {
+        unreadDeltasBySource.set(targetId, (unreadDeltasBySource.get(targetId) ?? 0) + 1)
+      }
+      if (sibling.feedId) {
+        affectedFeedIds.add(sibling.feedId)
+      }
+    }
+
+    const extraInFlightIds = siblingIds.filter(
+      (id) => id !== entryId && !this.markReadInFlight.has(id),
+    )
+    for (const id of extraInFlightIds) {
+      this.markReadInFlight.add(id)
+    }
+
+    entryActions.markEntryReadStatusInSession({ entryIds: siblingIds, read })
+    const rollbackDeltas = new Map<FeedIdOrInboxHandle, number>()
+    for (const [targetId, count] of unreadDeltasBySource) {
+      if (read) {
+        const previousCount = unreadActions.removeUnread(targetId, count)
+        rollbackDeltas.set(
+          targetId,
+          typeof previousCount === "number" ? Math.min(previousCount, count) : count,
+        )
+      } else {
+        unreadActions.addUnread(targetId, count)
+        rollbackDeltas.set(targetId, count)
+      }
     }
 
     const rollback = () => {
-      entryActions.markEntryReadStatusInSession({ entryIds: [entryId], read: !read })
-      entryActions.markReadMutationSettled([entryId])
-      if (read) {
-        unreadActions.addUnread(id)
-      } else {
-        unreadActions.removeUnread(id)
+      entryActions.markEntryReadStatusInSession({ entryIds: siblingIds, read: !read })
+      entryActions.markReadMutationSettled(siblingIds)
+      for (const [targetId, delta] of rollbackDeltas) {
+        if (delta <= 0) continue
+        if (read) {
+          unreadActions.addUnread(targetId, delta)
+        } else {
+          unreadActions.removeUnread(targetId, delta)
+        }
       }
     }
 
     try {
-      await runtimeClient.entries.updateReadStatus({ entryIds: [entryId], read })
-      entryActions.markReadMutationSettled([entryId])
+      const result = await runtimeClient.entries.updateReadStatus({ entryIds: [entryId], read })
+      const extraReturnedIds = (result?.changeSet?.entryIds ?? []).filter(
+        (id) => !siblingIdSet.has(id),
+      )
+      if (extraReturnedIds.length > 0) {
+        entryActions.markEntryReadStatusInSession({ entryIds: extraReturnedIds, read })
+        entryActions.markReadMutationSettled(extraReturnedIds)
+        for (const extraId of extraReturnedIds) {
+          const extraEntry = getEntry(extraId)
+          if (extraEntry?.feedId) {
+            affectedFeedIds.add(extraEntry.feedId)
+          }
+        }
+      }
+      entryActions.markReadMutationSettled(siblingIds)
+      if (hasUnloadedClusterSibling || isXTweet) {
+        this.pendingUnreadRefresh = true
+      }
     } catch (error) {
       rollback()
       throw error
+    } finally {
+      for (const id of extraInFlightIds) {
+        this.markReadInFlight.delete(id)
+      }
     }
 
-    if (entry.feedId) {
-      setFeedUnreadDirty(entry.feedId)
+    for (const feedId of affectedFeedIds) {
+      setFeedUnreadDirty(feedId)
     }
   }
 
@@ -317,6 +425,13 @@ class UnreadSyncService {
       await this.markEntryReadStatus({ entryId, read })
     } finally {
       this.markReadInFlight.delete(entryId)
+      if (this.markReadInFlight.size === 0 && this.pendingUnreadRefresh) {
+        this.pendingUnreadRefresh = false
+        const { getRuntimeEnv } = await import("../../remote/env")
+        if (!getRuntimeEnv().isRemote) {
+          await unreadActions.refreshFromDatabase().catch(() => {})
+        }
+      }
     }
   }
 

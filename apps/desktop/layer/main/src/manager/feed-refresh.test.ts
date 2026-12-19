@@ -477,4 +477,131 @@ describe("FeedRefreshService X feed refresh policy & persistence", () => {
     expect(added.feed?.url).toBe("x://bookmarks")
     expect(added.subscription?.view).toBe(X_DEFAULT_FEED_VIEW)
   })
+
+  it("inserts already-read cross-feed X tweets as read, harmonizes existing split-read rows, and preserves insertedAt on refresh", async () => {
+    subscribeFeed("fx-following", "x://timeline/following", "X · Following")
+    subscribeFeed("fx-foryou", "x://timeline/for-you", "X · For You")
+    subscribeFeed("fx-lists", "x://list/77", "X · Lists")
+
+    const originalSplitInsertedAt = 1_700_000_111_000
+    const originalUnreadInsertedAt = 1_700_000_222_000
+    const forYouSplitId = buildStableXEntryId("fx-foryou", "8801")
+    const forYouUnreadId = buildStableXEntryId("fx-foryou", "8802")
+
+    // Seed:
+    // - 7701 is already read in Following (not yet in For You)
+    // - 7702 is unread in Following (not yet in For You)
+    // - 7703 is read ONLY in a soft-deleted row in Lists (should NOT mark For You read)
+    // - 8801 is already read in Following AND already stored as unread (split-read) in For You
+    // - 8802 is already stored as unread in For You with an earlier insertedAt
+    await EntryService.upsertMany([
+      {
+        ...makeMappedXEntry("fx-following", "7701", "Read in Following"),
+        read: true,
+      },
+      {
+        ...makeMappedXEntry("fx-following", "7702", "Unread in Following"),
+        read: false,
+      },
+      {
+        ...makeMappedXEntry("fx-lists", "7703", "Deleted read copy"),
+        read: true,
+        deletedAt: 1_760_000_000_500,
+      },
+      {
+        ...makeMappedXEntry("fx-following", "8801", "Already read elsewhere"),
+        read: true,
+      },
+      {
+        ...makeMappedXEntry("fx-foryou", "8801", "Split-read local copy"),
+        id: forYouSplitId,
+        read: false,
+        insertedAt: originalSplitInsertedAt,
+      },
+      {
+        ...makeMappedXEntry("fx-foryou", "8802", "Existing unread copy"),
+        id: forYouUnreadId,
+        read: false,
+        insertedAt: originalUnreadInsertedAt,
+      },
+    ] as any)
+
+    vi.spyOn(xApplicationService, "fetchFeedEntries").mockResolvedValueOnce({
+      descriptor: parseXSourceUrl("x://timeline/for-you")!,
+      feed: {
+        url: "x://timeline/for-you",
+        title: "X · For You",
+        description: null,
+        siteUrl: "https://x.com/home",
+        image: null,
+        defaultView: X_DEFAULT_FEED_VIEW,
+      },
+      entries: [
+        {
+          ...makeMappedXEntry("fx-foryou", "7701", "Read in Following"),
+          insertedAt: 1_760_000_999_001,
+          read: false,
+        },
+        {
+          ...makeMappedXEntry("fx-foryou", "7702", "Unread in Following"),
+          insertedAt: 1_760_000_999_002,
+          read: false,
+        },
+        {
+          ...makeMappedXEntry("fx-foryou", "7703", "Deleted read copy"),
+          insertedAt: 1_760_000_999_003,
+          read: false,
+        },
+        {
+          ...makeMappedXEntry("fx-foryou", "8801", "Split-read local copy updated"),
+          insertedAt: 1_760_000_999_004,
+          read: false,
+        },
+        {
+          ...makeMappedXEntry("fx-foryou", "8802", "Existing unread copy updated"),
+          insertedAt: 1_760_000_999_005,
+          read: false,
+        },
+      ],
+      cursors: { top: null, bottom: null },
+      filteredPromotedCount: 0,
+      fetchedAt: 1_760_000_999_999,
+    })
+
+    await FeedRefreshService.refreshFeed("fx-foryou")
+
+    const entries = await EntryService.getEntryMany([
+      buildStableXEntryId("fx-foryou", "7701"),
+      buildStableXEntryId("fx-foryou", "7702"),
+      buildStableXEntryId("fx-foryou", "7703"),
+      forYouSplitId,
+      forYouUnreadId,
+    ])
+    const byGuid = new Map(entries.map((entry) => [entry.guid, entry]))
+
+    expect(byGuid.get("x:tweet:7701")).toMatchObject({
+      read: true,
+      insertedAt: 1_760_000_999_001,
+    })
+    expect(byGuid.get("x:tweet:7702")).toMatchObject({
+      read: false,
+      insertedAt: 1_760_000_999_002,
+    })
+    expect(byGuid.get("x:tweet:7703")).toMatchObject({
+      read: false,
+      insertedAt: 1_760_000_999_003,
+    })
+    expect(byGuid.get("x:tweet:8801")).toMatchObject({
+      id: forYouSplitId,
+      title: "Split-read local copy updated",
+      read: true,
+      insertedAt: originalSplitInsertedAt,
+    })
+    expect(byGuid.get("x:tweet:8802")).toMatchObject({
+      id: forYouUnreadId,
+      title: "Existing unread copy updated",
+      read: false,
+      insertedAt: originalUnreadInsertedAt,
+    })
+  })
 })

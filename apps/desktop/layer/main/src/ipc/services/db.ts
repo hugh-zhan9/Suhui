@@ -444,7 +444,7 @@ export class DbService extends IpcService {
   async updateReadStatus(_context: IpcContext, payload: { entryIds: string[]; read: boolean }) {
     await this.waitForDatabase()
     const { entryIds, read } = payload
-    if (!entryIds || entryIds.length === 0) return
+    if (!entryIds || entryIds.length === 0) return []
     debugStartupReadTrace(
       "[startup-read-trace] db.updateReadStatus",
       () => ({
@@ -455,20 +455,24 @@ export class DbService extends IpcService {
       }),
       (message, data) => logger.info(message, data),
     )
-    await entryApplicationService.updateReadStatus(payload)
-    RemoteServerManager.broadcast(
-      "entries.updated",
-      createEntryChangeEventV1({
-        batchId: randomUUID(),
-        reason: "read",
-        source: "desktop",
-        scope: "all",
-        feedIds: [],
-        entryIds,
-        completedAt: Date.now(),
-      }),
-    )
-    console.info(`[DbService] Updated read=${read} for ${entryIds.length} entries`)
+    const expandedEntryIds = await entryApplicationService.updateReadStatus(payload)
+    const affectedEntryIds = Array.isArray(expandedEntryIds) ? expandedEntryIds : entryIds
+    if (affectedEntryIds.length > 0) {
+      RemoteServerManager.broadcast(
+        "entries.updated",
+        createEntryChangeEventV1({
+          batchId: randomUUID(),
+          reason: "read",
+          source: "desktop",
+          scope: "all",
+          feedIds: [],
+          entryIds: affectedEntryIds,
+          completedAt: Date.now(),
+        }),
+      )
+    }
+    console.info(`[DbService] Updated read=${read} for ${affectedEntryIds.length} entries`)
+    return affectedEntryIds
   }
 
   @IpcMethod()
