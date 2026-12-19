@@ -50,6 +50,37 @@ type MediaPropsWithRef<T> = HTMLMediaProps & {
   ref?: React.MutableRefObject<T | null>
 }
 
+const MIN_SILENCE_DETECTION_TIME_SEC = 0.5
+
+export function detectHasAudio(target: HTMLMediaElement): boolean {
+  if (typeof MediaStream !== "undefined" && target.srcObject instanceof MediaStream) {
+    return target.srcObject.getAudioTracks().length > 0
+  }
+
+  if (
+    Array.isArray(target.audioTracks) ||
+    (target.audioTracks && typeof target.audioTracks.length === "number")
+  ) {
+    return target.audioTracks.length > 0
+  }
+
+  if (typeof target.mozHasAudio === "boolean") {
+    return target.mozHasAudio
+  }
+
+  if (typeof target.webkitAudioDecodedByteCount === "number") {
+    if (target.webkitAudioDecodedByteCount > 0) {
+      return true
+    }
+    if (target.paused || target.muted || !(target.currentTime >= MIN_SILENCE_DETECTION_TIME_SEC)) {
+      return true
+    }
+    return false
+  }
+
+  return true
+}
+
 export default function createHTMLMediaHook<T extends HTMLAudioElement | HTMLVideoElement>(
   tag: "audio" | "video",
 ) {
@@ -69,10 +100,10 @@ export default function createHTMLMediaHook<T extends HTMLAudioElement | HTMLVid
       time: 0,
       duration: 0,
       paused: true,
-      muted: false,
+      muted: Boolean(props.muted),
       volume: 1,
       playing: false,
-      hasAudio: false,
+      hasAudio: true,
     })
     const getState = useEventCallback(() => state)
     const ref = useRef<T | null>(null)
@@ -85,8 +116,28 @@ export default function createHTMLMediaHook<T extends HTMLAudioElement | HTMLVid
       }
     }
 
+    const syncHasAudio = (el: HTMLMediaElement) => {
+      const nextHasAudio = detectHasAudio(el)
+      if (nextHasAudio !== getState().hasAudio) {
+        setState({ hasAudio: nextHasAudio })
+      }
+    }
+
     const onPlay = () => setState({ paused: false })
-    const onPlaying = () => setState({ playing: true })
+    const onPlaying = () => {
+      const el = ref.current
+      if (!el) {
+        setState({ playing: true })
+        return
+      }
+      const current = getState()
+      const nextHasAudio = detectHasAudio(el)
+      if (nextHasAudio !== current.hasAudio) {
+        setState({ playing: true, hasAudio: nextHasAudio })
+      } else if (!current.playing) {
+        setState({ playing: true })
+      }
+    }
     const onWaiting = () => setState({ playing: false })
     const onPause = () => setState({ paused: true, playing: false })
     const onVolumeChange = () => {
@@ -94,10 +145,13 @@ export default function createHTMLMediaHook<T extends HTMLAudioElement | HTMLVid
       if (!el) {
         return
       }
-      setState({
-        muted: el.muted,
-        volume: el.volume,
-      })
+      const current = getState()
+      if (el.muted !== current.muted || el.volume !== current.volume) {
+        setState({
+          muted: el.muted,
+          volume: el.volume,
+        })
+      }
     }
     const onDurationChange = () => {
       const el = ref.current
@@ -115,7 +169,13 @@ export default function createHTMLMediaHook<T extends HTMLAudioElement | HTMLVid
       if (!el) {
         return
       }
-      setState({ time: el.currentTime })
+      const current = getState()
+      const nextHasAudio = detectHasAudio(el)
+      if (nextHasAudio !== current.hasAudio) {
+        setState({ time: el.currentTime, hasAudio: nextHasAudio })
+      } else if (el.currentTime !== current.time) {
+        setState({ time: el.currentTime })
+      }
     }
     const onProgress = () => {
       const el = ref.current
@@ -124,17 +184,8 @@ export default function createHTMLMediaHook<T extends HTMLAudioElement | HTMLVid
       }
       setState({ buffered: parseTimeRanges(el.buffered) })
     }
-    const onCanPlay = (e: React.SyntheticEvent<HTMLVideoElement>) => {
-      const target = e.currentTarget
-
-      const hasAudio =
-        target.srcObject instanceof MediaStream
-          ? target.srcObject.getAudioTracks().length > 0
-          : target.webkitAudioDecodedByteCount === undefined
-            ? true
-            : target.webkitAudioDecodedByteCount > 0
-
-      setState({ hasAudio })
+    const onCanPlay = (e: React.SyntheticEvent<T>) => {
+      syncHasAudio(e.currentTarget)
     }
 
     if (element) {
@@ -183,8 +234,12 @@ export default function createHTMLMediaHook<T extends HTMLAudioElement | HTMLVid
         }
 
         if (!lockPlay) {
-          const promise = el.play().catch(noop)
-          const isPromise = typeof promise === "object"
+          const playResult = el.play()
+          const promise =
+            playResult && typeof playResult.catch === "function"
+              ? playResult.catch(noop)
+              : playResult
+          const isPromise = typeof promise === "object" && promise !== null
 
           if (isPromise) {
             lockPlay = true
@@ -228,6 +283,9 @@ export default function createHTMLMediaHook<T extends HTMLAudioElement | HTMLVid
           return
         }
         el.muted = true
+        if (!getState().muted) {
+          setState({ muted: true })
+        }
       },
       unmute: () => {
         const el = ref.current
@@ -235,6 +293,9 @@ export default function createHTMLMediaHook<T extends HTMLAudioElement | HTMLVid
           return
         }
         el.muted = false
+        if (getState().muted) {
+          setState({ muted: false })
+        }
       },
     }))[0]
 
@@ -260,11 +321,20 @@ export default function createHTMLMediaHook<T extends HTMLAudioElement | HTMLVid
         return
       }
 
-      setState({
-        volume: el.volume,
-        muted: el.muted,
-        paused: el.paused,
-      })
+      const current = getState()
+      if (
+        el.volume !== current.volume ||
+        el.muted !== current.muted ||
+        el.paused !== current.paused ||
+        !current.hasAudio
+      ) {
+        setState({
+          volume: el.volume,
+          muted: el.muted,
+          paused: el.paused,
+          hasAudio: true,
+        })
+      }
 
       // Start media, if autoPlay requested.
       if (props.autoPlay && el.paused) {
@@ -277,7 +347,9 @@ export default function createHTMLMediaHook<T extends HTMLAudioElement | HTMLVid
 }
 
 declare global {
-  interface HTMLVideoElement {
+  interface HTMLMediaElement {
+    mozHasAudio?: boolean
+    audioTracks?: { length: number }
     /*
      * @see https://newbedev.com/html5-video-how-to-detect-when-there-is-no-audio-track
      */

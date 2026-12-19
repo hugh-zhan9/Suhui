@@ -1,10 +1,10 @@
+import * as Slider from "@radix-ui/react-slider"
 import { Spring } from "@suhui/components/constants/spring.js"
 import { ActionButton, MotionButtonBase } from "@suhui/components/ui/button/index.js"
 import type { HTMLMediaState } from "@suhui/hooks"
 import { useRefValue, useVideo } from "@suhui/hooks"
 import { nextFrame, stopPropagation } from "@suhui/utils/dom"
 import { clsx, cn } from "@suhui/utils/utils"
-import * as Slider from "@radix-ui/react-slider"
 import { m, useDragControls, useSpring } from "motion/react"
 import type { PropsWithChildren, RefObject } from "react"
 import {
@@ -76,7 +76,7 @@ export const VideoPlayer = ({
     if (!isPlayer) return
     e?.stopPropagation()
 
-    if (state.playing) {
+    if (!state.paused) {
       controls.pause()
       setClickToStatus("pause")
     } else {
@@ -189,11 +189,14 @@ const BizControlOutsideMedia = () => {
 }
 
 const FloatMutedButton = () => {
+  const { t } = useTranslation()
   // eslint-disable-next-line @eslint-react/no-use-context
   const ctx = useContext(VideoPlayerContext)
   const isMuted = ctx.state.muted
   return (
     <MotionButtonBase
+      type="button"
+      aria-label={isMuted ? t("player.unmute") : t("player.mute")}
       className="center absolute right-4 top-4 z-10 size-7 rounded-full bg-black/50 opacity-0 duration-200 group-hover:opacity-100"
       onClick={(e) => {
         e.stopPropagation()
@@ -230,7 +233,7 @@ const ControlBar = memo(() => {
       dragMomentum={false}
       dragConstraints={{ current: document.documentElement }}
       className={cn(
-        "absolute inset-x-2 bottom-2 h-8 rounded-2xl border border-border bg-material-thick backdrop-blur-background",
+        "absolute inset-x-2 bottom-2 z-10 h-8 rounded-2xl border border-border bg-material-thick backdrop-blur-background",
         "flex items-center gap-3 px-3",
         "mx-auto max-w-[80vw]",
       )}
@@ -350,12 +353,29 @@ const VolumeControl = () => {
   const volume = useContextSelector(VideoPlayerContext, (v) => v.state.volume)
   const muted = useContextSelector(VideoPlayerContext, (v) => v.state.muted)
   if (!hasAudio) return null
+  const toggleLabel = muted ? t("player.unmute") : t("player.mute")
   return (
     <ActionIcon
-      label={<VolumeSlider onVolumeChange={controls.volume} volume={volume} />}
+      ariaLabel={toggleLabel}
+      label={
+        <VolumeSlider
+          onVolumeChange={(nextVolume) => {
+            controls.volume(nextVolume)
+            if (nextVolume > 0 && muted) {
+              controls.unmute()
+            } else if (nextVolume === 0 && !muted) {
+              controls.mute()
+            }
+          }}
+          volume={muted ? 0 : volume}
+        />
+      }
       enableHoverableContent
       onClick={() => {
         if (muted) {
+          if (volume === 0) {
+            controls.volume(1)
+          }
           controls.unmute()
         } else {
           controls.mute()
@@ -363,9 +383,9 @@ const VolumeControl = () => {
       }}
     >
       {muted ? (
-        <i className="i-mgc-volume-mute-cute-re" title={t("player.unmute")} />
+        <i className="i-mgc-volume-mute-cute-re" title={toggleLabel} />
       ) : (
-        <i className="i-mgc-volume-cute-re" title={t("player.mute")} />
+        <i className="i-mgc-volume-cute-re" title={toggleLabel} />
       )}
     </ActionIcon>
   )
@@ -431,11 +451,13 @@ const ActionIcon = ({
   children,
   shortcut,
   label,
+  ariaLabel,
   enableHoverableContent,
 }: {
   className?: string
   onClick?: () => void
   label: React.ReactNode
+  ariaLabel?: string
   children?: React.ReactNode
   shortcut?: string
   enableHoverableContent?: boolean
@@ -447,6 +469,7 @@ const ActionIcon = ({
       className={clsx("z-[2] hover:bg-transparent", className)}
       onClick={onClick}
       tooltip={label}
+      {...(ariaLabel ? { "aria-label": ariaLabel } : undefined)}
       shortcut={shortcut}
       enableHoverableContent={enableHoverableContent}
     >

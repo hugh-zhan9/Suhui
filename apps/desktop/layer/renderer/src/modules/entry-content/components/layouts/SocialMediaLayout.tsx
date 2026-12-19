@@ -16,6 +16,7 @@ import { useUISettingKey } from "~/atoms/settings/ui"
 import { ErrorBoundary } from "~/components/common/ErrorBoundary"
 import { ShadowDOM } from "~/components/common/ShadowDOM"
 import { Media } from "~/components/ui/media/Media"
+import { VideoPlayer } from "~/components/ui/media/VideoPlayer"
 import { readableContentMaxWidthClassName } from "~/constants/ui"
 import { locateHighlightRanges } from "~/lib/highlight-range"
 import type { TextSelectionEvent } from "~/lib/simple-text-selection"
@@ -288,12 +289,23 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
         !noMedia &&
         entry.media.map((m) => (
           <div key={m.url} className="mt-4 flex justify-center">
-            <Media
-              src={m.url}
-              type={m.type}
-              previewImageUrl={m.preview_image_url}
-              blurhash={m.blurhash}
-            />
+            {m.type === "video" ? (
+              <VideoPlayer
+                src={m.url}
+                poster={m.preview_image_url}
+                variant="player"
+                autoPlay={false}
+                className="max-h-[75vh] w-full rounded-lg bg-black object-contain"
+              />
+            ) : (
+              <Media
+                src={m.url}
+                type={m.type}
+                previewImageUrl={m.preview_image_url}
+                blurhash={m.blurhash}
+                popper
+              />
+            )}
           </div>
         ))}
 

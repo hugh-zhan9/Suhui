@@ -9,7 +9,12 @@ import { SocialMediaLayout } from "./SocialMediaLayout"
 
 let mockEntry: {
   feedId: string
-  media?: Array<{ url: string; type: "photo" | "video"; preview_image_url?: string }>
+  media?: Array<{
+    url: string
+    type: "photo" | "video"
+    preview_image_url?: string
+    blurhash?: string
+  }>
   url?: string | null
   guid?: string | null
 } | null = null
@@ -33,6 +38,8 @@ const vocabLookupPopoverSpy = vi.fn()
 const toolbarSpy = vi.fn()
 const repliesSpy = vi.fn()
 const accountBannerSpy = vi.fn()
+const mediaSpy = vi.fn()
+const videoPlayerSpy = vi.fn()
 const createHighlightSpy = vi.fn()
 const relocateSpy = vi.fn()
 const refreshAnnotationsSpy = vi.fn()
@@ -103,7 +110,27 @@ vi.mock("~/providers/wrapped-element-provider", () => ({
 }))
 
 vi.mock("~/components/ui/media/Media", () => ({
-  Media: (props: any) => <div data-testid="tweet-media" data-src={props.src} />,
+  Media: (props: any) => {
+    mediaSpy(props)
+    return (
+      <div data-testid="tweet-media" data-src={props.src} data-popper={String(!!props.popper)} />
+    )
+  },
+}))
+
+vi.mock("~/components/ui/media/VideoPlayer", () => ({
+  VideoPlayer: (props: any) => {
+    videoPlayerSpy(props)
+    return (
+      <div
+        data-testid="tweet-video-player"
+        data-src={props.src}
+        data-poster={props.poster}
+        data-variant={props.variant}
+        data-autoplay={String(props.autoPlay)}
+      />
+    )
+  },
 }))
 
 vi.mock("../../hooks/useEntryAnnotations", () => ({
@@ -427,5 +454,63 @@ describe("SocialMediaLayout", () => {
     const onClose = vocabLookupPopoverSpy.mock.calls.at(-1)?.[0]?.onClose
     await act(async () => onClose())
     expect(container.querySelector('[data-testid="vocab-lookup-popover"]')).toBeNull()
+  })
+
+  it("renders interactive sound-enabled VideoPlayer for video media and popper Media for photo media", async () => {
+    mockEntry = {
+      feedId: "feed-x-1",
+      url: "https://x.com/karpathy/status/1800000002",
+      guid: "x:tweet:1800000002",
+      media: [
+        {
+          url: "https://video.twimg.com/ext_tw_video/12345/pu/vid/1280x720/clip.mp4",
+          type: "video",
+          preview_image_url: "https://pbs.twimg.com/ext_tw_video_thumb/12345/pu/img/poster.jpg",
+        },
+        {
+          url: "https://pbs.twimg.com/media/photo1.jpg",
+          type: "photo",
+          preview_image_url: "https://pbs.twimg.com/media/photo1_small.jpg",
+          blurhash: "LKO2?U%2Tw=w",
+        },
+      ],
+    }
+
+    await act(async () => root.render(<SocialMediaLayout entryId="entry-x-2" />))
+
+    // Video renders VideoPlayer with variant="player", autoPlay={false}, poster, and sizing classes
+    expect(container.querySelector('[data-testid="tweet-video-player"]')).not.toBeNull()
+    expect(videoPlayerSpy).toHaveBeenCalledTimes(1)
+    expect(videoPlayerSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        src: "https://video.twimg.com/ext_tw_video/12345/pu/vid/1280x720/clip.mp4",
+        poster: "https://pbs.twimg.com/ext_tw_video_thumb/12345/pu/img/poster.jpg",
+        variant: "player",
+        autoPlay: false,
+        className: "max-h-[75vh] w-full rounded-lg bg-black object-contain",
+      }),
+    )
+
+    // Photo renders Media with popper enabled for framed lightbox preview
+    expect(container.querySelector('[data-testid="tweet-media"]')).not.toBeNull()
+    expect(mediaSpy).toHaveBeenCalledTimes(1)
+    expect(mediaSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        src: "https://pbs.twimg.com/media/photo1.jpg",
+        type: "photo",
+        previewImageUrl: "https://pbs.twimg.com/media/photo1_small.jpg",
+        blurhash: "LKO2?U%2Tw=w",
+        popper: true,
+      }),
+    )
+
+    // noMedia suppresses both video player and photo media
+    mediaSpy.mockClear()
+    videoPlayerSpy.mockClear()
+    await act(async () => root.render(<SocialMediaLayout entryId="entry-x-2" noMedia />))
+    expect(container.querySelector('[data-testid="tweet-video-player"]')).toBeNull()
+    expect(container.querySelector('[data-testid="tweet-media"]')).toBeNull()
+    expect(videoPlayerSpy).not.toHaveBeenCalled()
+    expect(mediaSpy).not.toHaveBeenCalled()
   })
 })
