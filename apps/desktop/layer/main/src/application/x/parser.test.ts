@@ -1,0 +1,779 @@
+import { describe, expect, it } from "vitest"
+
+import { articleText } from "~/application/annotations/anchor"
+
+import {
+  extractUserProfileFromResponse,
+  mergeSelfThreads,
+  normalizeTweetResult,
+  parseTimelineResponse,
+  parseTweetDetailResponse,
+  parseUserListsResponse,
+} from "./parser"
+
+function makeUser(overrides: {
+  id: string
+  handle: string
+  name: string
+  avatar?: string
+  useCoreShape?: boolean
+}) {
+  if (overrides.useCoreShape) {
+    return {
+      __typename: "User",
+      rest_id: overrides.id,
+      core: {
+        screen_name: overrides.handle,
+        name: overrides.name,
+      },
+      avatar: {
+        image_url:
+          overrides.avatar ?? `https://pbs.twimg.com/profile_images/${overrides.id}/avatar.jpg`,
+      },
+      legacy: {
+        description: `Bio for ${overrides.name}`,
+        followers_count: 1200,
+        friends_count: 150,
+      },
+    }
+  }
+  return {
+    __typename: "User",
+    rest_id: overrides.id,
+    is_blue_verified: true,
+    legacy: {
+      screen_name: overrides.handle,
+      name: overrides.name,
+      profile_image_url_https:
+        overrides.avatar ?? `https://pbs.twimg.com/profile_images/${overrides.id}/avatar.jpg`,
+      description: `Bio for ${overrides.name}`,
+      followers_count: 5000,
+      friends_count: 200,
+    },
+  }
+}
+
+function makeTweet(opts: {
+  id: string
+  conversationId?: string
+  inReplyToStatusId?: string
+  inReplyToUserId?: string
+  user: ReturnType<typeof makeUser>
+  fullText: string
+  createdAt?: string
+  lang?: string
+  noteTweet?: {
+    text: string
+    urls?: Array<{ url: string; expanded_url: string; display_url: string }>
+    hashtags?: Array<{ text: string }>
+    richtextTags?: Array<{ from_index: number; to_index: number; richtext_types: string[] }>
+  }
+  urls?: Array<{ url: string; expanded_url: string; display_url: string }>
+  hashtags?: Array<{ text: string }>
+  mentions?: Array<{ screen_name: string }>
+  media?: unknown[]
+  quotedTweet?: unknown
+  quotedPermalinkUrl?: string
+  retweetedTweet?: unknown
+  card?: unknown
+  favoriteCount?: number
+  retweetCount?: number
+  replyCount?: number
+  quoteCount?: number
+  viewsCount?: string
+  wrapWithVisibilityResults?: boolean
+}) {
+  const tweet: Record<string, unknown> = {
+    __typename: "Tweet",
+    rest_id: opts.id,
+    core: {
+      user_results: {
+        result: opts.user,
+      },
+    },
+    legacy: {
+      id_str: opts.id,
+      conversation_id_str: opts.conversationId ?? opts.id,
+      in_reply_to_status_id_str: opts.inReplyToStatusId,
+      in_reply_to_user_id_str: opts.inReplyToUserId,
+      created_at: opts.createdAt ?? "Fri Dec 18 14:30:00 +0000 2026",
+      full_text: opts.fullText,
+      lang: opts.lang ?? "en",
+      favorite_count: opts.favoriteCount ?? 10,
+      retweet_count: opts.retweetCount ?? 2,
+      reply_count: opts.replyCount ?? 1,
+      quote_count: opts.quoteCount ?? 0,
+      entities: {
+        urls: opts.urls ?? [],
+        hashtags: opts.hashtags ?? [],
+        user_mentions: opts.mentions ?? [],
+        media: opts.media ? opts.media.slice(0, 1) : [],
+      },
+      ...(opts.media ? { extended_entities: { media: opts.media } } : {}),
+      ...(opts.quotedPermalinkUrl
+        ? { quoted_status_permalink: { url: opts.quotedPermalinkUrl } }
+        : {}),
+      ...(opts.retweetedTweet ? { retweeted_status_result: { result: opts.retweetedTweet } } : {}),
+    },
+    ...(opts.viewsCount ? { views: { count: opts.viewsCount } } : {}),
+    ...(opts.quotedTweet ? { quoted_status_result: { result: opts.quotedTweet } } : {}),
+    ...(opts.card ? { card: opts.card } : {}),
+    ...(opts.noteTweet
+      ? {
+          note_tweet: {
+            is_expandable: true,
+            note_tweet_results: {
+              result: {
+                text: opts.noteTweet.text,
+                entity_set: {
+                  urls: opts.noteTweet.urls ?? [],
+                  hashtags: opts.noteTweet.hashtags ?? [],
+                  user_mentions: [],
+                },
+                ...(opts.noteTweet.richtextTags
+                  ? { richtext: { richtext_tags: opts.noteTweet.richtextTags } }
+                  : {}),
+              },
+            },
+          },
+        }
+      : {}),
+  }
+
+  if (opts.wrapWithVisibilityResults) {
+    return {
+      __typename: "TweetWithVisibilityResults",
+      tweet,
+    }
+  }
+  return tweet
+}
+
+describe("X GraphQL response parser", () => {
+  const alice = makeUser({ id: "u_alice", handle: "alice_dev", name: "Alice Chen" })
+  const bob = makeUser({ id: "u_bob", handle: "bob_ml", name: "Bob Lin", useCoreShape: true })
+  const promoUser = makeUser({ id: "u_ad", handle: "promoted_brand", name: "Ad Corp" })
+
+  it("strips promoted/ad entries across standalone items and conversation modules", () => {
+    const organic = makeTweet({
+      id: "10001",
+      user: alice,
+      fullText: "Real engineering post about SQLite WAL checkpoints &amp; caching.",
+    })
+    const adByEntryId = makeTweet({
+      id: "90001",
+      user: promoUser,
+      fullText: "Buy our cloud widget today!",
+    })
+    const adByMetadata = makeTweet({
+      id: "90002",
+      user: promoUser,
+      fullText: "Sponsored AI tool!",
+    })
+    const adInModule = makeTweet({
+      id: "90003",
+      user: promoUser,
+      fullText: "Sponsored inside module",
+    })
+
+    const payload = {
+      data: {
+        home: {
+          home_timeline_urt: {
+            instructions: [
+              {
+                type: "TimelineAddEntries",
+                entries: [
+                  {
+                    entryId: "cursor-top-1",
+                    content: {
+                      entryType: "TimelineTimelineCursor",
+                      cursorType: "Top",
+                      value: "TOP_CURSOR_ABC",
+                    },
+                  },
+                  {
+                    entryId: "promoted-tweet-90001",
+                    content: {
+                      entryType: "TimelineTimelineItem",
+                      itemContent: {
+                        tweet_results: { result: adByEntryId },
+                      },
+                    },
+                  },
+                  {
+                    entryId: "tweet-10001",
+                    content: {
+                      entryType: "TimelineTimelineItem",
+                      itemContent: {
+                        tweet_results: { result: organic },
+                      },
+                    },
+                  },
+                  {
+                    entryId: "tweet-90002",
+                    content: {
+                      entryType: "TimelineTimelineItem",
+                      itemContent: {
+                        promotedMetadata: { impressionId: "imp_123" },
+                        tweet_results: { result: adByMetadata },
+                      },
+                    },
+                  },
+                  {
+                    entryId: "home-conversation-mod-1",
+                    content: {
+                      entryType: "TimelineTimelineModule",
+                      items: [
+                        {
+                          entryId: "home-conversation-mod-1-promoted-90003",
+                          item: {
+                            itemContent: {
+                              promotedMetadata: { impressionId: "imp_456" },
+                              tweet_results: { result: adInModule },
+                            },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                  {
+                    entryId: "cursor-bottom-1",
+                    content: {
+                      entryType: "TimelineTimelineCursor",
+                      cursorType: "Bottom",
+                      value: "BOTTOM_CURSOR_XYZ",
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+    }
+
+    const page = parseTimelineResponse(payload, 1_760_000_000_000)
+    expect(page.filteredPromotedCount).toBe(3)
+    expect(page.entries).toHaveLength(1)
+    expect(page.entries[0]!.id).toBe("10001")
+    expect(page.entries[0]!.description).toContain("SQLite WAL checkpoints & caching.")
+    expect(page.entries[0]!.contentHtml).toContain("checkpoints &amp; caching.")
+    expect(page.cursors).toEqual({
+      top: "TOP_CURSOR_ABC",
+      bottom: "BOTTOM_CURSOR_XYZ",
+    })
+  })
+
+  it("extracts full note_tweet long posts with entities and rich text formatting", () => {
+    const longText =
+      "Deep dive into local-first readers:\n\n1. Zero cloud lock-in with SQLite.\n2. Read the spec at https://t.co/spec123 #LocalFirst"
+    const tweet = makeTweet({
+      id: "20001",
+      user: alice,
+      fullText: "Deep dive into local-first readers: 1. Zero cloud...",
+      noteTweet: {
+        text: longText,
+        urls: [
+          {
+            url: "https://t.co/spec123",
+            expanded_url: "https://suhui.dev/docs/local-first",
+            display_url: "suhui.dev/docs/local-first",
+          },
+        ],
+        hashtags: [{ text: "LocalFirst" }],
+        richtextTags: [{ from_index: 0, to_index: 9, richtext_types: ["Bold"] }],
+      },
+    })
+
+    const normalized = normalizeTweetResult(tweet)!
+    expect(normalized.isLongTweet).toBe(true)
+    expect(normalized.text).toContain("Zero cloud lock-in with SQLite.")
+    expect(normalized.text).toContain("https://suhui.dev/docs/local-first")
+    expect(normalized.text).not.toContain("https://t.co/spec123")
+    expect(normalized.hashtags).toEqual(["LocalFirst"])
+    expect(normalized.html).toContain("<strong>Deep dive</strong>")
+    expect(normalized.html).toContain('href="https://suhui.dev/docs/local-first"')
+    expect(normalized.html).toContain(">suhui.dev/docs/local-first</a>")
+    expect(normalized.html).toContain('href="https://x.com/hashtag/LocalFirst"')
+  })
+
+  it("extracts photos, highest-bitrate MP4 videos, and animated GIFs matching Suhui EntryModel media", () => {
+    const tweet = makeTweet({
+      id: "30001",
+      user: bob,
+      fullText: "Demo clip + screenshot https://t.co/media999",
+      media: [
+        {
+          type: "photo",
+          url: "https://t.co/media999",
+          media_url_https: "https://pbs.twimg.com/media/photo1.jpg",
+          original_info: { width: 1600, height: 900 },
+          ext_alt_text: "Architecture diagram",
+        },
+        {
+          type: "video",
+          url: "https://t.co/media999",
+          media_url_https: "https://pbs.twimg.com/ext_tw_video_thumb/poster.jpg",
+          original_info: { width: 1280, height: 720 },
+          video_info: {
+            duration_millis: 15400,
+            variants: [
+              {
+                content_type: "application/x-mpegURL",
+                url: "https://video.twimg.com/ext_tw_video/1/pl/master.m3u8",
+              },
+              {
+                bitrate: 432000,
+                content_type: "video/mp4",
+                url: "https://video.twimg.com/ext_tw_video/1/vid/480x270/low.mp4",
+              },
+              {
+                bitrate: 2176000,
+                content_type: "video/mp4",
+                url: "https://video.twimg.com/ext_tw_video/1/vid/1280x720/high.mp4",
+              },
+            ],
+          },
+        },
+        {
+          type: "animated_gif",
+          url: "https://t.co/media999",
+          media_url_https: "https://pbs.twimg.com/tweet_video_thumb/gif.jpg",
+          original_info: { width: 498, height: 280 },
+          video_info: {
+            variants: [
+              {
+                bitrate: 0,
+                content_type: "video/mp4",
+                url: "https://video.twimg.com/tweet_video/loop.mp4",
+              },
+            ],
+          },
+        },
+      ],
+    })
+
+    const normalized = normalizeTweetResult(tweet)!
+    expect(normalized.text).toBe("Demo clip + screenshot")
+    expect(normalized.media).toEqual([
+      {
+        type: "photo",
+        url: "https://pbs.twimg.com/media/photo1.jpg",
+        width: 1600,
+        height: 900,
+        mediaKind: "photo",
+        altText: "Architecture diagram",
+      },
+      {
+        type: "video",
+        url: "https://video.twimg.com/ext_tw_video/1/vid/1280x720/high.mp4",
+        preview_image_url: "https://pbs.twimg.com/ext_tw_video_thumb/poster.jpg",
+        width: 1280,
+        height: 720,
+        mediaKind: "video",
+        altText: undefined,
+        durationMs: 15400,
+      },
+      {
+        type: "video",
+        url: "https://video.twimg.com/tweet_video/loop.mp4",
+        preview_image_url: "https://pbs.twimg.com/tweet_video_thumb/gif.jpg",
+        width: 498,
+        height: 280,
+        mediaKind: "animated_gif",
+        altText: undefined,
+        durationMs: undefined,
+      },
+    ])
+
+    const [entry] = mergeSelfThreads([normalized])
+    // EntryModel media stays strictly aligned with Suhui MediaModel keys.
+    expect(entry!.media).toEqual([
+      {
+        type: "photo",
+        url: "https://pbs.twimg.com/media/photo1.jpg",
+        width: 1600,
+        height: 900,
+      },
+      {
+        type: "video",
+        url: "https://video.twimg.com/ext_tw_video/1/vid/1280x720/high.mp4",
+        preview_image_url: "https://pbs.twimg.com/ext_tw_video_thumb/poster.jpg",
+        width: 1280,
+        height: 720,
+      },
+      {
+        type: "video",
+        url: "https://video.twimg.com/tweet_video/loop.mp4",
+        preview_image_url: "https://pbs.twimg.com/tweet_video_thumb/gif.jpg",
+        width: 498,
+        height: 280,
+      },
+    ])
+  })
+
+  it("extracts retweet metadata, embedded quote tweets, and link summary cards safely", () => {
+    const quoted = makeTweet({
+      id: "40000",
+      user: bob,
+      fullText: "Original insight with <script>alert(1)</script> safely escaped.",
+      wrapWithVisibilityResults: true,
+    })
+
+    const originalWithQuote = makeTweet({
+      id: "40001",
+      user: alice,
+      fullText: "Great take by @bob_ml! https://t.co/quote40000",
+      urls: [
+        {
+          url: "https://t.co/quote40000",
+          expanded_url: "https://x.com/bob_ml/status/40000",
+          display_url: "x.com/bob_ml/status/…",
+        },
+      ],
+      quotedTweet: quoted,
+      quotedPermalinkUrl: "https://t.co/quote40000",
+      card: {
+        legacy: {
+          binding_values: [
+            { key: "title", value: { string_value: "Designing Local-First Apps" } },
+            { key: "description", value: { string_value: "Practical SQLite patterns" } },
+            { key: "vanity_url", value: { string_value: "suhui.dev" } },
+            { key: "card_url", value: { string_value: "https://suhui.dev/blog/sqlite" } },
+          ],
+        },
+      },
+    })
+
+    const retweetWrapper = makeTweet({
+      id: "40002",
+      user: bob,
+      fullText: "RT @alice_dev: Great take...",
+      retweetedTweet: originalWithQuote,
+    })
+
+    const normalized = normalizeTweetResult(retweetWrapper)!
+    expect(normalized.id).toBe("40001")
+    expect(normalized.author.handle).toBe("alice_dev")
+    expect(normalized.retweetedBy?.handle).toBe("bob_ml")
+    expect(normalized.text).toBe("Great take by @bob_ml!")
+    expect(normalized.quotedTweet?.id).toBe("40000")
+    expect(normalized.card).toMatchObject({
+      title: "Designing Local-First Apps",
+      domain: "suhui.dev",
+      url: "https://suhui.dev/blog/sqlite",
+    })
+
+    const [entry] = mergeSelfThreads([normalized])
+    expect(entry!.contentHtml).toContain('class="x-retweet-banner"')
+    expect(entry!.contentHtml).toContain("Retweeted by Bob Lin (@bob_ml)")
+    expect(entry!.contentHtml).toContain('class="x-quote-tweet"')
+    expect(entry!.contentHtml).toContain("&lt;script&gt;alert(1)&lt;/script&gt;")
+    expect(entry!.contentHtml).not.toContain("<script>")
+    expect(entry!.contentHtml).toContain('class="x-link-card"')
+    expect(entry!.authorUrl).toBe("https://x.com/alice_dev")
+  })
+
+  it("merges author self-threads into multi-part HTML without merging replies to other authors or retweets", () => {
+    const part1 = normalizeTweetResult(
+      makeTweet({
+        id: "50001",
+        conversationId: "50001",
+        user: alice,
+        fullText: "1/ Here is how we built zero-Electron X fetching.",
+        createdAt: "Fri Dec 18 10:00:00 +0000 2026",
+        media: [
+          {
+            type: "photo",
+            url: "https://t.co/p1",
+            media_url_https: "https://pbs.twimg.com/media/part1.jpg",
+          },
+        ],
+      }),
+    )!
+    const part2 = normalizeTweetResult(
+      makeTweet({
+        id: "50002",
+        conversationId: "50001",
+        inReplyToStatusId: "50001",
+        inReplyToUserId: "u_alice",
+        user: alice,
+        fullText: "2/ Credentials are encrypted with AES-256-GCM.",
+        createdAt: "Fri Dec 18 10:01:00 +0000 2026",
+      }),
+    )!
+    const part3 = normalizeTweetResult(
+      makeTweet({
+        id: "50003",
+        conversationId: "50001",
+        inReplyToStatusId: "50002",
+        inReplyToUserId: "u_alice",
+        user: alice,
+        fullText: "3/ Polling is strictly read-only and throttled.",
+        createdAt: "Fri Dec 18 10:02:00 +0000 2026",
+        media: [
+          {
+            type: "photo",
+            url: "https://t.co/p3",
+            media_url_https: "https://pbs.twimg.com/media/part3.jpg",
+          },
+        ],
+      }),
+    )!
+
+    // Alice replying to Bob in the same conversation must NOT merge into Alice's self-thread.
+    const aliceReplyToBob = normalizeTweetResult(
+      makeTweet({
+        id: "50010",
+        conversationId: "50001",
+        inReplyToStatusId: "50009",
+        inReplyToUserId: "u_bob",
+        user: alice,
+        fullText: "@bob_ml Thanks for the question!",
+        createdAt: "Fri Dec 18 10:15:00 +0000 2026",
+      }),
+    )!
+
+    // Bob's reply in the same conversation must stay separate too.
+    const bobReply = normalizeTweetResult(
+      makeTweet({
+        id: "50009",
+        conversationId: "50001",
+        inReplyToStatusId: "50003",
+        inReplyToUserId: "u_alice",
+        user: bob,
+        fullText: "Nice architecture!",
+        createdAt: "Fri Dec 18 10:10:00 +0000 2026",
+      }),
+    )!
+
+    // Feed arrives in reverse chronological order (typical for UserTweets / HomeLatestTimeline).
+    const entries = mergeSelfThreads([aliceReplyToBob, bobReply, part3, part2, part1])
+    expect(entries).toHaveLength(3)
+
+    const thread = entries.find((item) => item.id === "50001")!
+    expect(thread.isThread).toBe(true)
+    expect(thread.partCount).toBe(3)
+    expect(thread.threadTweetIds).toEqual(["50001", "50002", "50003"])
+    expect(thread.media.map((m) => m.url)).toEqual([
+      "https://pbs.twimg.com/media/part1.jpg",
+      "https://pbs.twimg.com/media/part3.jpg",
+    ])
+    expect(thread.contentHtml).toContain('class="x-tweet x-thread"')
+    expect(thread.contentHtml).toContain('data-x-part-index="1"')
+    expect(thread.contentHtml).toContain('data-x-part-index="2"')
+    expect(thread.contentHtml).toContain('data-x-part-index="3"')
+    expect(thread.contentHtml.match(/<hr class="x-thread-separator" \/>/g)).toHaveLength(2)
+
+    // Verify clean HighlightAnchor plain-text projection compatibility.
+    expect(articleText(thread.contentHtml)).toBe(
+      "1/ Here is how we built zero-Electron X fetching. 2/ Credentials are encrypted with AES-256-GCM. 3/ Polling is strictly read-only and throttled.",
+    )
+  })
+
+  it("extracts focal tweet self-thread and structured top replies from TweetDetail responses", () => {
+    const focal1 = makeTweet({
+      id: "60001",
+      conversationId: "60001",
+      user: alice,
+      fullText: "Launching our new reader engine today!",
+      createdAt: "Fri Dec 18 12:00:00 +0000 2026",
+      favoriteCount: 500,
+    })
+    const focal2 = makeTweet({
+      id: "60002",
+      conversationId: "60001",
+      inReplyToStatusId: "60001",
+      inReplyToUserId: "u_alice",
+      user: alice,
+      fullText: "Open source repo link in the thread.",
+      createdAt: "Fri Dec 18 12:01:00 +0000 2026",
+    })
+    const topReply = makeTweet({
+      id: "60010",
+      conversationId: "60001",
+      inReplyToStatusId: "60001",
+      inReplyToUserId: "u_alice",
+      user: bob,
+      fullText: "Congrats! Does it work headless on Linux servers?",
+      createdAt: "Fri Dec 18 12:05:00 +0000 2026",
+      favoriteCount: 84,
+      replyCount: 3,
+      retweetCount: 5,
+    })
+    const promotedReply = makeTweet({
+      id: "60099",
+      conversationId: "60001",
+      user: promoUser,
+      fullText: "Sponsored reply ad",
+    })
+
+    const detailPayload = {
+      data: {
+        threaded_conversation_with_injections_v2: {
+          instructions: [
+            {
+              type: "TimelineAddEntries",
+              entries: [
+                {
+                  entryId: "tweet-60001",
+                  content: {
+                    entryType: "TimelineTimelineItem",
+                    itemContent: {
+                      tweet_results: { result: focal1 },
+                    },
+                  },
+                },
+                {
+                  entryId: "conversationthread-60002",
+                  content: {
+                    entryType: "TimelineTimelineModule",
+                    items: [
+                      {
+                        entryId: "conversationthread-60002-tweet-60002",
+                        item: {
+                          itemContent: {
+                            tweet_results: { result: focal2 },
+                          },
+                        },
+                      },
+                    ],
+                  },
+                },
+                {
+                  entryId: "conversationthread-60010",
+                  content: {
+                    entryType: "TimelineTimelineModule",
+                    items: [
+                      {
+                        entryId: "conversationthread-60010-tweet-60010",
+                        item: {
+                          itemContent: {
+                            tweet_results: { result: topReply },
+                          },
+                        },
+                      },
+                      {
+                        entryId: "conversationthread-60010-promoted-60099",
+                        item: {
+                          itemContent: {
+                            promotedMetadata: { impressionId: "ad_reply_1" },
+                            tweet_results: { result: promotedReply },
+                          },
+                        },
+                      },
+                    ],
+                  },
+                },
+                {
+                  entryId: "cursor-bottom-replies",
+                  content: {
+                    entryType: "TimelineTimelineCursor",
+                    cursorType: "Bottom",
+                    value: "REPLIES_NEXT_CURSOR",
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      },
+    }
+
+    const detail = parseTweetDetailResponse(detailPayload, {
+      focalTweetId: "60001",
+      fetchedAt: 1_760_000_500_000,
+    })
+
+    expect(detail.filteredPromotedCount).toBe(1)
+    expect(detail.focalTweet?.isThread).toBe(true)
+    expect(detail.focalTweet?.threadTweetIds).toEqual(["60001", "60002"])
+    expect(detail.replies).toHaveLength(1)
+    expect(detail.replies[0]).toMatchObject({
+      id: "60010",
+      parentId: "60001",
+      authorName: "Bob Lin",
+      authorHandle: "bob_ml",
+      likeCount: 84,
+      replyCount: 3,
+      retweetCount: 5,
+    })
+    expect(detail.replies[0]!.contentHtml).toContain("headless on Linux servers?")
+    expect(detail.bottomCursor).toBe("REPLIES_NEXT_CURSOR")
+  })
+
+  it("parses user lists and user profile responses and uses 0 for missing timestamps", () => {
+    const listsPayload = {
+      data: {
+        viewer: {
+          list_management_timeline: {
+            timeline: {
+              instructions: [
+                {
+                  type: "TimelineAddEntries",
+                  entries: [
+                    {
+                      entryId: "list-module-1",
+                      content: {
+                        items: [
+                          {
+                            item: {
+                              itemContent: {
+                                list: {
+                                  id_str: "123456789",
+                                  name: "AI Researchers",
+                                  description: "Core ML papers & discussion",
+                                  member_count: 48,
+                                  subscriber_count: 120,
+                                  mode: "Private",
+                                  user_results: { result: alice },
+                                },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      },
+    }
+
+    const lists = parseUserListsResponse(listsPayload)
+    expect(lists).toEqual([
+      {
+        id: "123456789",
+        name: "AI Researchers",
+        description: "Core ML papers & discussion",
+        memberCount: 48,
+        subscriberCount: 120,
+        isPrivate: true,
+        ownerHandle: "alice_dev",
+        ownerName: "Alice Chen",
+        bannerUrl: null,
+        sourceUrl: "x://list/123456789",
+        webUrl: "https://x.com/i/lists/123456789",
+      },
+    ])
+
+    const profile = extractUserProfileFromResponse({
+      data: { user: { result: bob } },
+    })
+    expect(profile).toMatchObject({
+      id: "u_bob",
+      handle: "bob_ml",
+      name: "Bob Lin",
+    })
+
+    // Missing/invalid timestamp must resolve to 0 (never Date.now()).
+    const undated = normalizeTweetResult(
+      makeTweet({ id: "70001", user: alice, fullText: "Undated", createdAt: "" }),
+    )!
+    expect(undated.publishedAt).toBe(0)
+  })
+})
