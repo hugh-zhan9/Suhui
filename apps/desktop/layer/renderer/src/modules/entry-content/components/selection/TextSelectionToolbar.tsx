@@ -34,6 +34,7 @@ type TextSelectionToolbarProps = {
   onHighlight?: (selection: TextSelectionEvent) => Promise<void> | void
   onTranslate?: (selection: TextSelectionEvent) => Promise<string>
   onCorrectTranslation?: (selection: TextSelectionEvent) => void
+  onLookupVocab?: (selection: TextSelectionEvent) => void
   entryId?: string
 }
 
@@ -51,6 +52,7 @@ export function TextSelectionToolbar({
   onHighlight,
   onTranslate,
   onCorrectTranslation,
+  onLookupVocab,
   entryId,
 }: TextSelectionToolbarProps) {
   const { t } = useTranslation()
@@ -98,6 +100,9 @@ export function TextSelectionToolbar({
     }
   }, [selection, onRequestClose])
 
+  const hasVocabLookup = Boolean(onLookupVocab)
+  const hasCorrectTranslation = Boolean(onCorrectTranslation)
+
   useLayoutEffect(() => {
     if (!selection || !toolbarRef.current) return
     const rect = toolbarRef.current.getBoundingClientRect()
@@ -105,7 +110,7 @@ export function TextSelectionToolbar({
       width: rect.width || DEFAULT_DIMENSIONS.width,
       height: rect.height || DEFAULT_DIMENSIONS.height,
     })
-  }, [selection, copied])
+  }, [selection, copied, hasVocabLookup, hasCorrectTranslation])
 
   useEffect(() => {
     if (!copied) return
@@ -224,6 +229,13 @@ export function TextSelectionToolbar({
               iconClassName="i-mgc-share-forward-cute-re"
               label={t("entry_content.selection_toolbar.share")}
               onClick={handleShare}
+            />
+          ) : null}
+          {onLookupVocab && selection.selectedText.trim() ? (
+            <ToolbarButton
+              iconClassName="i-mgc-book-6-cute-re"
+              label="查词"
+              onClick={() => onLookupVocab(selection)}
             />
           ) : null}
           {onHighlight ? (

@@ -15,6 +15,9 @@ struct SettingsView: View {
     @State private var addingAlternate = false
     @State private var selectingEndpoint: URL?
     @State private var endpointError: String?
+    @State private var showingXLogin = false
+    @State private var confirmingXDisconnect = false
+    @State private var confirmingDictionaryRemove = false
 
     var body: some View {
         @Bindable var preferences = state.preferences
@@ -185,6 +188,8 @@ struct SettingsView: View {
                     }
                 }
                 .listRowBackground(p.card)
+                xAccountSection(palette: p)
+                vocabAndDictionarySection(preferences: $preferences, palette: p)
                 if let capabilities = state.capabilities {
                     Section("服务器能力") {
                         LabeledContent("托管", value: capabilities.desktopHosted ? "桌面端" : "独立服务器")
@@ -206,9 +211,32 @@ struct SettingsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
             .sheet(isPresented: $showingAppearance) { ReaderAppearanceSheet(preferences: preferences) }
+            .sheet(isPresented: $showingXLogin) { XLoginSheet() }
             .task {
                 do { try await state.refreshCacheStats() }
                 catch { self.error = AppState.message(for: error) }
+                await state.refreshDictionaryPacks()
+                await state.refreshXStatus(silent: true)
+            }
+            .confirmationDialog("断开 X 账号", isPresented: $confirmingXDisconnect, titleVisibility: .visible) {
+                Button("断开连接", role: .destructive) {
+                    Task {
+                        do { try await state.disconnectXSession() }
+                        catch { self.error = AppState.message(for: error) }
+                    }
+                }
+            } message: {
+                Text("断开后将停止同步新的 X 推文，已归档的本地推文会保留。")
+            }
+            .confirmationDialog("移除离线词库", isPresented: $confirmingDictionaryRemove, titleVisibility: .visible) {
+                Button("移除英语离线词库", role: .destructive) {
+                    Task {
+                        do { try await state.removeDictionaryPack(lang: "en") }
+                        catch { self.error = AppState.message(for: error) }
+                    }
+                }
+            } message: {
+                Text("移除本地 SQLite 词典文件以释放存储空间，词句本中已保存的词条不受影响。")
             }
             .confirmationDialog("清理离线缓存", isPresented: $confirmingCacheClear, titleVisibility: .visible) {
                 Button("清理缓存", role: .destructive) {
@@ -287,6 +315,145 @@ struct SettingsView: View {
             } catch { state.report(error) }
         }
     }
+
+    @ViewBuilder
+    private func xAccountSection(palette p: AppPalette) -> some View {
+        let status = state.xAccountStatus
+        let connState = status?.state ?? .disconnected
+        Section {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(status?.userHandle.map { "@\($0)" } ?? (status?.connected == true ? "已登录 X 账号" : "未登录 X 账号"))
+                        .font(.body)
+                    if let name = status?.userName?.subscriptionField {
+                        Text(name).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                if state.isLoadingXStatus {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Text(connState.displayLabel)
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .foregroundStyle(connState.badgeColor)
+                        .background(connState.badgeColor.opacity(0.14), in: .capsule)
+                }
+            }
+            if connState.needsReauth {
+                Text("X 登录态已失效或需验证，请重新登录。")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+            NavigationLink("管理 X 订阅源与 Lists") {
+                XSourcesManagementView()
+            }
+            Button(status?.connected == true ? "重新登录 X / 粘贴 Cookie" : "登录 X 账号", systemImage: "person.badge.key") {
+                showingXLogin = true
+            }
+            .disabled(!state.canUseServer)
+            if status?.connected == true {
+                Button("断开 X 账号", role: .destructive) {
+                    confirmingXDisconnect = true
+                }
+                .disabled(!state.canUseServer)
+            }
+        } header: {
+            Text("X（Twitter）只读客户端")
+        } footer: {
+            Text("支持订阅 Following、For You、Bookmarks、X Lists 与 @博主，阅读推文时可按需展开热门回复。")
+        }
+        .listRowBackground(p.card)
+    }
+
+    @ViewBuilder
+    private func vocabAndDictionarySection(preferences: Bindable<ReaderPreferences>, palette p: AppPalette) -> some View {
+        let enPack = state.dictionaryPacks.first(where: { $0.lang == "en" })
+        let isDownloading = state.dictionaryDownloadingLangs.contains("en")
+        let progress = state.dictionaryDownloadProgress["en"] ?? enPack?.downloadProgress ?? 0
+        Section {
+            Toggle("精读与词句本", isOn: preferences.vocabEnabled)
+                .onChange(of: state.preferences.vocabEnabled) { _, enabled in
+                    if enabled {
+                        Task { await state.reloadVocabState() }
+                    }
+                }
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("英语离线词库（ECDICT）")
+                            .font(.subheadline.weight(.medium))
+                        if enPack?.installed == true {
+                            let countText = enPack?.entryCount.map { "\($0.formatted()) 词条" } ?? "已就绪"
+                            let sizeText = enPack?.fileSizeBytes.map {
+                                ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)
+                            } ?? ""
+                            Text([countText, sizeText].filter { !$0.isEmpty }.joined(separator: " · "))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else if isDownloading {
+                            Text(progress < 0.8 ? "正在下载词库（\(Int((progress * 100).rounded()))%）…" : "正在构建离线 SQLite 索引…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("MIT 开源词库 · 约 18 MB · 支持 0ms 离线查词与词形还原")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    if enPack?.installed == true && !isDownloading {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                    }
+                }
+                if isDownloading {
+                    ProgressView(value: min(1.0, max(0.0, progress)))
+                        .tint(p.accent)
+                    Button("取消下载", role: .cancel) {
+                        state.cancelDictionaryDownload(lang: "en")
+                    }
+                    .font(.caption)
+                } else if enPack?.installed == true {
+                    HStack(spacing: 12) {
+                        Button("更新词库", systemImage: "arrow.clockwise") {
+                            state.downloadDictionaryPack(lang: "en")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!state.isOnline)
+                        Button("移除词库", role: .destructive) {
+                            confirmingDictionaryRemove = true
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                } else {
+                    Button {
+                        state.downloadDictionaryPack(lang: "en")
+                    } label: {
+                        Label("下载英语离线词库", systemImage: "arrow.down.circle")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(!state.isOnline)
+                }
+                if let dictError = state.dictionaryError ?? enPack?.error, !dictError.isEmpty {
+                    Text(dictError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                }
+            }
+            .padding(.vertical, 4)
+        } header: {
+            Text("语言学习（精读与词句本）")
+        } footer: {
+            Text("开启后将在导航栏显示「词句本」与间隔复习卡片，并在阅读器中启用划词秒查、AI 语境解析与跨文生词虚线复现标线。关闭时完全隐藏、零侵入。")
+        }
+        .listRowBackground(p.card)
+    }
 }
 
 private struct OutboxView: View {
@@ -312,6 +479,10 @@ private struct OutboxView: View {
                                 Text(content).textSelection(.enabled)
                             case let .createHighlight(_, _, quote, _, _, _, _):
                                 Text(quote).textSelection(.enabled)
+                            case let .upsertVocab(input):
+                                Text("\(input.term) (\(input.lang))").textSelection(.enabled)
+                            case let .attachVocabContext(input):
+                                Text(input.sentence).textSelection(.enabled)
                             default: EmptyView()
                             }
                             Button("丢弃此操作", role: .destructive) {
@@ -366,6 +537,11 @@ private struct OutboxView: View {
         case .createHighlight: "创建高亮"
         case .deleteHighlight: "删除高亮"
         case .relocateHighlights: "重定位高亮"
+        case .upsertVocab: "保存词条"
+        case .updateVocab: "更新词条"
+        case .reviewVocab: "提交复习记录"
+        case .deleteVocab: "删除词条"
+        case .attachVocabContext: "保存原句例句"
         }
     }
 }

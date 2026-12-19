@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
+import { TRANSLATION_PLAN_VERSION } from "../translation/reader-session"
 import { computeTranslationSourceHash } from "../translation/source-hash"
 import { AnnotationApplicationService } from "./service"
 
@@ -211,7 +212,7 @@ describe("AnnotationApplicationService relocation", () => {
         entryId: "entry-2",
         language: "zh-CN",
         sourceHash: computeTranslationSourceHash(entry),
-        planVersion: 1,
+        planVersion: TRANSLATION_PLAN_VERSION,
         target: "readabilityContent",
         batchId: "readabilityContent:1",
         values: ["第一段译文。"],

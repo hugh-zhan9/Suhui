@@ -9,6 +9,7 @@ struct EntryReaderView: View {
     @State private var entryID: String
     let navigationIDs: [String]
     @State private var initialHighlightID: String?
+    @State private var initialVocabContext: VocabContext?
     @State private var detail: EntryDetail?
     @State private var isRead = false
     @State private var manuallyKeptUnread = false
@@ -17,7 +18,20 @@ struct EntryReaderView: View {
     @State private var showingNotes = false
     @State private var initialNote = ""
     @State private var scrollRequest: ReaderWebView.HighlightRequest?
+    @State private var vocabTracebackRequest: ReaderWebView.VocabTracebackRequest?
+    @State private var pendingVocabTraceback: VocabContext?
+    @State private var scrollToXRepliesRequest: UUID?
     @State private var selectionClearRequest: UUID?
+    @State private var vocabEchoTargets: [ReaderWebView.VocabEchoTargetJS] = []
+    @State private var vocabLookupContext: VocabSelectionContext?
+    @State private var vocabEchoTap: VocabEchoTapPayload?
+    @State private var xReplies: [XReplyItem] = []
+    @State private var xRepliesFetched = false
+    @State private var xRepliesLoading = false
+    @State private var xRepliesError: String?
+    @State private var showingXLogin = false
+    @State private var copiedToast: String?
+    @State private var copiedToastTask: Task<Void, Never>?
     @State private var language: TranslationLanguage?
     @State private var mode: ReaderPreferences.TranslationDisplayMode?
     @State private var translation: PersistedEntryTranslation?
@@ -83,10 +97,45 @@ struct EntryReaderView: View {
         }
     }
 
-    init(entryID: String, navigationIDs: [String] = [], initialHighlightID: String? = nil) {
+    init(
+        entryID: String,
+        navigationIDs: [String] = [],
+        initialHighlightID: String? = nil,
+        initialVocabContext: VocabContext? = nil
+    ) {
         _entryID = State(initialValue: entryID)
         self.navigationIDs = navigationIDs
         _initialHighlightID = State(initialValue: initialHighlightID)
+        _initialVocabContext = State(initialValue: initialVocabContext)
+    }
+
+    private var isXEntry: Bool {
+        guard let detail else { return false }
+        if detail.id.lowercased().hasPrefix("x:") { return true }
+        if let address = detail.url?.lowercased(),
+           let host = URL(string: address)?.host,
+           ["x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"].contains(host) {
+            return true
+        }
+        if let feedId = detail.feedId {
+            if let feed = state.feedsById[feedId], XSourceURL.isXSourceURL(feed.url) {
+                return true
+            }
+            if state.subscriptions.contains(where: { $0.feedId == feedId && $0.view == 1 }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private var activeHTML: String {
+        guard let detail else { return "" }
+        if showingFullText { return fullText ?? "" }
+        return (detail.content?.allSatisfy(\.isWhitespace) == false ? detail.content : detail.description) ?? ""
+    }
+
+    private var vocabEchoTaskKey: String {
+        "\(state.preferences.vocabEnabled)|\(entryID)|\(showingFullText)|\(activeHTML.count)|\(xReplies.count)|\(state.vocabRevision)|\(state.isEnglishDictionaryInstalled)"
     }
 
     private var originalURL: URL? {
@@ -118,15 +167,25 @@ struct EntryReaderView: View {
                 ReaderWebView(
                     title: readerTitle(detail),
                     byline: byline(detail),
-                    html: showingFullText ? fullText ?? "" :
-                        (detail.content?.allSatisfy(\.isWhitespace) == false ? detail.content : detail.description) ?? "",
+                    html: activeHTML,
                     baseURL: originalURL,
                     highlights: annotations.highlights.filter {
                         $0.source == (showingFullText ? "readability" : "rss") && $0.status == "active"
                     },
                     translatedHTML: showTranslation ? translatedHTML : nil,
                     translationMode: translationMode,
+                    vocabEnabled: state.preferences.vocabEnabled,
+                    vocabEchoTargets: state.preferences.vocabEnabled ? vocabEchoTargets : [],
+                    xRepliesState: isXEntry ? .init(
+                        visible: true,
+                        loading: xRepliesLoading,
+                        fetched: xRepliesFetched,
+                        error: xRepliesError,
+                        replies: xReplies
+                    ) : nil,
                     scrollToHighlightRequest: scrollRequest,
+                    scrollToVocabContextRequest: vocabTracebackRequest,
+                    scrollToXRepliesRequest: scrollToXRepliesRequest,
                     selectionClearRequest: selectionClearRequest,
                     onSelection: handleSelection,
                     appearance: .init(
@@ -140,7 +199,33 @@ struct EntryReaderView: View {
                     openImage: { presentedURL = .image($0) },
                     openLink: { presentedURL = .link($0) },
                     onError: { error = $0 },
-                    onUserScrolled: { hasScrolledCurrentEntry = true }
+                    onUserScrolled: { hasScrolledCurrentEntry = true },
+                    onVocabEchoTap: { raw in
+                        let ctxSource: VocabContextSource = raw.source == "x_reply"
+                            ? .xReply
+                            : (showingFullText ? .readability : .rss)
+                        vocabEchoTap = VocabEchoTapPayload(
+                            vocabId: raw.vocabId,
+                            surface: raw.surface,
+                            entryId: entryID,
+                            source: ctxSource,
+                            sentence: raw.sentence,
+                            paragraph: raw.paragraph,
+                            translation: raw.translation,
+                            quote: raw.quote,
+                            prefix: raw.prefix,
+                            suffix: raw.suffix,
+                            startOffset: raw.startOffset,
+                            endOffset: raw.endOffset
+                        )
+                    },
+                    onLoadXReplies: { force in
+                        Task { await loadXReplies(force: force) }
+                    },
+                    onCopyText: { text in
+                        UIPasteboard.general.string = text
+                        showCopiedToast("已复制回复内容")
+                    }
                 )
                 .id(entryID)
                 .safeAreaInset(edge: .top, spacing: 0) {
@@ -211,6 +296,14 @@ struct EntryReaderView: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
+                if let copiedToast {
+                    Label(copiedToast, systemImage: "checkmark.circle.fill")
+                        .font(.footnote.weight(.medium))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(.regularMaterial, in: .capsule)
+                        .padding(.bottom, 6)
+                }
                 if let selectedQuote { selectionCard(quote: selectedQuote) }
                 if detail != nil {
                     readerToolbar
@@ -255,6 +348,13 @@ struct EntryReaderView: View {
                 )
             }
         }
+        .sheet(isPresented: $showingXLogin) { XLoginSheet() }
+        .sheet(item: $vocabLookupContext) { ctx in
+            VocabLookupSheet(context: ctx)
+        }
+        .sheet(item: $vocabEchoTap) { payload in
+            VocabEchoPopoverSheet(payload: payload)
+        }
         .sheet(item: $presentedURL) { item in
             switch item {
             case let .image(url): ImageLightboxView(url: url, cache: state.imageCache)
@@ -282,6 +382,9 @@ struct EntryReaderView: View {
         .task(id: state.dataRevision) {
             do { try await loadAnnotations(entryID) } catch { state.report(error) }
         }
+        .task(id: vocabEchoTaskKey) {
+            await computeVocabEchoTargets()
+        }
         .task(id: [detail?.id ?? "", selectedLanguage.rawValue, target.rawValue, String(state.canUseServer)]) {
             if detail != nil {
                 let startIfMissing = translateNewLanguage
@@ -305,14 +408,37 @@ struct EntryReaderView: View {
         .onDisappear {
             translationTask?.cancel()
             translationTask = nil
+            copiedToastTask?.cancel()
+            copiedToastTask = nil
         }
     }
 
     private var readerToolbar: some View {
         let p = state.preferences.palette
         return HStack(spacing: 0) {
-            tool(wantsFull ? "订阅原文" : "提取全文", icon: showingFullText ? "doc.plaintext.fill" : "doc.plaintext") {
-                selectSource(full: !wantsFull, remember: true)
+            if isXEntry {
+                tool(xReplies.isEmpty ? "展开热门回复" : "热门回复", icon: "bubble.left.and.bubble.right") {
+                    if !xRepliesFetched && xReplies.isEmpty && !xRepliesLoading {
+                        Task {
+                            await loadXReplies(force: false)
+                            scrollToXRepliesRequest = UUID()
+                        }
+                    } else {
+                        scrollToXRepliesRequest = UUID()
+                    }
+                }
+                .overlay(alignment: .topTrailing) {
+                    if !xReplies.isEmpty {
+                        Text(xReplies.count.formatted()).font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 5).padding(.vertical, 2)
+                            .foregroundStyle(.primary).background(p.accent.opacity(0.22), in: .capsule)
+                            .allowsHitTesting(false).accessibilityLabel("\(xReplies.count) 条热门回复")
+                    }
+                }
+            } else {
+                tool(wantsFull ? "订阅原文" : "提取全文", icon: showingFullText ? "doc.plaintext.fill" : "doc.plaintext") {
+                    selectSource(full: !wantsFull, remember: true)
+                }
             }
             if translatedHTML != nil {
                 Menu { translationMenu } label: { toolbarIcon("globe") }
@@ -367,8 +493,27 @@ struct EntryReaderView: View {
                     Task { await state.toggleReadingQueue(entryId: id) }
                 }
                 Divider()
+                if isXEntry {
+                    Button(wantsFull ? "切换订阅原文" : "尝试提取网页全文", systemImage: "doc.plaintext") {
+                        selectSource(full: !wantsFull, remember: true)
+                    }
+                    Button("展开 / 刷新热门回复", systemImage: "bubble.left.and.bubble.right") {
+                        Task {
+                            await loadXReplies(force: xRepliesFetched)
+                            scrollToXRepliesRequest = UUID()
+                        }
+                    }
+                    if state.xAccountStatus?.state.needsReauth == true {
+                        Button("重新登录 X 账号", systemImage: "person.badge.key") {
+                            showingXLogin = true
+                        }
+                    }
+                    Divider()
+                }
                 if let originalURL {
-                    Button("在 Safari 查看原文", systemImage: "safari") { presentedURL = .link(originalURL) }
+                    Button(isXEntry ? "在 X 中打开" : "在 Safari 查看原文", systemImage: isXEntry ? "arrow.up.right.square" : "safari") {
+                        presentedURL = .link(originalURL)
+                    }
                     ShareLink(item: originalURL)
                 } else if let title = detail?.title {
                     ShareLink(item: displayTitle(title))
@@ -509,7 +654,29 @@ struct EntryReaderView: View {
         let id = entryID
         let source = showingFullText ? "readability" : "rss"
         switch action {
+        case .lookup:
+            let ctxSource: VocabContextSource = anchor.source == "x_reply"
+                ? .xReply
+                : (showingFullText ? .readability : .rss)
+            vocabLookupContext = VocabSelectionContext(
+                entryId: id,
+                source: ctxSource,
+                term: anchor.quote,
+                sentence: anchor.sentence,
+                paragraph: anchor.paragraph,
+                translation: anchor.translation,
+                quote: anchor.quote,
+                prefix: anchor.prefix,
+                suffix: anchor.suffix,
+                startOffset: anchor.source == "translation" ? nil : anchor.startOffset,
+                endOffset: anchor.source == "translation" ? nil : anchor.endOffset
+            )
+            selectionClearRequest = UUID()
         case .highlight:
+            if anchor.source == "x_reply" {
+                error = "推文回复暂不支持文章高亮，请使用「查词 / 入本」或「记笔记」。"
+                return
+            }
             Task {
                 do {
                     try await state.createHighlight(entryId: id, source: source, quote: anchor.quote,
@@ -948,6 +1115,17 @@ struct EntryReaderView: View {
     private func move(_ offset: Int) {
         guard let next = neighbor(offset) else { return }
         initialHighlightID = nil
+        initialVocabContext = nil
+        pendingVocabTraceback = nil
+        vocabTracebackRequest = nil
+        scrollToXRepliesRequest = nil
+        vocabEchoTargets = []
+        vocabLookupContext = nil
+        vocabEchoTap = nil
+        xReplies = []
+        xRepliesFetched = false
+        xRepliesLoading = false
+        xRepliesError = nil
         detail = nil
         isRead = false
         manuallyKeptUnread = false
@@ -1005,6 +1183,11 @@ struct EntryReaderView: View {
             if translationMode == .translatedOnly { showTranslation = false }
             scrollRequest = .init(highlight: h)
         }
+        if let ctx = pendingVocabTraceback, ctx.source != .xReply, (ctx.source == .readability) == full {
+            pendingVocabTraceback = nil
+            if translationMode == .translatedOnly { showTranslation = false }
+            vocabTracebackRequest = .init(context: ctx)
+        }
     }
 
     private func selectSource(full: Bool, highlight: EntryHighlight? = nil, remember: Bool = false) {
@@ -1041,6 +1224,7 @@ struct EntryReaderView: View {
             guard current(), choice == .full else { return }
             choice = .rss
             pendingHighlight = nil
+            pendingVocabTraceback = nil
             self.error = AppState.message(for: error)
         }
     }
@@ -1076,7 +1260,13 @@ struct EntryReaderView: View {
             }
             guard current() else { return }
             loading = false
+            let cachedReplies = await state.loadCachedXReplies(entryId: id)
+            guard current() else { return }
+            xReplies = cachedReplies
+            xRepliesFetched = !cachedReplies.isEmpty
+            xRepliesError = nil
             try await loadAnnotations(id)
+            applyInitialVocabTracebackIfNeeded()
         } catch {
             guard current() else { return }
             self.error = AppState.message(for: error)
@@ -1084,6 +1274,7 @@ struct EntryReaderView: View {
             if choice == .full, fullText == nil {
                 choice = .rss
                 pendingHighlight = nil
+                pendingVocabTraceback = nil
             }
             return
         }
@@ -1105,10 +1296,147 @@ struct EntryReaderView: View {
             guard detail.content?.allSatisfy(\.isWhitespace) != false,
                   detail.description?.allSatisfy(\.isWhitespace) != false else { return }
         case nil:
+            if isXEntry { return }
             guard await state.preferences.autoReadabilityMode.shouldExtract(detail.content) else { return }
         }
         guard current(), choice == .automatic else { return }
         extractionID = UUID()
+    }
+
+    private func loadXReplies(force: Bool) async {
+        let id = entryID
+        let session = state.sessionID
+        guard !xRepliesLoading else { return }
+        xRepliesLoading = true
+        xRepliesError = nil
+        defer { if id == entryID && session == state.sessionID { xRepliesLoading = false } }
+        do {
+            let fetched = try await state.fetchXReplies(entryId: id, force: force)
+            guard id == entryID, session == state.sessionID, !Task.isCancelled else { return }
+            xReplies = fetched
+            xRepliesFetched = true
+            xRepliesError = nil
+            if let ctx = pendingVocabTraceback, ctx.source == .xReply {
+                pendingVocabTraceback = nil
+                vocabTracebackRequest = .init(context: ctx)
+            }
+        } catch {
+            guard id == entryID, session == state.sessionID, !(error is CancellationError) else { return }
+            xRepliesError = AppState.message(for: error)
+        }
+    }
+
+    private func applyInitialVocabTracebackIfNeeded() {
+        guard !loading, detail != nil, let ctx = initialVocabContext, ctx.entryId == entryID else { return }
+        initialVocabContext = nil
+        switch ctx.source {
+        case .readability:
+            pendingVocabTraceback = ctx
+            selectSource(full: true)
+        case .rss:
+            pendingVocabTraceback = ctx
+            selectSource(full: false)
+        case .xReply:
+            if !xReplies.isEmpty {
+                vocabTracebackRequest = .init(context: ctx)
+            } else if state.canUseServer {
+                pendingVocabTraceback = ctx
+                Task { await loadXReplies(force: false) }
+            } else {
+                error = "该例句位于 X 热门回复中，当前离线且未缓存回复。"
+            }
+        }
+    }
+
+    private func computeVocabEchoTargets() async {
+        guard state.preferences.vocabEnabled else {
+            vocabEchoTargets = []
+            return
+        }
+        let activeItems = state.activeVocabItems
+        guard !activeItems.isEmpty else {
+            vocabEchoTargets = []
+            return
+        }
+        let currentEntryID = entryID
+        let htmlParts = [activeHTML] + xReplies.map(\.contentHtml)
+        let combinedHTML = htmlParts.joined(separator: "\n")
+        guard !combinedHTML.isEmpty else {
+            vocabEchoTargets = []
+            return
+        }
+
+        let plainText = await Task.detached(priority: .utility) {
+            decodeHTMLEntities(articleText(html: combinedHTML))
+        }.value
+        guard !Task.isCancelled, currentEntryID == entryID, !plainText.isEmpty else { return }
+
+        var lemmaCache: [String: String] = [:]
+        if state.isEnglishDictionaryInstalled {
+            let uniqueTokens = await Task.detached(priority: .utility) {
+                var seen = Set<String>()
+                var result: [String] = []
+                for span in EnglishTokenizer.shared.tokenize(plainText) {
+                    if seen.insert(span.normalized).inserted {
+                        result.append(span.normalized)
+                        if result.count >= 1_500 { break }
+                    }
+                }
+                return result
+            }.value
+            for token in uniqueTokens {
+                if Task.isCancelled { return }
+                if let resolved = try? await state.dictionaryStore.lookupLemma(token, lang: "en"),
+                   !resolved.isEmpty, resolved != token {
+                    lemmaCache[token] = resolved
+                }
+            }
+        }
+        guard !Task.isCancelled, currentEntryID == entryID else { return }
+
+        let resolvedCache = lemmaCache
+        let targets: [ReaderWebView.VocabEchoTargetJS] = await Task.detached(priority: .utility) {
+            var seen = Set<String>()
+            var result: [ReaderWebView.VocabEchoTargetJS] = []
+            let englishMatches = EnglishTokenizer.shared.findVocabEchoSpans(
+                in: plainText,
+                vocabItems: activeItems,
+                lookupLemma: resolvedCache.isEmpty ? nil : { resolvedCache[$0] }
+            )
+            for match in englishMatches {
+                let surface = match.matchedText
+                    .replacingOccurrences(of: "’", with: "'")
+                    .replacingOccurrences(of: "‘", with: "'")
+                    .lowercased()
+                guard !surface.isEmpty, seen.insert("\(match.vocabId)|\(surface)").inserted else { continue }
+                result.append(.init(vocabId: match.vocabId, surface: surface, wordBounded: true))
+            }
+
+            let lowerPlain = plainText.lowercased()
+            for item in activeItems where EnglishTokenizer.normalizeLanguageCode(item.lang) != "en" {
+                let term = item.term.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !term.isEmpty else { continue }
+                let lowerTerm = term.lowercased()
+                if lowerPlain.contains(lowerTerm),
+                   seen.insert("\(item.id)|\(lowerTerm)").inserted {
+                    let isAscii = term.unicodeScalars.allSatisfy { $0.value < 128 }
+                    result.append(.init(vocabId: item.id, surface: lowerTerm, wordBounded: isAscii))
+                }
+            }
+            return result
+        }.value
+
+        guard !Task.isCancelled, currentEntryID == entryID else { return }
+        vocabEchoTargets = targets
+    }
+
+    private func showCopiedToast(_ message: String) {
+        copiedToast = message
+        copiedToastTask?.cancel()
+        copiedToastTask = Task {
+            do { try await Task.sleep(for: .milliseconds(1600)) } catch { return }
+            if !Task.isCancelled { copiedToast = nil }
+        }
     }
 
     private func loadAnnotations(_ id: String) async throws {

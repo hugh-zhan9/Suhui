@@ -2,7 +2,7 @@ import type { ExtraModel } from "@suhui/database/schemas/types"
 import { EntryService } from "@suhui/database/services/entry"
 import { FeedService } from "@suhui/database/services/feed"
 import { getActiveVisibilityState } from "@suhui/database/services/internal/active-visibility"
-import { and, eq, inArray, isNull } from "drizzle-orm"
+import { and, eq, isNull } from "drizzle-orm"
 
 import { runFeedOperation } from "~/application/feed/operation"
 import {
@@ -11,13 +11,28 @@ import {
   resolveRefreshEntryPublishedAt,
 } from "~/application/feed/published-at-fallback"
 import { localReadingPipeline } from "~/application/local-reading/pipeline"
+import { xApplicationService } from "~/application/x/service"
+import type { XPollTrigger } from "~/application/x/types"
+import {
+  XAuthExpiredError,
+  XNotConnectedError,
+  XPollThrottledError,
+  XRateLimitedError,
+  XVerificationRequiredError,
+} from "~/application/x/types"
+import {
+  buildXSourceTitle,
+  isCanonicalXSourceUrl,
+  parseXSourceUrl,
+  X_FOR_YOU_URL,
+} from "~/application/x/url"
 import { store } from "~/lib/store"
 import { DBManager } from "~/manager/db"
 import { drainPendingOps } from "~/manager/sync-applier"
 import { getMainRuntime } from "~/runtime/registry"
 
 import { fetchFeedUrl } from "../ipc/services/feed-fetch"
-import { resolveFeedDocument } from "../ipc/services/feed-source-resolver"
+import { resolveFeedDocument, resolveXFeedSource } from "../ipc/services/feed-source-resolver"
 import {
   defaultPreviewFeedView,
   feedDiscoveryCandidateMaxRedirects,
@@ -39,6 +54,34 @@ import { resolvePreviewFeedUrl } from "../ipc/services/rsshub-external"
 import { hydrateScrapedArticleContent } from "../ipc/services/scraped-article-content"
 import { resolveFeedSourceTarget } from "../ipc/services/site-scrape-url"
 
+export type FeedRefreshMode = "manual" | "auto"
+
+export type FeedRefreshOptions = {
+  mode?: FeedRefreshMode
+  trigger?: XPollTrigger
+}
+
+export type FeedRefreshResult = {
+  feed: any
+  entriesCount: number
+  skipped?: boolean
+  skipReason?: string
+}
+
+export type FeedRefreshBatchItemResult = {
+  feedId: string
+  ok: boolean
+  skipped?: boolean
+  skipReason?: string
+}
+
+const isXAccountPauseOrThrottleError = (error: unknown): boolean =>
+  error instanceof XPollThrottledError ||
+  error instanceof XNotConnectedError ||
+  error instanceof XAuthExpiredError ||
+  error instanceof XVerificationRequiredError ||
+  error instanceof XRateLimitedError
+
 export class FeedRefreshService {
   public static async buildPreviewData(
     feedUrl: string,
@@ -48,8 +91,24 @@ export class FeedRefreshService {
     {
       allowDiscovery = true,
       allowScraping = true,
-    }: { allowDiscovery?: boolean; allowScraping?: boolean } = {},
+      trigger = "manual",
+    }: { allowDiscovery?: boolean; allowScraping?: boolean; trigger?: XPollTrigger } = {},
   ) {
+    const resolvedX = await resolveXFeedSource(feedUrl, {
+      feedId: preferredFeedId,
+      trigger,
+      allowWebUrlNormalization: allowDiscovery,
+    })
+    if (resolvedX) {
+      return {
+        feed: resolvedX.feed,
+        entries: resolvedX.entries,
+        subscription: undefined,
+        sourceOptions: resolvedX.sourceOptions,
+        analytics: resolvedX.analytics,
+      }
+    }
+
     const customBaseUrl = (store.get("rsshubCustomUrl") as string) ?? ""
     const sourceTarget = resolveFeedSourceTarget(feedUrl)
     const resolvedUrl = resolvePreviewFeedUrl(sourceTarget.requestUrl, {
@@ -200,13 +259,138 @@ export class FeedRefreshService {
     }
   }
 
-  static async refreshFeed(feedId: string) {
+  static async refreshFeed(
+    feedId: string,
+    options?: FeedRefreshOptions,
+  ): Promise<FeedRefreshResult> {
     return DBManager.runTrackedOperation(() =>
-      runFeedOperation(feedId, () => this.refreshFeedUnlocked(feedId)),
+      runFeedOperation(feedId, () => this.refreshFeedUnlocked(feedId, options)),
     )
   }
 
-  private static async refreshFeedUnlocked(feedId: string) {
+  public static async refreshXFeedRecord(
+    existingFeed: any,
+    feedId: string,
+    mode: FeedRefreshMode,
+    trigger: XPollTrigger,
+  ): Promise<FeedRefreshResult> {
+    const db = DBManager.getDB()
+    const descriptor = parseXSourceUrl(existingFeed.url)
+
+    if (mode === "auto") {
+      if (descriptor?.canonicalUrl === X_FOR_YOU_URL) {
+        return {
+          feed: existingFeed,
+          entriesCount: 0,
+          skipped: true,
+          skipReason: "For You 推荐流默认仅支持手动按需刷新，不执行后台轮询",
+        }
+      }
+      const pollCheck = xApplicationService.canPollSource(existingFeed.url, "background")
+      if (!pollCheck.allowed) {
+        return {
+          feed: existingFeed,
+          entriesCount: 0,
+          skipped: true,
+          skipReason: pollCheck.reason,
+        }
+      }
+    }
+
+    try {
+      const fetched = await xApplicationService.fetchFeedEntries(existingFeed.url, {
+        trigger,
+        feedId,
+      })
+
+      const fallbackTitle = buildXSourceTitle(fetched.descriptor)
+      const keepExistingTitle =
+        Boolean(
+          existingFeed.title && existingFeed.title.trim() && existingFeed.title !== "Untitled Feed",
+        ) && fetched.feed.title === fallbackTitle
+      const refreshedFeed = buildRefreshedFeed(
+        existingFeed as any,
+        {
+          ...fetched.feed,
+          title: keepExistingTitle ? existingFeed.title : fetched.feed.title,
+        } as any,
+      )
+
+      await FeedService.upsertMany([refreshedFeed] as any)
+
+      const { entries } = fetched
+      if (entries.length > 0) {
+        const existingEntries = await db.query.entriesTable.findMany({
+          where: (entriesTable) =>
+            and(eq(entriesTable.feedId, feedId), isNull(entriesTable.deletedAt)),
+          columns: {
+            id: true,
+            guid: true,
+            url: true,
+            title: true,
+            publishedAt: true,
+            insertedAt: true,
+            read: true,
+            extra: true,
+          },
+        })
+        const existingReuseIndex = buildExistingEntryReuseIndex(existingEntries as any)
+        const entriesToSave = entries.map((entry) => {
+          const existingEntryId = resolveExistingEntryIdForRefresh(existingReuseIndex, entry as any)
+          const resolvedId = existingEntryId || entry.id
+          return {
+            ...entry,
+            id: resolvedId,
+            feedId,
+            read: existingReuseIndex.readById.get(existingEntryId || "") ?? entry.read,
+            publishedAt: toTimestampMs(entry.publishedAt) ?? 0,
+            insertedAt: toTimestampMs(entry.insertedAt) ?? Date.now(),
+            readabilityUpdatedAt: toTimestampMs(entry.readabilityUpdatedAt),
+          }
+        })
+
+        await EntryService.upsertMany(entriesToSave as any, {
+          preserveReadability: true,
+          preserveRead: true,
+          preserveExtra: true,
+          preserveCorrectedPublishedAt: true,
+        })
+        const newEntryIds = entriesToSave
+          .filter((entry) => !existingReuseIndex.readById.has(entry.id))
+          .map((entry) => entry.id)
+        await localReadingPipeline.processNewEntries(newEntryIds)
+      }
+
+      drainPendingOps().catch((err) => {
+        console.error("[FeedRefreshService] error draining pending ops after refresh:", err)
+      })
+
+      return {
+        feed: refreshedFeed,
+        entriesCount: entries.length,
+      }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      if (isXAccountPauseOrThrottleError(error)) {
+        if (mode === "auto") {
+          return {
+            feed: existingFeed,
+            entriesCount: 0,
+            skipped: true,
+            skipReason: reason,
+          }
+        }
+        throw error
+      }
+      await FeedService.upsertMany([buildFailedFeed(existingFeed as any, reason)] as any)
+      throw error
+    }
+  }
+
+  private static async refreshFeedUnlocked(
+    feedId: string,
+    options?: FeedRefreshOptions,
+  ): Promise<FeedRefreshResult> {
     const refreshStartedAt = Date.now()
     const db = DBManager.getDB()
     const existingFeed = await db.query.feedsTable.findFirst({
@@ -214,6 +398,12 @@ export class FeedRefreshService {
     })
     if (!existingFeed?.url) {
       throw new Error(`Feed not found: ${feedId}`)
+    }
+
+    if (isCanonicalXSourceUrl(existingFeed.url)) {
+      const mode: FeedRefreshMode = options?.mode ?? "manual"
+      const trigger: XPollTrigger = options?.trigger ?? (mode === "auto" ? "background" : "manual")
+      return this.refreshXFeedRecord(existingFeed, feedId, mode, trigger)
     }
 
     try {
@@ -315,7 +505,8 @@ export class FeedRefreshService {
     }
   }
 
-  static async refreshAll() {
+  static async refreshAll(options: { mode?: FeedRefreshMode } = {}) {
+    const mode: FeedRefreshMode = options.mode ?? "auto"
     const db = DBManager.getDB()
     const visibility = await getActiveVisibilityState()
     const activeFeedIds = Array.from(visibility.activeFeedIds)
@@ -324,7 +515,8 @@ export class FeedRefreshService {
         total: 0,
         successCount: 0,
         failCount: 0,
-        results: [] as Array<{ feedId: string; ok: boolean }>,
+        skippedCount: 0,
+        results: [] as FeedRefreshBatchItemResult[],
       }
     }
     const feeds = await db.query.feedsTable.findMany({
@@ -334,14 +526,16 @@ export class FeedRefreshService {
 
     const targets = feeds.filter((f) => !!f.url)
 
-    const refreshResults: Array<{ feedId: string; ok: boolean }> = []
+    const refreshResults: FeedRefreshBatchItemResult[] = []
     let cursor = 0
     const runWorker = async () => {
       for (let index = cursor++; index < targets.length; index = cursor++) {
         const feedId = targets[index]!.id
         try {
-          await this.refreshFeed(feedId)
-          refreshResults[index] = { feedId, ok: true }
+          const result = await this.refreshFeed(feedId, { mode })
+          refreshResults[index] = result?.skipped
+            ? { feedId, ok: true, skipped: true, skipReason: result.skipReason }
+            : { feedId, ok: true }
         } catch {
           refreshResults[index] = { feedId, ok: false }
         }
@@ -350,17 +544,19 @@ export class FeedRefreshService {
     await Promise.all(
       Array.from({ length: Math.min(localFeedRefreshBatchConcurrency, targets.length) }, runWorker),
     )
-    const successCount = refreshResults.filter((result) => result.ok).length
-    const failCount = targets.length - successCount
+    const skippedCount = refreshResults.filter((result) => result.skipped).length
+    const successCount = refreshResults.filter((result) => result.ok && !result.skipped).length
+    const failCount = refreshResults.filter((result) => !result.ok).length
 
     console.info(
-      `[FeedRefreshService.refreshAll] Completed, success=${successCount}, fail=${failCount}, total=${targets.length}`,
+      `[FeedRefreshService.refreshAll] Completed, mode=${mode}, success=${successCount}, skipped=${skippedCount}, fail=${failCount}, total=${targets.length}`,
     )
 
     return {
       total: targets.length,
       successCount,
       failCount,
+      skippedCount,
       results: refreshResults,
     }
   }

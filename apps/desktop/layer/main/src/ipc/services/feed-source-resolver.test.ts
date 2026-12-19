@@ -4,7 +4,9 @@ import {
   DISCOVERY_BUDGET_MS,
   FEED_DISCOVERY_FAILED,
   MAX_DISCOVERY_CANDIDATES,
+  parseXSourceInput,
   resolveFeedDocument,
+  resolveXFeedSource,
 } from "./feed-source-resolver"
 
 const atomFeed = `<?xml version="1.0" encoding="utf-8"?>
@@ -394,5 +396,147 @@ describe("explicit source repair", () => {
         allowScraping: false,
       }),
     ).rejects.toThrow(FEED_DISCOVERY_FAILED)
+  })
+})
+
+describe("X source input recognition and resolution", () => {
+  it.each([
+    ["x://timeline/following", "x://timeline/following"],
+    ["x://timeline/for-you", "x://timeline/for-you"],
+    ["x://bookmarks", "x://bookmarks"],
+    ["x://list/1739201928374", "x://list/1739201928374"],
+    ["x://user/OpenAI", "x://user/openai"],
+    ["@karpathy", "x://user/karpathy"],
+    ["https://x.com/karpathy", "x://user/karpathy"],
+    ["https://twitter.com/karpathy/", "x://user/karpathy"],
+    ["https://x.com/i/lists/123456789", "x://list/123456789"],
+    ["https://x.com/i/bookmarks", "x://bookmarks"],
+    ["https://x.com/home", "x://timeline/following"],
+  ])("recognizes %s as %s via parseXSourceInput", (input, expectedCanonical) => {
+    expect(parseXSourceInput(input)?.canonicalUrl).toBe(expectedCanonical)
+  })
+
+  it.each([
+    "rsshub://twitter/user/karpathy",
+    "https://rsshub.app/twitter/user/karpathy",
+    "https://x.com/karpathy/status/18901234567890",
+    "https://blog.example.com/feed.xml",
+    "sitescrape:https://example.com/news",
+  ])("never intercepts non-X or RSSHub URL %s", async (input) => {
+    expect(parseXSourceInput(input)).toBeNull()
+    const previewSource = vi.fn()
+    await expect(resolveXFeedSource(input, { xService: { previewSource } })).resolves.toBeNull()
+    expect(previewSource).not.toHaveBeenCalled()
+  })
+
+  it("resolves X inputs via xApplicationService.previewSource with FeedViewType.SocialMedia (1)", async () => {
+    const previewSource = vi.fn().mockResolvedValue({
+      descriptor: {
+        kind: "user",
+        handle: "karpathy",
+        canonicalUrl: "x://user/karpathy",
+        webUrl: "https://x.com/karpathy",
+        defaultPollMode: "background",
+      },
+      feed: {
+        url: "x://user/karpathy",
+        title: "Andrej Karpathy (@karpathy)",
+        description: "AI researcher",
+        siteUrl: "https://x.com/karpathy",
+        image: "https://pbs.twimg.com/karpathy.jpg",
+        defaultView: 1,
+      },
+      entries: [
+        {
+          id: "local_entry_feed-1_abc",
+          feedId: "feed-1",
+          title: "Hello from X",
+          url: "https://x.com/karpathy/status/1001",
+          content: "<article><p>Hello from X</p></article>",
+          description: "Hello from X",
+          guid: "x:tweet:1001",
+          author: "Andrej Karpathy",
+          authorUrl: "https://x.com/karpathy",
+          authorAvatar: "https://pbs.twimg.com/karpathy.jpg",
+          publishedAt: 1_760_000_000_000,
+          insertedAt: 1_760_000_001_000,
+          media: null,
+          categories: null,
+          attachments: null,
+          extra: null,
+          language: "en",
+          inboxHandle: null,
+          readabilityContent: null,
+          readabilityUpdatedAt: null,
+          sources: null,
+          settings: null,
+          read: false,
+        },
+      ],
+      cursors: { top: null, bottom: null },
+      filteredPromotedCount: 0,
+      fetchedAt: 1_760_000_001_000,
+    })
+
+    const resolved = await resolveXFeedSource("https://twitter.com/Karpathy", {
+      feedId: "feed-1",
+      xService: { previewSource },
+    })
+
+    expect(previewSource).toHaveBeenCalledWith("x://user/karpathy", {
+      feedId: "feed-1",
+      trigger: "manual",
+    })
+    expect(resolved).not.toBeNull()
+    expect(resolved?.source).toBe("x")
+    expect(resolved?.feedUrl).toBe("x://user/karpathy")
+    expect(resolved?.view).toBe(1)
+    expect(resolved?.analytics.view).toBe(1)
+    expect(resolved?.feed).toMatchObject({
+      id: "feed-1",
+      url: "x://user/karpathy",
+      title: "Andrej Karpathy (@karpathy)",
+      siteUrl: "https://x.com/karpathy",
+    })
+    expect(resolved?.entries).toHaveLength(1)
+    expect(resolved?.entries[0]!.guid).toBe("x:tweet:1001")
+  })
+
+  it("ignores web URLs when allowWebUrlNormalization is false while still resolving canonical x:// URLs", async () => {
+    const previewSource = vi.fn().mockResolvedValue({
+      descriptor: {
+        kind: "following",
+        canonicalUrl: "x://timeline/following",
+        webUrl: "https://x.com/home",
+        defaultPollMode: "background",
+      },
+      feed: {
+        url: "x://timeline/following",
+        title: "X · Following",
+        description: null,
+        siteUrl: "https://x.com/home",
+        image: null,
+        defaultView: 1,
+      },
+      entries: [],
+      cursors: { top: null, bottom: null },
+      filteredPromotedCount: 0,
+      fetchedAt: 1_760_000_000_000,
+    })
+
+    await expect(
+      resolveXFeedSource("https://x.com/karpathy", {
+        allowWebUrlNormalization: false,
+        xService: { previewSource },
+      }),
+    ).resolves.toBeNull()
+    expect(previewSource).not.toHaveBeenCalled()
+
+    const canonical = await resolveXFeedSource("x://timeline/following", {
+      allowWebUrlNormalization: false,
+      xService: { previewSource },
+    })
+    expect(canonical?.feedUrl).toBe("x://timeline/following")
+    expect(previewSource).toHaveBeenCalledTimes(1)
   })
 })

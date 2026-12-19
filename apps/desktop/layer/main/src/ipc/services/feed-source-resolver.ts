@@ -1,3 +1,8 @@
+import type { XApplicationService, XMappedFeedEntry } from "~/application/x/service"
+import { X_DEFAULT_FEED_VIEW, xApplicationService } from "~/application/x/service"
+import type { XPollTrigger, XSourceDescriptor } from "~/application/x/types"
+import { isCanonicalXSourceUrl, parseXSourceUrl } from "~/application/x/url"
+
 import type { FeedCandidate } from "./feed-discovery"
 import { discoverFeedCandidates, looksLikeHtml } from "./feed-discovery"
 import { assessFeedStaleness } from "./feed-staleness"
@@ -9,7 +14,61 @@ import { buildSiteScrapeUrl } from "./site-scrape-url"
 /** Raised when a page is neither a feed, nor advertises one, nor can be scraped. */
 export const FEED_DISCOVERY_FAILED = "FEED_DISCOVERY_FAILED"
 
-export type FeedDocumentSource = "direct" | "discovered" | "scraped"
+export type FeedDocumentSource = "direct" | "discovered" | "scraped" | "x"
+
+/**
+ * Recognizes `x://...`, `@handle`, `https://x.com/<handle>`, `https://twitter.com/<handle>`,
+ * `https://x.com/i/lists/<id>`, `https://x.com/i/bookmarks`, and `https://x.com/home`.
+ * Never intercepts `rsshub://twitter/...` or single tweet status links.
+ */
+export const parseXSourceInput = (input: string | null | undefined): XSourceDescriptor | null =>
+  parseXSourceUrl(input)
+
+export type ResolvedXFeedSource = {
+  source: "x"
+  descriptor: XSourceDescriptor
+  /** Canonical `x://...` URL persisted for this subscription. */
+  feedUrl: string
+  /** Default view (`FeedViewType.SocialMedia = 1`). */
+  view: typeof X_DEFAULT_FEED_VIEW
+  feed: {
+    type: "feed"
+    id: string
+    url: string
+    title: string
+    description: string | null
+    image: string | null
+    siteUrl: string | null
+    errorAt: null
+    ownerUserId: null
+    errorMessage: null
+    subscriptionCount: null
+    updatesPerWeek: null
+    latestEntryPublishedAt: null
+    tipUserIds: null
+    updatedAt: number
+  }
+  entries: XMappedFeedEntry[]
+  parsed: ParsedFeed
+  sourceOptions: FeedSourceChoice
+  analytics: {
+    updatesPerWeek: null
+    subscriptionCount: null
+    latestEntryPublishedAt: number | null
+    view: typeof X_DEFAULT_FEED_VIEW
+  }
+}
+
+export type ResolveXFeedSourceOptions = {
+  feedId?: string
+  trigger?: XPollTrigger
+  /**
+   * When false (e.g. refreshing an existing feed with `allowDiscovery: false`),
+   * only canonical `x://` URLs are resolved through the X client.
+   */
+  allowWebUrlNormalization?: boolean
+  xService?: Pick<XApplicationService, "previewSource">
+}
 
 export type FeedSourceOption = {
   url: string
@@ -222,5 +281,95 @@ export const resolveFeedDocument = async ({
       `${FEED_DISCOVERY_FAILED}: ${requestUrl} has no discoverable feed ` +
         `(${candidates.length} candidates checked, scrape rejected: ${rejectedReason})`,
     )
+  }
+}
+
+/**
+ * Resolves native X content sources (`x://...`, `@handle`, `x.com/...`, `twitter.com/...`)
+ * via `xApplicationService.previewSource(...)` with default `FeedViewType.SocialMedia` (`1`).
+ * Returns `null` for non-X URLs (including `rsshub://twitter/...`), allowing the caller to
+ * proceed with the normal HTTP / RSS / discovery pipeline.
+ */
+export const resolveXFeedSource = async (
+  input: string,
+  options: ResolveXFeedSourceOptions = {},
+): Promise<ResolvedXFeedSource | null> => {
+  const trimmed = (input || "").trim()
+  if (!trimmed) return null
+
+  const allowWebUrlNormalization = options.allowWebUrlNormalization ?? true
+  if (!allowWebUrlNormalization && !isCanonicalXSourceUrl(trimmed)) {
+    return null
+  }
+
+  const descriptor = parseXSourceInput(trimmed)
+  if (!descriptor) return null
+
+  const service = options.xService ?? xApplicationService
+  const feedId =
+    options.feedId || `local_feed_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`
+  const preview = await service.previewSource(descriptor.canonicalUrl, {
+    feedId,
+    trigger: options.trigger ?? "manual",
+  })
+
+  const now = preview.fetchedAt || Date.now()
+  const entries = preview.entries.slice(0, 50)
+  const parsed: ParsedFeed = {
+    title: preview.feed.title,
+    description: preview.feed.description ?? "",
+    siteUrl: preview.feed.siteUrl,
+    image: preview.feed.image ?? "",
+    items: entries.map((entry) => ({
+      title: entry.title,
+      url: entry.url ?? "",
+      content: entry.content ?? "",
+      description: entry.description ?? "",
+      guid: entry.guid,
+      author: entry.author ?? "",
+      publishedAt: entry.publishedAt,
+    })),
+  }
+
+  const feed = {
+    type: "feed" as const,
+    id: feedId,
+    url: preview.feed.url,
+    title: preview.feed.title,
+    description: preview.feed.description,
+    image: preview.feed.image,
+    siteUrl: preview.feed.siteUrl,
+    errorAt: null,
+    ownerUserId: null,
+    errorMessage: null,
+    subscriptionCount: null,
+    updatesPerWeek: null,
+    latestEntryPublishedAt: null,
+    tipUserIds: null,
+    updatedAt: now,
+  }
+
+  const defaultView = preview.feed.defaultView ?? X_DEFAULT_FEED_VIEW
+  const latestPublishedAt = newestPublishedAt(parsed)
+  const sourceOptions: FeedSourceChoice = {
+    active: describeSource(preview.feed.url, "feed", parsed),
+    alternatives: [],
+  }
+
+  return {
+    source: "x",
+    descriptor: preview.descriptor,
+    feedUrl: preview.feed.url,
+    view: defaultView,
+    feed,
+    entries,
+    parsed,
+    sourceOptions,
+    analytics: {
+      updatesPerWeek: null,
+      subscriptionCount: null,
+      latestEntryPublishedAt: latestPublishedAt,
+      view: defaultView,
+    },
   }
 }

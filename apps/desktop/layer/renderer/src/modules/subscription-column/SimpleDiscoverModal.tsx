@@ -1,3 +1,4 @@
+import { zodResolver } from "@hookform/resolvers/zod"
 import { Button } from "@suhui/components/ui/button/index.js"
 import {
   Form,
@@ -9,7 +10,8 @@ import {
 } from "@suhui/components/ui/form/index.jsx"
 import { Input } from "@suhui/components/ui/input/index.js"
 import { SegmentGroup, SegmentItem } from "@suhui/components/ui/segment/index.js"
-import { zodResolver } from "@hookform/resolvers/zod"
+import { FeedViewType } from "@suhui/constants"
+import { normalizeXSourceInput } from "@suhui/shared/x"
 import { useMutation } from "@tanstack/react-query"
 import type { ChangeEvent } from "react"
 import { useCallback } from "react"
@@ -35,14 +37,16 @@ const formSchema = z.object({
 const typeConfig = {
   rss: {
     label: "discover.rss_url",
-    placeholder: "https://example.com/feed.xml",
-    prefix: ["https://", "http://"],
-    default: "https://",
+    placeholder: "https://example.com/feed.xml、@handle、https://x.com/handle 或 x://...",
+    hint: "支持 RSS/Atom 订阅地址、网页地址，或直接粘贴 X 博主（@handle、https://x.com/<handle>）与 x://... 源。",
+    prefix: null as readonly string[] | null,
+    default: "",
   },
   rsshub: {
     label: "discover.rss_hub_route",
     placeholder: "rsshub://github/issue/follow/follow",
-    prefix: ["rsshub://"],
+    hint: "输入 rsshub:// 路由地址（需在设置中配置外部 RSSHub 实例）。",
+    prefix: ["rsshub://"] as readonly string[],
     default: "rsshub://",
   },
 } as const
@@ -63,12 +67,16 @@ export function SimpleDiscoverModal({ dismiss }: { dismiss: () => void }) {
   const watchedType = form.watch("type")
   const currentConfig = typeConfig[watchedType]
 
-  const openFeedForm = (feedUrl: string) => {
+  const openFeedForm = (rawInput: string) => {
+    const trimmed = rawInput.trim()
+    const parsedX = normalizeXSourceInput(trimmed)
+    const feedUrl = parsedX ? parsedX.url : trimmed
     present({
       title: t("feed_form.add_feed"),
       content: ({ dismiss: dismissFeedForm }) => (
         <FeedForm
           url={feedUrl}
+          defaultValues={parsedX ? { view: FeedViewType.SocialMedia.toString() } : undefined}
           onSuccess={() => {
             dismissFeedForm()
             dismiss()
@@ -145,6 +153,18 @@ export function SimpleDiscoverModal({ dismiss }: { dismiss: () => void }) {
       const { prefix } = currentConfig
 
       if (!prefix) {
+        if (trimmedKeyword.startsWith("https://https://")) {
+          form.setValue("keyword", trimmedKeyword.slice("https://".length), {
+            shouldValidate: true,
+          })
+          return
+        }
+        if (trimmedKeyword.startsWith("http://http://")) {
+          form.setValue("keyword", trimmedKeyword.slice("http://".length), {
+            shouldValidate: true,
+          })
+          return
+        }
         form.setValue("keyword", trimmedKeyword, { shouldValidate: true })
         return
       }
@@ -230,6 +250,7 @@ export function SimpleDiscoverModal({ dismiss }: { dismiss: () => void }) {
                     onChange={handleKeywordChange}
                   />
                 </FormControl>
+                <p className="text-xs text-text-tertiary">{currentConfig.hint}</p>
                 <FormMessage />
               </FormItem>
             )}

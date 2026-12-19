@@ -45,6 +45,9 @@ export const defaultGeneralSettings: GeneralSettings = {
 
   // PDF Export (Desktop only)，默认空 = 每次导出时弹文件对话框
   pdfSavePath: "",
+
+  // Language learning / Vocabulary module (optional, default hidden)
+  vocabLearningEnabled: false,
 }
 
 export const defaultUISettings: UISettings = {

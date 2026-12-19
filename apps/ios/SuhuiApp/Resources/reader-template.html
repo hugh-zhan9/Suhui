@@ -186,6 +186,194 @@
           outline: 3px solid var(--link);
         }
       }
+      .suhui-vocab-echo {
+        text-decoration-line: underline;
+        text-decoration-style: dashed;
+        text-decoration-color: color-mix(in srgb, var(--link) 62%, transparent);
+        text-decoration-thickness: 1.5px;
+        text-underline-offset: 0.22em;
+        border-radius: 2px;
+        cursor: pointer;
+      }
+      .suhui-traceback-pulse {
+        background: color-mix(in srgb, var(--link) 22%, transparent);
+        border-radius: 0.22em;
+        box-shadow: 0 0 0 3px color-mix(in srgb, var(--link) 32%, transparent);
+        animation: traceback-pulse 0.65s ease-in-out 3 alternate;
+      }
+      @keyframes traceback-pulse {
+        from {
+          background: color-mix(in srgb, var(--link) 12%, transparent);
+          box-shadow: 0 0 0 1px color-mix(in srgb, var(--link) 25%, transparent);
+        }
+        to {
+          background: color-mix(in srgb, var(--link) 32%, transparent);
+          box-shadow: 0 0 0 4px color-mix(in srgb, var(--link) 55%, transparent);
+        }
+      }
+      #x-replies {
+        margin-top: 2em;
+        padding-top: 1.3em;
+        border-top: 1px solid var(--rule);
+        font-family: -apple-system, sans-serif;
+      }
+      .suhui-x-replies-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin-bottom: 0.9em;
+      }
+      .suhui-x-replies-title {
+        font-size: 0.92em;
+        font-weight: 700;
+        color: var(--ink);
+      }
+      .suhui-x-replies-btn {
+        appearance: none;
+        border: 1px solid color-mix(in srgb, var(--link) 45%, var(--rule));
+        background: color-mix(in srgb, var(--link) 10%, transparent);
+        color: var(--link);
+        font:
+          600 0.85em/1.2 -apple-system,
+          sans-serif;
+        padding: 0.55em 1.05em;
+        border-radius: 999px;
+        cursor: pointer;
+      }
+      .suhui-x-replies-btn-subtle {
+        appearance: none;
+        border: 1px solid var(--rule);
+        background: transparent;
+        color: var(--muted);
+        font:
+          500 0.78em/1.2 -apple-system,
+          sans-serif;
+        padding: 0.35em 0.75em;
+        border-radius: 999px;
+        cursor: pointer;
+      }
+      .suhui-x-replies-cta {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 8px;
+        padding: 14px 16px;
+        border-radius: 12px;
+        background: var(--wash);
+      }
+      .suhui-x-replies-hint {
+        font-size: 0.82em;
+        color: var(--muted);
+        line-height: 1.45;
+      }
+      .suhui-x-replies-error {
+        font-size: 0.84em;
+        color: #dc2626;
+        line-height: 1.45;
+      }
+      .suhui-x-reply-list {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .suhui-x-reply-card {
+        padding: 12px 14px;
+        border-radius: 12px;
+        background: var(--wash);
+        border: 1px solid color-mix(in srgb, var(--rule) 55%, transparent);
+      }
+      .suhui-x-reply-card.is-child {
+        margin-inline-start: 16px;
+        border-inline-start: 3px solid color-mix(in srgb, var(--link) 45%, var(--rule));
+      }
+      .suhui-x-reply-meta {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 6px;
+      }
+      .suhui-x-reply-avatar {
+        width: 28px;
+        height: 28px;
+        border-radius: 999px;
+        object-fit: cover;
+        flex: 0 0 auto;
+        background: color-mix(in srgb, var(--link) 16%, transparent);
+      }
+      .suhui-x-reply-avatar-fallback {
+        width: 28px;
+        height: 28px;
+        border-radius: 999px;
+        flex: 0 0 auto;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 0.78em;
+        font-weight: 700;
+        color: var(--link);
+        background: color-mix(in srgb, var(--link) 16%, transparent);
+      }
+      .suhui-x-reply-author {
+        min-width: 0;
+        flex: 1;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 4px 6px;
+        line-height: 1.3;
+      }
+      .suhui-x-reply-name {
+        font-size: 0.86em;
+        font-weight: 650;
+        color: var(--ink);
+      }
+      .suhui-x-reply-handle,
+      .suhui-x-reply-time {
+        font-size: 0.76em;
+        color: var(--muted);
+      }
+      .suhui-x-reply-body {
+        font-size: 0.93em;
+        line-height: 1.58;
+        color: var(--ink);
+      }
+      .suhui-x-reply-body p {
+        margin: 0 0 0.55em;
+      }
+      .suhui-x-reply-body p:last-child {
+        margin-bottom: 0;
+      }
+      .suhui-x-reply-body a {
+        color: var(--link);
+      }
+      .suhui-x-reply-media {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-top: 8px;
+      }
+      .suhui-x-reply-media img {
+        max-height: 180px;
+        max-width: 100%;
+        width: auto;
+        border-radius: 8px;
+        cursor: zoom-in;
+      }
+      .suhui-x-reply-footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin-top: 8px;
+        font-size: 0.75em;
+        color: var(--muted);
+      }
+      .suhui-x-reply-stats {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
       #translation:not([hidden]):not(.translated-only) {
         margin-top: 1.5em;
         padding-top: 1.2em;
@@ -254,6 +442,7 @@
       </header>
       <article id="original"></article>
       <article id="translation" hidden></article>
+      <section id="x-replies" hidden></section>
     </main>
     <script nonce="suhui-reader">
       "use strict"
@@ -419,10 +608,33 @@
 
       const original = document.querySelector("#original")
       const translation = document.querySelector("#translation")
+      const xReplies = document.querySelector("#x-replies")
       const title = document.querySelector("#title")
       const byline = document.querySelector("#byline")
       const progress = document.querySelector("#reading-progress")
       const protectedTags = new Set("pre code svg math img picture video iframe canvas".split(" "))
+      const echoSkipSelector =
+        "pre, code, svg, math, script, style, a, button, [data-suhui-translation], [data-suhui-vocab-id]"
+      const ENGLISH_TOKEN_RE = /[A-Za-z0-9]+(?:['’][A-Za-z]+|-[A-Za-z0-9]+)*/g
+      const COMMON_ABBREVS = new Set([
+        "mr",
+        "mrs",
+        "ms",
+        "dr",
+        "prof",
+        "sr",
+        "jr",
+        "st",
+        "vs",
+        "etc",
+        "fig",
+        "no",
+        "inc",
+        "ltd",
+        "corp",
+        "dept",
+        "est",
+      ])
       const darkProperties = [
         "color",
         "background",
@@ -446,6 +658,9 @@
         "p, h1, h2, h3, h4, h5, h6, li, blockquote, figcaption, dt, dd, td, th"
       let baseURL
       let highlights = []
+      let vocabEchoTargets = []
+      let xRepliesState = null
+      let tracebackTimer = null
       let reportedScroll = false
 
       function httpURL(value) {
@@ -570,49 +785,216 @@
         return template.content
       }
 
+      function unwrapVocabEchoes(container) {
+        if (!container) return
+        const spans = container.querySelectorAll("span.suhui-vocab-echo[data-suhui-vocab-id]")
+        if (!spans.length) return
+        for (const span of spans) {
+          span.replaceWith(...span.childNodes)
+        }
+        container.normalize()
+      }
+
+      function normalizeEchoToken(raw) {
+        return raw.replaceAll("’", "'").replaceAll("‘", "'").toLowerCase()
+      }
+
+      function buildEchoLookup(targets) {
+        const singleMap = new Map()
+        const phraseBuckets = new Map()
+        let maxPhraseWords = 1
+        const cjkTargets = []
+        for (const item of targets) {
+          if (!item || !item.vocabId || !item.surface) continue
+          const surface = normalizeEchoToken(String(item.surface).trim())
+          if (!surface) continue
+          if (item.wordBounded === false) {
+            cjkTargets.push({ vocabId: item.vocabId, surface })
+            continue
+          }
+          const spaced = surface.replaceAll("-", " ").replace(/\s+/g, " ").trim()
+          const words = spaced.split(" ").filter(Boolean)
+          if (words.length === 1) {
+            if (!singleMap.has(surface)) singleMap.set(surface, item.vocabId)
+            if (!singleMap.has(words[0])) singleMap.set(words[0], item.vocabId)
+          } else if (words.length >= 2 && words.length <= 8) {
+            if (!phraseBuckets.has(words.length)) phraseBuckets.set(words.length, new Map())
+            const bucket = phraseBuckets.get(words.length)
+            if (!bucket.has(spaced)) bucket.set(spaced, item.vocabId)
+            if (words.length > maxPhraseWords) maxPhraseWords = words.length
+            if (surface.includes("-") && !singleMap.has(surface)) {
+              singleMap.set(surface, item.vocabId)
+            }
+          }
+        }
+        cjkTargets.sort((a, b) => b.surface.length - a.surface.length)
+        return { singleMap, phraseBuckets, maxPhraseWords, cjkTargets }
+      }
+
+      function applyVocabEchoesInContainer(container, targets) {
+        if (!container) return
+        unwrapVocabEchoes(container)
+        if (!targets || !targets.length) return
+        const { singleMap, phraseBuckets, maxPhraseWords, cjkTargets } = buildEchoLookup(targets)
+        if (!singleMap.size && !phraseBuckets.size && !cjkTargets.length) return
+
+        const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT)
+        const textNodes = []
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          if (!node.data || !node.data.trim()) continue
+          if (node.parentElement?.closest(echoSkipSelector)) continue
+          textNodes.push(node)
+        }
+
+        for (const node of textNodes) {
+          const text = node.data
+          const hits = []
+
+          if (singleMap.size || phraseBuckets.size) {
+            ENGLISH_TOKEN_RE.lastIndex = 0
+            const tokens = []
+            let match
+            while ((match = ENGLISH_TOKEN_RE.exec(text)) !== null) {
+              tokens.push({
+                raw: match[0],
+                norm: normalizeEchoToken(match[0]),
+                start: match.index,
+                end: match.index + match[0].length,
+              })
+            }
+            let idx = 0
+            while (idx < tokens.length) {
+              let matchedLen = 0
+              if (maxPhraseWords >= 2) {
+                const upper = Math.min(maxPhraseWords, tokens.length - idx)
+                for (let len = upper; len >= 2; len--) {
+                  const bucket = phraseBuckets.get(len)
+                  if (!bucket) continue
+                  let adjacent = true
+                  for (let k = 0; k < len - 1; k++) {
+                    const gap = text.slice(tokens[idx + k].end, tokens[idx + k + 1].start)
+                    if (!/^[\s-]+$/.test(gap)) {
+                      adjacent = false
+                      break
+                    }
+                  }
+                  if (!adjacent) continue
+                  const phrase = tokens
+                    .slice(idx, idx + len)
+                    .map((t) => t.norm.replaceAll("-", " "))
+                    .join(" ")
+                    .replace(/\s+/g, " ")
+                  const vocabId = bucket.get(phrase)
+                  if (vocabId) {
+                    const start = tokens[idx].start
+                    const end = tokens[idx + len - 1].end
+                    hits.push({ start, end, vocabId, surface: text.slice(start, end) })
+                    matchedLen = len
+                    break
+                  }
+                }
+              }
+              if (matchedLen > 0) {
+                idx += matchedLen
+                continue
+              }
+              const token = tokens[idx]
+              const vocabId = singleMap.get(token.norm)
+              if (vocabId) {
+                hits.push({ start: token.start, end: token.end, vocabId, surface: token.raw })
+              }
+              idx += 1
+            }
+          }
+
+          if (cjkTargets.length) {
+            const lower = text.toLowerCase()
+            for (const target of cjkTargets) {
+              let pos = lower.indexOf(target.surface)
+              while (pos >= 0) {
+                const end = pos + target.surface.length
+                const overlaps = hits.some((h) => !(end <= h.start || pos >= h.end))
+                if (!overlaps) {
+                  hits.push({
+                    start: pos,
+                    end,
+                    vocabId: target.vocabId,
+                    surface: text.slice(pos, end),
+                  })
+                }
+                pos = lower.indexOf(target.surface, end)
+              }
+            }
+          }
+
+          if (!hits.length) continue
+          hits.sort((a, b) => a.start - b.start)
+          for (const hit of hits.reverse()) {
+            node.splitText(hit.end)
+            const matchedNode = node.splitText(hit.start)
+            const span = document.createElement("span")
+            span.className = "suhui-vocab-echo"
+            span.dataset.suhuiVocabId = hit.vocabId
+            span.dataset.suhuiVocabSurface = hit.surface
+            matchedNode.replaceWith(span)
+            span.append(matchedNode)
+          }
+        }
+      }
+
+      function applyVocabEchoes(targets) {
+        vocabEchoTargets = Array.isArray(targets) ? targets : []
+        applyVocabEchoesInContainer(original, vocabEchoTargets)
+        for (const body of xReplies.querySelectorAll(".suhui-x-reply-body")) {
+          applyVocabEchoesInContainer(body, vocabEchoTargets)
+        }
+      }
+
       function applyHighlights(list) {
         highlights = list
+        unwrapVocabEchoes(original)
         for (const mark of original.querySelectorAll("mark[data-suhui-highlight]")) {
           mark.replaceWith(...mark.childNodes)
         }
         original.normalize()
         const ranges = locateHighlightRanges(original, list)
-        if (!ranges.length) return
-
-        // Split at each range boundary so overlapping highlights retain their own IDs.
-        const walker = document.createTreeWalker(original, NodeFilter.SHOW_TEXT)
-        const segments = []
-        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-          if (node.parentElement?.closest("[data-suhui-translation]")) continue
-          const offsets = ranges
-            .filter(({ range }) => range.intersectsNode(node))
-            .map(({ range, id }) => ({
-              start: range.startContainer === node ? range.startOffset : 0,
-              end: range.endContainer === node ? range.endOffset : node.length,
-              id,
-            }))
-            .filter(({ start, end }) => end > start)
-          const boundaries = [...new Set(offsets.flatMap(({ start, end }) => [start, end]))].sort(
-            (a, b) => a - b,
-          )
-          for (let index = 1; index < boundaries.length; index++) {
-            const start = boundaries[index - 1],
-              end = boundaries[index]
-            const ids = offsets
-              .filter((span) => span.start <= start && end <= span.end)
-              .map((span) => span.id)
-            if (ids.length) segments.push({ node, start, end, ids })
+        if (ranges.length) {
+          // Split at each range boundary so overlapping highlights retain their own IDs.
+          const walker = document.createTreeWalker(original, NodeFilter.SHOW_TEXT)
+          const segments = []
+          for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+            if (node.parentElement?.closest("[data-suhui-translation]")) continue
+            const offsets = ranges
+              .filter(({ range }) => range.intersectsNode(node))
+              .map(({ range, id }) => ({
+                start: range.startContainer === node ? range.startOffset : 0,
+                end: range.endContainer === node ? range.endOffset : node.length,
+                id,
+              }))
+              .filter(({ start, end }) => end > start)
+            const boundaries = [...new Set(offsets.flatMap(({ start, end }) => [start, end]))].sort(
+              (a, b) => a - b,
+            )
+            for (let index = 1; index < boundaries.length; index++) {
+              const start = boundaries[index - 1],
+                end = boundaries[index]
+              const ids = offsets
+                .filter((span) => span.start <= start && end <= span.end)
+                .map((span) => span.id)
+              if (ids.length) segments.push({ node, start, end, ids })
+            }
+          }
+          for (const { node, start, end, ids } of segments.reverse()) {
+            node.splitText(end)
+            const selected = node.splitText(start)
+            const mark = document.createElement("mark")
+            mark.className = "suhui-highlight"
+            mark.dataset.suhuiHighlight = ids.join(" ")
+            selected.replaceWith(mark)
+            mark.append(selected)
           }
         }
-        for (const { node, start, end, ids } of segments.reverse()) {
-          node.splitText(end)
-          const selected = node.splitText(start)
-          const mark = document.createElement("mark")
-          mark.className = "suhui-highlight"
-          mark.dataset.suhuiHighlight = ids.join(" ")
-          selected.replaceWith(mark)
-          mark.append(selected)
-        }
+        applyVocabEchoesInContainer(original, vocabEchoTargets)
       }
 
       function clearSelection() {
@@ -665,35 +1047,68 @@
         return ""
       }
 
-      function getSelectionAnchor(allowTranslated = false) {
-        const selection = window.getSelection()
-        if (!selection?.rangeCount || selection.isCollapsed) return null
-        const range = selection.getRangeAt(0)
-        const container = range.commonAncestorContainer
-        const element = container.parentElement
-        const paragraphText =
-          selectionParagraphText(range.startContainer) || selectionParagraphText(container)
-        if (
-          allowTranslated &&
-          (translation.contains(container) || element?.closest("[data-suhui-translation]"))
-        ) {
-          const quote = collapseWhitespace(selection.toString()).trim()
-          return quote
-            ? { quote, prefix: "", suffix: "", startOffset: 0, endOffset: 0, paragraphText }
-            : null
+      function isSentenceBreak(text, dotIndex) {
+        const ch = text[dotIndex]
+        if (ch === "。" || ch === "！" || ch === "？" || ch === "!" || ch === "?" || ch === "\n") {
+          return true
         }
-        if (!original.contains(container)) return null
-        const index = buildTextIndex(original)
-        let startOffset = -1,
-          endOffset = 0
+        if (ch !== ".") return false
+        const prev = text[dotIndex - 1] ?? ""
+        const next = text[dotIndex + 1] ?? ""
+        if (/\d/.test(prev) && /\d/.test(next)) return false
+        if (next && !/[\s"'”’)\]]/.test(next)) return false
+        const beforeWordMatch = text
+          .slice(Math.max(0, dotIndex - 12), dotIndex)
+          .match(/([A-Za-z]+)$/)
+        if (beforeWordMatch) {
+          const word = beforeWordMatch[1].toLowerCase()
+          if (word.length === 1 || COMMON_ABBREVS.has(word)) return false
+        }
+        return true
+      }
+
+      function extractSentenceFromText(blockText, selStart, selEnd) {
+        if (!blockText) return ""
+        const safeStart = Math.max(0, Math.min(selStart, blockText.length))
+        const safeEnd = Math.max(safeStart, Math.min(selEnd, blockText.length))
+        let start = 0
+        for (let i = safeStart - 1; i >= 0; i--) {
+          if (isSentenceBreak(blockText, i)) {
+            start = i + 1
+            while (start < safeStart && /[\s"'”’)\]]/.test(blockText[start])) start++
+            break
+          }
+        }
+        let end = blockText.length
+        for (let i = safeEnd; i < blockText.length; i++) {
+          if (isSentenceBreak(blockText, i)) {
+            end = i + 1
+            while (end < blockText.length && /["'”’)\]]/.test(blockText[end])) end++
+            break
+          }
+        }
+        let sentence = blockText.slice(start, end).trim()
+        if (sentence.length > 650) {
+          const winStart = Math.max(0, safeStart - 200)
+          const winEnd = Math.min(blockText.length, safeEnd + 260)
+          sentence = blockText.slice(winStart, winEnd).trim()
+        }
+        return sentence
+      }
+
+      function rangeOffsetsInContainer(container, range) {
+        const index = buildTextIndex(container)
+        let startOffset = -1
+        let endOffset = 0
         for (let i = 0; i < index.positions.length; i++) {
           const point = index.positions[i]
           if (
             !point ||
             range.comparePoint(point.node, point.offset) !== 0 ||
             range.comparePoint(point.node, point.offset + 1) !== 0
-          )
+          ) {
             continue
+          }
           if (startOffset === -1) startOffset = i
           endOffset = i + 1
         }
@@ -701,6 +1116,109 @@
         while (index.text[startOffset] === " ") startOffset++
         while (index.text[endOffset - 1] === " ") endOffset--
         if (startOffset >= endOffset) return null
+        return { index, startOffset, endOffset }
+      }
+
+      function extractSentenceContext(scopeRoot, range) {
+        const startNode =
+          range.startContainer.nodeType === Node.TEXT_NODE
+            ? range.startContainer
+            : range.startContainer.childNodes[range.startOffset] || range.startContainer
+        const block = nearestBlock(startNode, scopeRoot)
+        const blockOffsets = rangeOffsetsInContainer(block, range)
+        let sentence = ""
+        let paragraph = ""
+        if (blockOffsets) {
+          paragraph = blockOffsets.index.text.slice(0, 1500).trim()
+          sentence = extractSentenceFromText(
+            blockOffsets.index.text,
+            blockOffsets.startOffset,
+            blockOffsets.endOffset,
+          )
+        } else {
+          const fallbackText = collapseWhitespace(block.textContent ?? "").trim()
+          paragraph = fallbackText.slice(0, 1500)
+          sentence = fallbackText.slice(0, 650)
+        }
+        let translationText = null
+        if (block && block !== scopeRoot) {
+          let transNode = block.nextElementSibling?.hasAttribute("data-suhui-translation")
+            ? block.nextElementSibling
+            : block.querySelector("[data-suhui-translation]")
+          if (transNode) {
+            const cleaned = collapseWhitespace(transNode.textContent ?? "").trim()
+            if (cleaned) translationText = cleaned
+          }
+        }
+        return { sentence, paragraph: paragraph || null, translation: translationText }
+      }
+
+      function getSelectionAnchor(allowTranslated = false) {
+        const selection = window.getSelection()
+        if (!selection?.rangeCount || selection.isCollapsed) return null
+        const range = selection.getRangeAt(0)
+        const container = range.commonAncestorContainer
+        const element =
+          container.nodeType === Node.ELEMENT_NODE ? container : container.parentElement
+        const paragraphText =
+          selectionParagraphText(range.startContainer) || selectionParagraphText(container)
+
+        const replyCard = element?.closest("[data-suhui-reply-id]")
+        if (replyCard && xReplies.contains(replyCard)) {
+          const replyBody = replyCard.querySelector(".suhui-x-reply-body") || replyCard
+          const offsets = rangeOffsetsInContainer(replyBody, range)
+          const quote = offsets
+            ? offsets.index.text.slice(offsets.startOffset, offsets.endOffset)
+            : collapseWhitespace(selection.toString()).trim()
+          if (!quote) return null
+          const ctx = extractSentenceContext(replyBody, range)
+          return {
+            quote,
+            startOffset: offsets ? offsets.startOffset : 0,
+            endOffset: offsets ? offsets.endOffset : quote.length,
+            prefix: offsets
+              ? offsets.index.text.slice(Math.max(0, offsets.startOffset - 32), offsets.startOffset)
+              : "",
+            suffix: offsets
+              ? offsets.index.text.slice(offsets.endOffset, offsets.endOffset + 32)
+              : "",
+            paragraphText: paragraphText || ctx.paragraph || "",
+            sentence: ctx.sentence || quote,
+            paragraph: ctx.paragraph,
+            translation: null,
+            source: "x_reply",
+          }
+        }
+
+        if (
+          allowTranslated &&
+          (translation.contains(container) || element?.closest("[data-suhui-translation]"))
+        ) {
+          const quote = collapseWhitespace(selection.toString()).trim()
+          if (!quote) return null
+          const scope = translation.contains(container)
+            ? translation
+            : element.closest("[data-suhui-translation]")
+          const ctx = extractSentenceContext(scope || translation, range)
+          return {
+            quote,
+            prefix: "",
+            suffix: "",
+            startOffset: 0,
+            endOffset: 0,
+            paragraphText,
+            sentence: ctx.sentence || quote,
+            paragraph: ctx.paragraph,
+            translation: null,
+            source: "translation",
+          }
+        }
+
+        if (!original.contains(container)) return null
+        const offsets = rangeOffsetsInContainer(original, range)
+        if (!offsets) return null
+        const { index, startOffset, endOffset } = offsets
+        const ctx = extractSentenceContext(original, range)
         return {
           quote: index.text.slice(startOffset, endOffset),
           startOffset,
@@ -708,6 +1226,336 @@
           prefix: index.text.slice(Math.max(0, startOffset - 32), startOffset),
           suffix: index.text.slice(endOffset, endOffset + 32),
           paragraphText,
+          sentence: ctx.sentence || index.text.slice(startOffset, endOffset),
+          paragraph: ctx.paragraph,
+          translation: ctx.translation,
+          source: "article",
+        }
+      }
+
+      function clearTracebackPulse() {
+        if (tracebackTimer) {
+          clearTimeout(tracebackTimer)
+          tracebackTimer = null
+        }
+        for (const root of [original, xReplies]) {
+          const spans = root.querySelectorAll("span[data-suhui-traceback]")
+          if (!spans.length) continue
+          for (const span of spans) {
+            span.replaceWith(...span.childNodes)
+          }
+          root.normalize()
+        }
+      }
+
+      function locateBestRangeInContainer(container, target) {
+        const index = buildTextIndex(container)
+        if (!index.text) return null
+        const sentence = collapseWhitespace(target.sentence ?? "").trim()
+        const quote = collapseWhitespace(target.quote ?? "").trim()
+        const prefix = collapseWhitespace(target.prefix ?? "")
+        const suffix = collapseWhitespace(target.suffix ?? "")
+
+        const pickBest = (needle, caseInsensitive = false) => {
+          if (!needle) return null
+          const hay = caseInsensitive ? index.text.toLowerCase() : index.text
+          const q = caseInsensitive ? needle.toLowerCase() : needle
+          const occs = findAllOccurrences(hay, q)
+          if (!occs.length) return null
+          let best = occs[0]
+          if (occs.length > 1) {
+            let bestScore = -Infinity
+            for (const candidate of occs) {
+              let score = contextScore(index.text, candidate, needle.length, prefix, suffix) * 10
+              if (typeof target.startOffset === "number") {
+                score -= Math.abs(candidate - target.startOffset) * 0.01
+              }
+              if (score > bestScore) {
+                bestScore = score
+                best = candidate
+              }
+            }
+          }
+          return createRange(index, best, best + needle.length)
+        }
+
+        if (sentence) {
+          const exactSentence = pickBest(sentence, false) ?? pickBest(sentence, true)
+          if (exactSentence) return exactSentence
+        }
+        if (quote) {
+          const byAnchor = locateHighlightRanges(container, [
+            {
+              id: "__traceback__",
+              quote,
+              prefix,
+              suffix,
+              startOffset: target.startOffset,
+              endOffset: target.endOffset,
+            },
+          ])[0]?.range
+          if (byAnchor) return byAnchor
+          const fallbackQuote = pickBest(quote, true)
+          if (fallbackQuote) return fallbackQuote
+        }
+        return null
+      }
+
+      function pulseRangeInContainer(container, range) {
+        const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT)
+        const segments = []
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          if (node.parentElement?.closest("[data-suhui-translation]")) continue
+          if (!range.intersectsNode(node)) continue
+          const start = range.startContainer === node ? range.startOffset : 0
+          const end = range.endContainer === node ? range.endOffset : node.length
+          if (end > start) segments.push({ node, start, end })
+        }
+        if (!segments.length) return false
+        let firstSpan = null
+        for (const { node, start, end } of segments.reverse()) {
+          node.splitText(end)
+          const selected = node.splitText(start)
+          const span = document.createElement("span")
+          span.className = "suhui-traceback-pulse"
+          span.dataset.suhuiTraceback = "true"
+          selected.replaceWith(span)
+          span.append(selected)
+          firstSpan = span
+        }
+        if (firstSpan) {
+          firstSpan.scrollIntoView({ behavior: "smooth", block: "center" })
+          tracebackTimer = setTimeout(() => {
+            clearTracebackPulse()
+            applyVocabEchoes(vocabEchoTargets)
+          }, 2600)
+          return true
+        }
+        return false
+      }
+
+      function scrollToVocabContext(target) {
+        if (!target) return false
+        clearTracebackPulse()
+        if (target.source === "x_reply") {
+          for (const body of xReplies.querySelectorAll(".suhui-x-reply-body")) {
+            const range = locateBestRangeInContainer(body, target)
+            if (range && pulseRangeInContainer(body, range)) return true
+          }
+          if (!xReplies.hidden) {
+            xReplies.scrollIntoView({ behavior: "smooth", block: "start" })
+            return true
+          }
+          return false
+        }
+        const range = locateBestRangeInContainer(original, target)
+        if (!range) return false
+        return pulseRangeInContainer(original, range)
+      }
+
+      function setXReplies(state) {
+        xRepliesState = state
+        xReplies.replaceChildren()
+        if (!state || !state.visible) {
+          xReplies.hidden = true
+          return
+        }
+        xReplies.hidden = false
+        const replies = Array.isArray(state.replies) ? state.replies : []
+
+        if (!state.fetched && !state.loading && !replies.length && !state.error) {
+          const cta = document.createElement("div")
+          cta.className = "suhui-x-replies-cta"
+          const btn = document.createElement("button")
+          btn.type = "button"
+          btn.className = "suhui-x-replies-btn"
+          btn.textContent = "展开热门回复"
+          btn.addEventListener("click", () => {
+            window.webkit.messageHandlers.suhuiReader.postMessage({
+              type: "loadXReplies",
+              force: false,
+            })
+          })
+          const hint = document.createElement("div")
+          hint.className = "suhui-x-replies-hint"
+          hint.textContent =
+            "按需拉取该推文下方的热门回复并缓存到本地，支持直接划词查词、AI 拆解与入本。"
+          cta.append(btn, hint)
+          xReplies.append(cta)
+          return
+        }
+
+        const header = document.createElement("div")
+        header.className = "suhui-x-replies-header"
+        const titleEl = document.createElement("div")
+        titleEl.className = "suhui-x-replies-title"
+        titleEl.textContent = replies.length ? "热门回复（" + replies.length + "）" : "热门回复"
+        header.append(titleEl)
+
+        const actionBtn = document.createElement("button")
+        actionBtn.type = "button"
+        actionBtn.className = "suhui-x-replies-btn-subtle"
+        actionBtn.textContent = state.loading ? "正在加载…" : "刷新"
+        actionBtn.disabled = !!state.loading
+        actionBtn.addEventListener("click", () => {
+          window.webkit.messageHandlers.suhuiReader.postMessage({
+            type: "loadXReplies",
+            force: true,
+          })
+        })
+        header.append(actionBtn)
+        xReplies.append(header)
+
+        if (state.error) {
+          const errBox = document.createElement("div")
+          errBox.className = "suhui-x-replies-cta"
+          const errText = document.createElement("div")
+          errText.className = "suhui-x-replies-error"
+          errText.textContent = state.error
+          const retryBtn = document.createElement("button")
+          retryBtn.type = "button"
+          retryBtn.className = "suhui-x-replies-btn"
+          retryBtn.textContent = "重试加载热门回复"
+          retryBtn.addEventListener("click", () => {
+            window.webkit.messageHandlers.suhuiReader.postMessage({
+              type: "loadXReplies",
+              force: true,
+            })
+          })
+          errBox.append(errText, retryBtn)
+          xReplies.append(errBox)
+        }
+
+        if (state.loading && !replies.length) {
+          const loadingNote = document.createElement("div")
+          loadingNote.className = "suhui-x-replies-hint"
+          loadingNote.textContent = "正在按需拉取热门回复…"
+          xReplies.append(loadingNote)
+          return
+        }
+
+        if (!replies.length && state.fetched && !state.error) {
+          const emptyNote = document.createElement("div")
+          emptyNote.className = "suhui-x-replies-hint"
+          emptyNote.textContent = "暂未获取到热门回复。"
+          xReplies.append(emptyNote)
+          return
+        }
+
+        const list = document.createElement("div")
+        list.className = "suhui-x-reply-list"
+        const replyIds = new Set(replies.map((r) => r.id))
+
+        for (const reply of replies) {
+          const card = document.createElement("div")
+          card.className = "suhui-x-reply-card"
+          if (reply.parentId && replyIds.has(reply.parentId)) {
+            card.classList.add("is-child")
+          }
+          card.dataset.suhuiReplyId = reply.id
+
+          const meta = document.createElement("div")
+          meta.className = "suhui-x-reply-meta"
+          const avatarURL = httpURL(reply.authorAvatar)
+          if (avatarURL) {
+            const img = document.createElement("img")
+            img.className = "suhui-x-reply-avatar"
+            img.dataset.suhuiImage = avatarURL
+            img.src = "suhui-image://asset/?url=" + encodeURIComponent(avatarURL)
+            img.alt = reply.authorName || reply.authorHandle || ""
+            meta.append(img)
+          } else {
+            const fallback = document.createElement("div")
+            fallback.className = "suhui-x-reply-avatar-fallback"
+            fallback.textContent = (reply.authorName || reply.authorHandle || "X")
+              .slice(0, 1)
+              .toUpperCase()
+            meta.append(fallback)
+          }
+
+          const author = document.createElement("div")
+          author.className = "suhui-x-reply-author"
+          const nameEl = document.createElement("span")
+          nameEl.className = "suhui-x-reply-name"
+          nameEl.textContent = reply.authorName || reply.authorHandle
+          author.append(nameEl)
+          if (reply.authorHandle) {
+            const handleEl = document.createElement("span")
+            handleEl.className = "suhui-x-reply-handle"
+            handleEl.textContent = "@" + reply.authorHandle
+            author.append(handleEl)
+          }
+          if (reply.relativeTime) {
+            const timeEl = document.createElement("span")
+            timeEl.className = "suhui-x-reply-time"
+            timeEl.textContent = "· " + reply.relativeTime
+            author.append(timeEl)
+          }
+          meta.append(author)
+          card.append(meta)
+
+          const body = document.createElement("div")
+          body.className = "suhui-x-reply-body"
+          body.append(safeFragment(reply.contentHtml || ""))
+          card.append(body)
+
+          if (Array.isArray(reply.media) && reply.media.length) {
+            const mediaWrap = document.createElement("div")
+            mediaWrap.className = "suhui-x-reply-media"
+            for (const item of reply.media) {
+              const imgUrl = httpURL(item.previewImageUrl || item.url)
+              if (!imgUrl) continue
+              const img = document.createElement("img")
+              img.dataset.suhuiImage = imgUrl
+              img.src = "suhui-image://asset/?url=" + encodeURIComponent(imgUrl)
+              img.loading = "lazy"
+              mediaWrap.append(img)
+            }
+            if (mediaWrap.childElementCount) card.append(mediaWrap)
+          }
+
+          const footer = document.createElement("div")
+          footer.className = "suhui-x-reply-footer"
+          const stats = document.createElement("div")
+          stats.className = "suhui-x-reply-stats"
+          const likes = document.createElement("span")
+          likes.textContent = "♥ " + (reply.likeCount || 0)
+          stats.append(likes)
+          if (reply.replyCount > 0) {
+            const rc = document.createElement("span")
+            rc.textContent = "回复 " + reply.replyCount
+            stats.append(rc)
+          }
+          footer.append(stats)
+
+          const copyBtn = document.createElement("button")
+          copyBtn.type = "button"
+          copyBtn.className = "suhui-x-replies-btn-subtle"
+          copyBtn.textContent = "复制"
+          copyBtn.addEventListener("click", () => {
+            const plain = collapseWhitespace(body.textContent ?? "").trim()
+            if (plain) {
+              window.webkit.messageHandlers.suhuiReader.postMessage({
+                type: "copyText",
+                text: plain,
+              })
+            }
+          })
+          footer.append(copyBtn)
+          card.append(footer)
+
+          list.append(card)
+        }
+
+        xReplies.append(list)
+        for (const body of xReplies.querySelectorAll(".suhui-x-reply-body")) {
+          applyVocabEchoesInContainer(body, vocabEchoTargets)
+        }
+      }
+
+      function scrollToXReplies() {
+        if (!xReplies.hidden) {
+          xReplies.scrollIntoView({ behavior: "smooth", block: "start" })
         }
       }
 
@@ -814,6 +1662,7 @@
           reportedScroll = false
           applyHighlights(highlights)
           applyTranslation(translationHTML, translationMode)
+          if (xRepliesState) setXReplies(xRepliesState)
         }
       }
 
@@ -821,10 +1670,14 @@
         getSelectionAnchor,
         clearSelection,
         scrollToHighlight,
+        scrollToVocabContext,
         applyHighlights,
+        applyVocabEchoes,
         applyTranslation,
         setDocument,
         setAppearance,
+        setXReplies,
+        scrollToXReplies,
       })
 
       function updateReadingProgress() {
@@ -848,7 +1701,50 @@
       )
 
       document.addEventListener("click", (event) => {
-        const image = event.target.closest("img")
+        const echo = event.target.closest(".suhui-vocab-echo[data-suhui-vocab-id]")
+        if (echo) {
+          const sel = window.getSelection()
+          if (!sel || sel.isCollapsed) {
+            event.preventDefault()
+            event.stopPropagation()
+            const range = document.createRange()
+            range.selectNodeContents(echo)
+            const replyCard = echo.closest("[data-suhui-reply-id]")
+            const isReply = !!(replyCard && xReplies.contains(replyCard))
+            const scopeRoot = isReply
+              ? replyCard.querySelector(".suhui-x-reply-body") || replyCard
+              : original
+            const offsets = rangeOffsetsInContainer(scopeRoot, range)
+            const ctx = extractSentenceContext(scopeRoot, range)
+            const surface =
+              echo.dataset.suhuiVocabSurface || collapseWhitespace(echo.textContent ?? "").trim()
+            window.webkit.messageHandlers.suhuiReader.postMessage({
+              type: "vocabEchoTap",
+              vocabId: echo.dataset.suhuiVocabId,
+              surface,
+              quote: offsets
+                ? offsets.index.text.slice(offsets.startOffset, offsets.endOffset)
+                : surface,
+              prefix: offsets
+                ? offsets.index.text.slice(
+                    Math.max(0, offsets.startOffset - 32),
+                    offsets.startOffset,
+                  )
+                : "",
+              suffix: offsets
+                ? offsets.index.text.slice(offsets.endOffset, offsets.endOffset + 32)
+                : "",
+              startOffset: offsets ? offsets.startOffset : -1,
+              endOffset: offsets ? offsets.endOffset : -1,
+              sentence: ctx.sentence || surface,
+              paragraph: ctx.paragraph || "",
+              translation: ctx.translation || "",
+              source: isReply ? "x_reply" : "article",
+            })
+            return
+          }
+        }
+        const image = event.target.closest("img:not(.suhui-x-reply-avatar)")
         const link = event.target.closest("a[href]")
         const imageURL = httpURL(image?.dataset.suhuiImage || image?.currentSrc)
         const linkURL = httpURL(link?.getAttribute("href"))

@@ -324,6 +324,7 @@ it("cold starts the Node bundle and shuts down on SIGTERM with exit code 0", asy
       () => {
         const match = stdout.match(/Suhui server listening on (http:\/\/127\.0\.0\.1:\d+)/)
         expect(match?.[1], stdout + stderr).toBeDefined()
+        expect(stdout, stdout + stderr).toContain(`Local QR page: ${match![1]!}/pair`)
         return match![1]!
       },
       { timeout: 5000 },

@@ -2,7 +2,7 @@ import Foundation
 import SQLite3
 
 public actor SQLiteStore {
-    public struct StoreError: Error, Sendable {
+    public struct StoreError: Error, Sendable, Equatable {
         public let code: Int32
         public let message: String
     }
@@ -58,6 +58,34 @@ public actor SQLiteStore {
                 retry_count INTEGER NOT NULL, last_error TEXT
             );
             CREATE TABLE IF NOT EXISTS sync_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS vocab_items (
+                id TEXT PRIMARY KEY, lang TEXT NOT NULL, term TEXT NOT NULL, lemma TEXT NOT NULL,
+                phonetic TEXT, dict_summary TEXT, ai_note TEXT, status TEXT NOT NULL DEFAULT 'new',
+                review_count INTEGER NOT NULL DEFAULT 0, review_state_json TEXT, due_at INTEGER,
+                last_reviewed_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, deleted_at INTEGER
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS unq_vocab_items_lang_lemma ON vocab_items (lang, lemma);
+            CREATE INDEX IF NOT EXISTS idx_vocab_items_lang_status_updated ON vocab_items (lang, status, updated_at);
+            CREATE INDEX IF NOT EXISTS idx_vocab_items_due_at ON vocab_items (due_at);
+            CREATE INDEX IF NOT EXISTS idx_vocab_items_updated_at ON vocab_items (updated_at);
+            CREATE TABLE IF NOT EXISTS vocab_contexts (
+                id TEXT PRIMARY KEY, vocab_id TEXT NOT NULL, entry_id TEXT NOT NULL, source TEXT NOT NULL,
+                sentence TEXT NOT NULL, translation TEXT, quote TEXT NOT NULL,
+                prefix TEXT NOT NULL DEFAULT '', suffix TEXT NOT NULL DEFAULT '',
+                start_offset INTEGER, end_offset INTEGER,
+                created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, deleted_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_vocab_contexts_vocab_created ON vocab_contexts (vocab_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_vocab_contexts_entry ON vocab_contexts (entry_id);
+            CREATE INDEX IF NOT EXISTS idx_vocab_contexts_updated_at ON vocab_contexts (updated_at);
+            CREATE TABLE IF NOT EXISTS x_entry_replies (
+                id TEXT PRIMARY KEY, entry_id TEXT NOT NULL, parent_id TEXT,
+                author_name TEXT NOT NULL, author_handle TEXT NOT NULL, author_avatar TEXT,
+                content_html TEXT NOT NULL, media_json TEXT, published_at INTEGER NOT NULL,
+                like_count INTEGER NOT NULL DEFAULT 0, reply_count INTEGER NOT NULL DEFAULT 0,
+                fetched_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_x_entry_replies_entry_published ON x_entry_replies (entry_id, published_at);
             """)
         try db.registerSearchFunctions()
         self.db = db
@@ -156,6 +184,28 @@ public actor SQLiteStore {
                         .integer(highlight.endOffset.map(Int64.init)), .text(highlight.status), .integer(highlight.createdAt),
                         .integer(highlight.updatedAt), .integer(highlight.deletedAt),
                     ])
+            }
+            let queuedVocabIDs = Set(allPending.compactMap { op -> String? in
+                switch op.action {
+                case .upsertVocab, .updateVocab, .reviewVocab, .deleteVocab: op.vocabID
+                default: nil
+                }
+            })
+            let queuedDeletedVocabIDs = Set(allPending.compactMap { op -> String? in
+                if case let .deleteVocab(id) = op.action { return id }
+                return nil
+            })
+            let queuedVocabContextIDs = Set(allPending.compactMap(\.vocabContextID))
+            if let vocabItems = delta.vocabItems {
+                for item in vocabItems where !queuedVocabIDs.contains(item.id) {
+                    try upsertVocabItemFromSync(item, protectedVocabIDs: queuedVocabIDs)
+                }
+            }
+            if let vocabContexts = delta.vocabContexts {
+                for ctx in vocabContexts
+                where !queuedVocabContextIDs.contains(ctx.id) && !queuedDeletedVocabIDs.contains(ctx.vocabId) {
+                    try upsertVocabContextFromSync(ctx)
+                }
             }
             // Partial pages are safe to reapply if the next request fails.
             if !delta.hasMoreEntries {
@@ -857,8 +907,901 @@ public actor SQLiteStore {
                 DELETE FROM translations;
                 DELETE FROM pending_ops;
                 DELETE FROM sync_meta;
+                DELETE FROM vocab_items;
+                DELETE FROM vocab_contexts;
+                DELETE FROM x_entry_replies;
                 """)
         }
+    }
+
+    // MARK: - Vocabulary Storage & Outbox
+
+    public func loadVocabItem(id: String, includeDeleted: Bool = false) throws -> VocabItem? {
+        try db.rows("""
+            SELECT id, lang, term, lemma, phonetic, dict_summary, ai_note, status, review_count,
+                review_state_json, due_at, last_reviewed_at, created_at, updated_at, deleted_at
+            FROM vocab_items
+            WHERE id = ? AND (? OR deleted_at IS NULL)
+            LIMIT 1
+            """, [.text(id), .bool(includeDeleted)]) { try decodeVocabItem($0) }.first
+    }
+
+    public func loadVocabItem(lang: String, lemma: String, includeDeleted: Bool = false) throws -> VocabItem? {
+        let normalizedLang = try requireNonEmpty(lang, field: "lang").lowercased()
+        let normalizedLemma = try requireNonEmpty(lemma, field: "lemma").lowercased()
+        return try db.rows("""
+            SELECT id, lang, term, lemma, phonetic, dict_summary, ai_note, status, review_count,
+                review_state_json, due_at, last_reviewed_at, created_at, updated_at, deleted_at
+            FROM vocab_items
+            WHERE lang = ? AND lemma = ? AND (? OR deleted_at IS NULL)
+            LIMIT 1
+            """, [.text(normalizedLang), .text(normalizedLemma), .bool(includeDeleted)]) { try decodeVocabItem($0) }.first
+    }
+
+    public func loadVocabItemWithContexts(id: String) throws -> VocabItemWithContexts? {
+        guard let item = try loadVocabItem(id: id) else { return nil }
+        let contexts = try loadVocabContextsWithEntry(vocabIDs: [item.id])
+        return VocabItemWithContexts(item: item, contexts: contexts)
+    }
+
+    public func loadActiveVocabItems(lang: String, statuses: [VocabStatus]? = nil) throws -> [VocabItem] {
+        let normalizedLang = try requireNonEmpty(lang, field: "lang").lowercased()
+        if let statuses, !statuses.isEmpty {
+            return try db.rows("""
+                SELECT id, lang, term, lemma, phonetic, dict_summary, ai_note, status, review_count,
+                    review_state_json, due_at, last_reviewed_at, created_at, updated_at, deleted_at
+                FROM vocab_items
+                WHERE lang = ? AND deleted_at IS NULL
+                  AND status IN (SELECT value FROM json_each(?))
+                ORDER BY updated_at DESC, id DESC
+                """, [.text(normalizedLang), .text(try json(statuses.map(\.rawValue)))]) { try decodeVocabItem($0) }
+        }
+        return try db.rows("""
+            SELECT id, lang, term, lemma, phonetic, dict_summary, ai_note, status, review_count,
+                review_state_json, due_at, last_reviewed_at, created_at, updated_at, deleted_at
+            FROM vocab_items
+            WHERE lang = ? AND deleted_at IS NULL
+            ORDER BY updated_at DESC, id DESC
+            """, [.text(normalizedLang)]) { try decodeVocabItem($0) }
+    }
+
+    /// Upsert a vocab item keyed by `(lang, lemma)` with clean soft-delete revival.
+    @discardableResult
+    public func upsertVocabItem(_ input: VocabUpsertInput, enqueue: Bool = false) throws -> VocabItem {
+        let lang = try requireNonEmpty(input.lang, field: "lang").lowercased()
+        let lemma = try requireNonEmpty(input.lemma, field: "lemma").lowercased()
+        let term = try requireNonEmpty(input.term, field: "term")
+        let now = input.now ?? Self.now
+
+        var saved: VocabItem!
+        try db.transaction {
+            let existing = try loadVocabItem(lang: lang, lemma: lemma, includeDeleted: true)
+            let isRevive = existing != nil && existing?.deletedAt != nil
+            let isBrandNew = existing == nil
+
+            let item: VocabItem
+            if let existing, !isRevive {
+                item = VocabItem(
+                    id: existing.id,
+                    lang: lang,
+                    term: term,
+                    lemma: lemma,
+                    phonetic: input.phonetic ?? existing.phonetic,
+                    dictSummary: input.dictSummary ?? existing.dictSummary,
+                    aiNote: input.aiNote ?? existing.aiNote,
+                    status: input.status ?? existing.status,
+                    reviewCount: input.reviewCount ?? existing.reviewCount,
+                    reviewState: input.reviewState ?? existing.reviewState,
+                    dueAt: input.dueAt ?? existing.dueAt,
+                    lastReviewedAt: input.lastReviewedAt ?? existing.lastReviewedAt,
+                    createdAt: existing.createdAt,
+                    updatedAt: now,
+                    deletedAt: nil
+                )
+            } else {
+                let requestedID = input.id?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedID = existing?.id ?? ((requestedID?.isEmpty == false ? requestedID : nil) ?? UUID().uuidString)
+                item = VocabItem(
+                    id: resolvedID,
+                    lang: lang,
+                    term: term,
+                    lemma: lemma,
+                    phonetic: input.phonetic,
+                    dictSummary: input.dictSummary,
+                    aiNote: input.aiNote,
+                    status: input.status ?? .new,
+                    reviewCount: input.reviewCount ?? 0,
+                    reviewState: input.reviewState,
+                    dueAt: input.dueAt,
+                    lastReviewedAt: input.lastReviewedAt,
+                    createdAt: existing?.createdAt ?? now,
+                    updatedAt: now,
+                    deletedAt: nil
+                )
+            }
+
+            try writeVocabItem(item)
+            saved = item
+
+            if enqueue {
+                let queuedInput = VocabUpsertInput(
+                    id: item.id,
+                    lang: item.lang,
+                    term: item.term,
+                    lemma: item.lemma,
+                    phonetic: input.phonetic,
+                    dictSummary: input.dictSummary,
+                    aiNote: input.aiNote,
+                    status: input.status ?? (isBrandNew || isRevive ? item.status : nil),
+                    reviewCount: input.reviewCount,
+                    reviewState: input.reviewState,
+                    dueAt: input.dueAt,
+                    lastReviewedAt: input.lastReviewedAt,
+                    now: now
+                )
+                try enqueuePendingOp(.init(
+                    id: isBrandNew ? item.id : UUID().uuidString,
+                    action: .upsertVocab(queuedInput),
+                    createdAt: now
+                ))
+            }
+        }
+        return saved
+    }
+
+    @discardableResult
+    public func stageVocabUpsert(_ input: VocabUpsertInput) throws -> VocabItem {
+        try upsertVocabItem(input, enqueue: true)
+    }
+
+    @discardableResult
+    public func updateVocabItem(
+        id: String,
+        patch: VocabUpdateInput,
+        enqueue: Bool = false
+    ) throws -> VocabItem? {
+        var updated: VocabItem?
+        try db.transaction {
+            guard let existing = try loadVocabItem(id: id) else { return }
+            let now = patch.updatedAt ?? Self.now
+            let nextTerm = try patch.term.map { try requireNonEmpty($0, field: "term") } ?? existing.term
+            let next = VocabItem(
+                id: existing.id,
+                lang: existing.lang,
+                term: nextTerm,
+                lemma: existing.lemma,
+                phonetic: patch.phonetic ?? existing.phonetic,
+                dictSummary: patch.dictSummary ?? existing.dictSummary,
+                aiNote: patch.aiNote ?? existing.aiNote,
+                status: patch.status ?? existing.status,
+                reviewCount: patch.reviewCount ?? existing.reviewCount,
+                reviewState: patch.reviewState ?? existing.reviewState,
+                dueAt: patch.dueAt ?? existing.dueAt,
+                lastReviewedAt: patch.lastReviewedAt ?? existing.lastReviewedAt,
+                createdAt: existing.createdAt,
+                updatedAt: now,
+                deletedAt: nil
+            )
+            try writeVocabItem(next)
+            updated = next
+            if enqueue {
+                try enqueuePendingOp(.init(action: .updateVocab(id: id, patch: patch), createdAt: now))
+            }
+        }
+        return updated
+    }
+
+    @discardableResult
+    public func stageVocabUpdate(id: String, patch: VocabUpdateInput) throws -> VocabItem? {
+        try updateVocabItem(id: id, patch: patch, enqueue: true)
+    }
+
+    @discardableResult
+    public func recordVocabReview(
+        id: String,
+        rating: VocabReviewRating,
+        now: Int64 = Int64(Date().timeIntervalSince1970 * 1_000),
+        enqueue: Bool = false
+    ) throws -> VocabItem? {
+        var updated: VocabItem?
+        try db.transaction {
+            guard let existing = try loadVocabItem(id: id) else { return }
+            let schedule = try FSRSReviewScheduler.schedule(item: existing, rating: rating, now: now)
+            let next = FSRSReviewScheduler.applying(schedule, to: existing)
+            try writeVocabItem(next)
+            updated = next
+            if enqueue {
+                try enqueuePendingOp(.init(
+                    action: .reviewVocab(id: id, rating: rating, reviewedAt: now),
+                    createdAt: now
+                ))
+            }
+        }
+        return updated
+    }
+
+    @discardableResult
+    public func stageVocabReview(
+        id: String,
+        rating: VocabReviewRating,
+        now: Int64 = Int64(Date().timeIntervalSince1970 * 1_000)
+    ) throws -> VocabItem? {
+        try recordVocabReview(id: id, rating: rating, now: now, enqueue: true)
+    }
+
+    @discardableResult
+    public func deleteVocabItem(
+        id: String,
+        deletedAt: Int64 = Int64(Date().timeIntervalSince1970 * 1_000),
+        enqueue: Bool = false
+    ) throws -> Bool {
+        var didDelete = false
+        try db.transaction {
+            guard try loadVocabItem(id: id) != nil else { return }
+            try db.run(
+                "UPDATE vocab_items SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
+                [.integer(deletedAt), .integer(deletedAt), .text(id)]
+            )
+            try db.run(
+                "UPDATE vocab_contexts SET deleted_at = ?, updated_at = ? WHERE vocab_id = ? AND deleted_at IS NULL",
+                [.integer(deletedAt), .integer(deletedAt), .text(id)]
+            )
+            didDelete = true
+            if enqueue {
+                let pendingForVocab = try loadPendingOps().filter { $0.vocabID == id }
+                let createdLocallyOnly = pendingForVocab.contains { $0.id == id }
+                for op in pendingForVocab {
+                    try removePendingOp(id: op.id)
+                }
+                if !createdLocallyOnly {
+                    try enqueuePendingOp(.init(action: .deleteVocab(id: id), createdAt: deletedAt))
+                }
+            }
+        }
+        return didDelete
+    }
+
+    @discardableResult
+    public func stageVocabDelete(
+        id: String,
+        deletedAt: Int64 = Int64(Date().timeIntervalSince1970 * 1_000)
+    ) throws -> Bool {
+        try deleteVocabItem(id: id, deletedAt: deletedAt, enqueue: true)
+    }
+
+    /// Attach a sentence context to a vocab item, deduplicating identical occurrences within `(vocabId, entryId, source)`.
+    @discardableResult
+    public func attachVocabContext(_ input: VocabContextAttachInput, enqueue: Bool = false) throws -> VocabContext {
+        let vocabId = try requireNonEmpty(input.vocabId, field: "vocabId")
+        let entryId = try requireNonEmpty(input.entryId, field: "entryId")
+        let sentence = try requireNonEmpty(input.sentence, field: "sentence")
+        let quote = try requireNonEmpty(input.quote, field: "quote")
+        let now = input.now ?? Self.now
+
+        var saved: VocabContext!
+        try db.transaction {
+            let existingRows = try db.rows("""
+                SELECT id, vocab_id, entry_id, source, sentence, translation, quote, prefix, suffix,
+                    start_offset, end_offset, created_at, updated_at, deleted_at
+                FROM vocab_contexts
+                WHERE vocab_id = ? AND entry_id = ? AND source = ? AND deleted_at IS NULL
+                """, [.text(vocabId), .text(entryId), .text(input.source.rawValue)]) { try decodeVocabContext($0) }
+
+            let normalizedSentence = collapseArticleWhitespace(sentence).lowercased()
+            let normalizedQuote = collapseArticleWhitespace(quote).lowercased()
+
+            let duplicate = existingRows.first { row in
+                if let start = input.startOffset, let end = input.endOffset,
+                   row.startOffset == start, row.endOffset == end,
+                   collapseArticleWhitespace(row.quote).lowercased() == normalizedQuote {
+                    return true
+                }
+                return collapseArticleWhitespace(row.sentence).lowercased() == normalizedSentence
+                    && collapseArticleWhitespace(row.quote).lowercased() == normalizedQuote
+            }
+
+            if let duplicate {
+                let needsUpdate =
+                    (input.translation != nil && input.translation != duplicate.translation)
+                    || (input.startOffset != nil && duplicate.startOffset == nil)
+                    || (input.endOffset != nil && duplicate.endOffset == nil)
+                    || (!input.prefix.isEmpty && duplicate.prefix.isEmpty)
+                    || (!input.suffix.isEmpty && duplicate.suffix.isEmpty)
+
+                if !needsUpdate {
+                    saved = duplicate
+                    return
+                }
+
+                let merged = VocabContext(
+                    id: duplicate.id,
+                    vocabId: duplicate.vocabId,
+                    entryId: duplicate.entryId,
+                    source: duplicate.source,
+                    sentence: duplicate.sentence,
+                    translation: input.translation ?? duplicate.translation,
+                    quote: duplicate.quote,
+                    prefix: input.prefix.isEmpty ? duplicate.prefix : input.prefix,
+                    suffix: input.suffix.isEmpty ? duplicate.suffix : input.suffix,
+                    startOffset: input.startOffset ?? duplicate.startOffset,
+                    endOffset: input.endOffset ?? duplicate.endOffset,
+                    createdAt: duplicate.createdAt,
+                    updatedAt: now,
+                    deletedAt: nil
+                )
+                try writeVocabContext(merged)
+                saved = merged
+            } else {
+                let requestedID = input.id?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedID = (requestedID?.isEmpty == false ? requestedID : nil) ?? UUID().uuidString
+                let created = VocabContext(
+                    id: resolvedID,
+                    vocabId: vocabId,
+                    entryId: entryId,
+                    source: input.source,
+                    sentence: sentence,
+                    translation: input.translation,
+                    quote: quote,
+                    prefix: input.prefix,
+                    suffix: input.suffix,
+                    startOffset: input.startOffset,
+                    endOffset: input.endOffset,
+                    createdAt: now,
+                    updatedAt: now,
+                    deletedAt: nil
+                )
+                try writeVocabContext(created)
+                saved = created
+            }
+
+            if enqueue {
+                let queuedInput = VocabContextAttachInput(
+                    id: saved.id,
+                    vocabId: saved.vocabId,
+                    entryId: saved.entryId,
+                    source: saved.source,
+                    sentence: saved.sentence,
+                    translation: saved.translation,
+                    quote: saved.quote,
+                    prefix: saved.prefix,
+                    suffix: saved.suffix,
+                    startOffset: saved.startOffset,
+                    endOffset: saved.endOffset,
+                    now: now
+                )
+                let action = PendingOutboxOp.Action.attachVocabContext(queuedInput)
+                if try loadPendingOps().contains(where: { $0.id == saved.id }) {
+                    try db.run("UPDATE pending_ops SET payload_json = ? WHERE id = ?", [
+                        .text(try json(action)), .text(saved.id),
+                    ])
+                } else {
+                    try enqueuePendingOp(.init(id: saved.id, action: action, createdAt: now))
+                }
+            }
+        }
+        return saved
+    }
+
+    @discardableResult
+    public func stageVocabContextAttach(_ input: VocabContextAttachInput) throws -> VocabContext {
+        try attachVocabContext(input, enqueue: true)
+    }
+
+    public func loadVocabContexts(entryId: String) throws -> [VocabContext] {
+        try db.rows("""
+            SELECT id, vocab_id, entry_id, source, sentence, translation, quote, prefix, suffix,
+                start_offset, end_offset, created_at, updated_at, deleted_at
+            FROM vocab_contexts
+            WHERE entry_id = ? AND deleted_at IS NULL
+            ORDER BY CASE WHEN start_offset IS NULL THEN 1 ELSE 0 END ASC, start_offset ASC, created_at ASC
+            """, [.text(entryId)]) { try decodeVocabContext($0) }
+    }
+
+    public func loadVocabList(
+        lang: String? = nil,
+        status: VocabStatus? = nil,
+        sourceType: VocabSourceFilter = .all,
+        query: String? = nil,
+        limit: Int = 50,
+        offset: Int = 0,
+        includeDeleted: Bool = false
+    ) throws -> VocabListResult {
+        let clampedLimit = max(1, min(limit, 500))
+        let clampedOffset = max(0, offset)
+        var filters = ["1 = 1"]
+        var args: [SQLValue] = []
+
+        if !includeDeleted {
+            filters.append("v.deleted_at IS NULL")
+        }
+        if let lang = lang?.trimmingCharacters(in: .whitespacesAndNewlines), !lang.isEmpty {
+            filters.append("v.lang = ?")
+            args.append(.text(lang.lowercased()))
+        }
+        if let status {
+            filters.append("v.status = ?")
+            args.append(.text(status.rawValue))
+        }
+        if sourceType == .x {
+            filters.append("""
+                EXISTS (
+                    SELECT 1 FROM vocab_contexts c
+                    LEFT JOIN entries e ON e.id = c.entry_id
+                    LEFT JOIN feeds f ON f.id = e.feed_id
+                    WHERE c.vocab_id = v.id AND c.deleted_at IS NULL
+                      AND (c.source = 'x_reply' OR lower(coalesce(json_extract(f.json, '$.url'), '')) LIKE 'x://%')
+                )
+                """)
+        } else if sourceType == .rss {
+            filters.append("""
+                EXISTS (
+                    SELECT 1 FROM vocab_contexts c
+                    LEFT JOIN entries e ON e.id = c.entry_id
+                    LEFT JOIN feeds f ON f.id = e.feed_id
+                    WHERE c.vocab_id = v.id AND c.deleted_at IS NULL
+                      AND c.source <> 'x_reply'
+                      AND lower(coalesce(json_extract(f.json, '$.url'), '')) NOT LIKE 'x://%'
+                )
+                """)
+        }
+        if let keyword = query?.trimmingCharacters(in: .whitespacesAndNewlines), !keyword.isEmpty {
+            filters.append("""
+                (
+                    suhui_contains(v.term, ?)
+                    OR suhui_contains(v.lemma, ?)
+                    OR suhui_contains(v.dict_summary, ?)
+                    OR suhui_contains(v.ai_note, ?)
+                    OR EXISTS (
+                        SELECT 1 FROM vocab_contexts c
+                        WHERE c.vocab_id = v.id AND c.deleted_at IS NULL
+                          AND (
+                              suhui_contains(c.sentence, ?)
+                              OR suhui_contains(c.translation, ?)
+                              OR suhui_contains(c.quote, ?)
+                          )
+                    )
+                )
+                """)
+            for _ in 0..<7 { args.append(.text(keyword)) }
+        }
+
+        let whereClause = filters.joined(separator: " AND ")
+        let total = try db.rows("SELECT count(*) FROM vocab_items v WHERE \(whereClause)", args) {
+            Int($0.integer(0)!)
+        }[0]
+
+        var pageArgs = args
+        pageArgs.append(.integer(Int64(clampedLimit)))
+        pageArgs.append(.integer(Int64(clampedOffset)))
+        let items = try db.rows("""
+            SELECT v.id, v.lang, v.term, v.lemma, v.phonetic, v.dict_summary, v.ai_note, v.status,
+                v.review_count, v.review_state_json, v.due_at, v.last_reviewed_at, v.created_at,
+                v.updated_at, v.deleted_at
+            FROM vocab_items v
+            WHERE \(whereClause)
+            ORDER BY v.updated_at DESC, v.id DESC
+            LIMIT ? OFFSET ?
+            """, pageArgs) { try decodeVocabItem($0) }
+
+        return VocabListResult(items: try hydrateVocabContexts(items), total: total)
+    }
+
+    public func loadDueVocabItems(
+        now: Int64 = Int64(Date().timeIntervalSince1970 * 1_000),
+        lang: String? = nil,
+        limit: Int = 20,
+        includeNew: Bool = true
+    ) throws -> [VocabItemWithContexts] {
+        let clampedLimit = max(1, min(limit, 200))
+        var filters = ["deleted_at IS NULL", "status <> 'mastered'"]
+        var args: [SQLValue] = []
+
+        if let lang = lang?.trimmingCharacters(in: .whitespacesAndNewlines), !lang.isEmpty {
+            filters.append("lang = ?")
+            args.append(.text(lang.lowercased()))
+        }
+        if includeNew {
+            filters.append("(due_at IS NULL OR due_at <= ?)")
+            args.append(.integer(now))
+        } else {
+            filters.append("due_at IS NOT NULL AND due_at <= ?")
+            args.append(.integer(now))
+        }
+        args.append(.integer(Int64(clampedLimit)))
+
+        let items = try db.rows("""
+            SELECT id, lang, term, lemma, phonetic, dict_summary, ai_note, status, review_count,
+                review_state_json, due_at, last_reviewed_at, created_at, updated_at, deleted_at
+            FROM vocab_items
+            WHERE \(filters.joined(separator: " AND "))
+            ORDER BY CASE WHEN due_at IS NULL THEN 1 ELSE 0 END ASC, due_at ASC, created_at ASC, id ASC
+            LIMIT ?
+            """, args) { try decodeVocabItem($0) }
+
+        return try hydrateVocabContexts(items)
+    }
+
+    func finishVocabOp(_ op: PendingOutboxOp, item: VocabItem) throws {
+        try db.transaction {
+            if let localID = op.vocabID, localID != item.id {
+                try db.run("UPDATE vocab_contexts SET vocab_id = ? WHERE vocab_id = ?", [.text(item.id), .text(localID)])
+                try remapPendingVocabID(from: localID, to: item.id, excludingOpID: op.id)
+                try db.run("DELETE FROM vocab_items WHERE id = ?", [.text(localID)])
+            }
+            if let conflicting = try loadVocabItem(lang: item.lang, lemma: item.lemma, includeDeleted: true),
+               conflicting.id != item.id {
+                try db.run("UPDATE vocab_contexts SET vocab_id = ? WHERE vocab_id = ?", [.text(item.id), .text(conflicting.id)])
+                try remapPendingVocabID(from: conflicting.id, to: item.id, excludingOpID: op.id)
+                try db.run("DELETE FROM vocab_items WHERE id = ?", [.text(conflicting.id)])
+            }
+            try writeVocabItem(item)
+            try removePendingOp(id: op.id)
+        }
+    }
+
+    func finishVocabContextOp(_ op: PendingOutboxOp, context: VocabContext) throws {
+        try db.transaction {
+            if let localID = op.vocabContextID, localID != context.id {
+                try db.run("DELETE FROM vocab_contexts WHERE id = ?", [.text(localID)])
+            }
+            try writeVocabContext(context)
+            try removePendingOp(id: op.id)
+        }
+    }
+
+    private func remapPendingVocabID(from oldID: String, to newID: String, excludingOpID: String) throws {
+        for pending in try loadPendingOps() where pending.id != excludingOpID && pending.vocabID == oldID {
+            let remapped: PendingOutboxOp.Action?
+            switch pending.action {
+            case let .upsertVocab(input):
+                remapped = .upsertVocab(VocabUpsertInput(
+                    id: newID, lang: input.lang, term: input.term, lemma: input.lemma,
+                    phonetic: input.phonetic, dictSummary: input.dictSummary, aiNote: input.aiNote,
+                    status: input.status, reviewCount: input.reviewCount, reviewState: input.reviewState,
+                    dueAt: input.dueAt, lastReviewedAt: input.lastReviewedAt, now: input.now
+                ))
+            case let .updateVocab(_, patch):
+                remapped = .updateVocab(id: newID, patch: patch)
+            case let .reviewVocab(_, rating, reviewedAt):
+                remapped = .reviewVocab(id: newID, rating: rating, reviewedAt: reviewedAt)
+            case .deleteVocab:
+                remapped = .deleteVocab(id: newID)
+            case let .attachVocabContext(input):
+                remapped = .attachVocabContext(VocabContextAttachInput(
+                    id: input.id, vocabId: newID, entryId: input.entryId, source: input.source,
+                    sentence: input.sentence, translation: input.translation, quote: input.quote,
+                    prefix: input.prefix, suffix: input.suffix,
+                    startOffset: input.startOffset, endOffset: input.endOffset, now: input.now
+                ))
+            default:
+                remapped = nil
+            }
+            if let remapped {
+                try db.run("UPDATE pending_ops SET payload_json = ? WHERE id = ?", [.text(try json(remapped)), .text(pending.id)])
+            }
+        }
+    }
+
+    private func upsertVocabItemFromSync(_ item: VocabItem, protectedVocabIDs: Set<String>) throws {
+        let normalizedLang = item.lang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedLemma = item.lemma.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedTerm = item.term.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !item.id.isEmpty, !normalizedLang.isEmpty, !normalizedLemma.isEmpty, !normalizedTerm.isEmpty else {
+            return
+        }
+        let normalized = VocabItem(
+            id: item.id, lang: normalizedLang, term: normalizedTerm, lemma: normalizedLemma,
+            phonetic: item.phonetic, dictSummary: item.dictSummary, aiNote: item.aiNote,
+            status: item.status, reviewCount: item.reviewCount, reviewState: item.reviewState,
+            dueAt: item.dueAt, lastReviewedAt: item.lastReviewedAt,
+            createdAt: item.createdAt, updatedAt: item.updatedAt, deletedAt: item.deletedAt
+        )
+
+        if let existingById = try loadVocabItem(id: normalized.id, includeDeleted: true) {
+            if existingById.updatedAt > normalized.updatedAt { return }
+            if let byLemma = try loadVocabItem(lang: normalized.lang, lemma: normalized.lemma, includeDeleted: true),
+               byLemma.id != normalized.id {
+                if protectedVocabIDs.contains(byLemma.id) || byLemma.updatedAt > normalized.updatedAt { return }
+                try db.run("UPDATE vocab_contexts SET vocab_id = ? WHERE vocab_id = ?", [.text(normalized.id), .text(byLemma.id)])
+                try db.run("DELETE FROM vocab_items WHERE id = ?", [.text(byLemma.id)])
+            }
+            try writeVocabItem(normalized)
+            return
+        }
+
+        if let existingByLemma = try loadVocabItem(lang: normalized.lang, lemma: normalized.lemma, includeDeleted: true) {
+            if protectedVocabIDs.contains(existingByLemma.id) || existingByLemma.updatedAt > normalized.updatedAt {
+                return
+            }
+            try db.run("UPDATE vocab_contexts SET vocab_id = ? WHERE vocab_id = ?", [.text(normalized.id), .text(existingByLemma.id)])
+            try db.run("DELETE FROM vocab_items WHERE id = ?", [.text(existingByLemma.id)])
+            try writeVocabItem(normalized)
+            return
+        }
+
+        try writeVocabItem(normalized)
+    }
+
+    private func upsertVocabContextFromSync(_ ctx: VocabContext) throws {
+        guard !ctx.id.isEmpty, !ctx.vocabId.isEmpty, !ctx.entryId.isEmpty else { return }
+        try db.run("""
+            INSERT INTO vocab_contexts (
+                id, vocab_id, entry_id, source, sentence, translation, quote, prefix, suffix,
+                start_offset, end_offset, created_at, updated_at, deleted_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                vocab_id = excluded.vocab_id,
+                entry_id = excluded.entry_id,
+                source = excluded.source,
+                sentence = excluded.sentence,
+                translation = excluded.translation,
+                quote = excluded.quote,
+                prefix = excluded.prefix,
+                suffix = excluded.suffix,
+                start_offset = excluded.start_offset,
+                end_offset = excluded.end_offset,
+                updated_at = excluded.updated_at,
+                deleted_at = excluded.deleted_at
+            WHERE excluded.updated_at >= vocab_contexts.updated_at
+            """, [
+                .text(ctx.id), .text(ctx.vocabId), .text(ctx.entryId), .text(ctx.source.rawValue),
+                .text(ctx.sentence), .text(ctx.translation), .text(ctx.quote), .text(ctx.prefix),
+                .text(ctx.suffix), .integer(ctx.startOffset.map(Int64.init)), .integer(ctx.endOffset.map(Int64.init)),
+                .integer(ctx.createdAt), .integer(ctx.updatedAt), .integer(ctx.deletedAt),
+            ])
+    }
+
+    private func writeVocabItem(_ item: VocabItem) throws {
+        let stateJson = try item.reviewState.map(json)
+        try db.run("""
+            INSERT INTO vocab_items (
+                id, lang, term, lemma, phonetic, dict_summary, ai_note, status, review_count,
+                review_state_json, due_at, last_reviewed_at, created_at, updated_at, deleted_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                lang = excluded.lang,
+                term = excluded.term,
+                lemma = excluded.lemma,
+                phonetic = excluded.phonetic,
+                dict_summary = excluded.dict_summary,
+                ai_note = excluded.ai_note,
+                status = excluded.status,
+                review_count = excluded.review_count,
+                review_state_json = excluded.review_state_json,
+                due_at = excluded.due_at,
+                last_reviewed_at = excluded.last_reviewed_at,
+                updated_at = excluded.updated_at,
+                deleted_at = excluded.deleted_at
+            """, [
+                .text(item.id), .text(item.lang), .text(item.term), .text(item.lemma),
+                .text(item.phonetic), .text(item.dictSummary), .text(item.aiNote), .text(item.status.rawValue),
+                .integer(Int64(item.reviewCount)), .text(stateJson), .integer(item.dueAt),
+                .integer(item.lastReviewedAt), .integer(item.createdAt), .integer(item.updatedAt),
+                .integer(item.deletedAt),
+            ])
+    }
+
+    private func writeVocabContext(_ ctx: VocabContext) throws {
+        try db.run("""
+            INSERT INTO vocab_contexts (
+                id, vocab_id, entry_id, source, sentence, translation, quote, prefix, suffix,
+                start_offset, end_offset, created_at, updated_at, deleted_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                vocab_id = excluded.vocab_id,
+                entry_id = excluded.entry_id,
+                source = excluded.source,
+                sentence = excluded.sentence,
+                translation = excluded.translation,
+                quote = excluded.quote,
+                prefix = excluded.prefix,
+                suffix = excluded.suffix,
+                start_offset = excluded.start_offset,
+                end_offset = excluded.end_offset,
+                updated_at = excluded.updated_at,
+                deleted_at = excluded.deleted_at
+            """, [
+                .text(ctx.id), .text(ctx.vocabId), .text(ctx.entryId), .text(ctx.source.rawValue),
+                .text(ctx.sentence), .text(ctx.translation), .text(ctx.quote), .text(ctx.prefix),
+                .text(ctx.suffix), .integer(ctx.startOffset.map(Int64.init)), .integer(ctx.endOffset.map(Int64.init)),
+                .integer(ctx.createdAt), .integer(ctx.updatedAt), .integer(ctx.deletedAt),
+            ])
+    }
+
+    private func loadVocabContextsWithEntry(vocabIDs: [String]) throws -> [VocabContextWithEntry] {
+        guard !vocabIDs.isEmpty else { return [] }
+        return try db.rows("""
+            SELECT c.id, c.vocab_id, c.entry_id, c.source, c.sentence, c.translation, c.quote,
+                c.prefix, c.suffix, c.start_offset, c.end_offset, c.created_at, c.updated_at, c.deleted_at,
+                e.id, e.title, e.url, e.feed_id, f.title, json_extract(f.json, '$.url')
+            FROM vocab_contexts c
+            LEFT JOIN entries e ON e.id = c.entry_id
+            LEFT JOIN feeds f ON f.id = e.feed_id
+            WHERE c.vocab_id IN (SELECT value FROM json_each(?)) AND c.deleted_at IS NULL
+            ORDER BY c.created_at DESC, c.id DESC
+            """, [.text(try json(vocabIDs))]) { row in
+                let ctx = try decodeVocabContext(row)
+                return VocabContextWithEntry(
+                    context: ctx,
+                    articleId: row.text(14),
+                    articleTitle: row.text(15),
+                    articleUrl: row.text(16),
+                    feedId: row.text(17),
+                    feedTitle: row.text(18),
+                    feedUrl: row.text(19)
+                )
+            }
+    }
+
+    private func hydrateVocabContexts(_ items: [VocabItem]) throws -> [VocabItemWithContexts] {
+        guard !items.isEmpty else { return [] }
+        let contexts = try loadVocabContextsWithEntry(vocabIDs: items.map(\.id))
+        var byVocabID: [String: [VocabContextWithEntry]] = [:]
+        for ctx in contexts {
+            byVocabID[ctx.vocabId, default: []].append(ctx)
+        }
+        return items.map { VocabItemWithContexts(item: $0, contexts: byVocabID[$0.id] ?? []) }
+    }
+
+    private func decodeVocabItem(_ row: SQLRow) throws -> VocabItem {
+        let status = VocabStatus(rawValue: row.text(7) ?? "new") ?? .new
+        let reviewState = try row.text(9).map { try decode(VocabReviewState.self, $0) }
+        return VocabItem(
+            id: row.text(0)!,
+            lang: row.text(1)!,
+            term: row.text(2)!,
+            lemma: row.text(3)!,
+            phonetic: row.text(4),
+            dictSummary: row.text(5),
+            aiNote: row.text(6),
+            status: status,
+            reviewCount: Int(row.integer(8) ?? 0),
+            reviewState: reviewState,
+            dueAt: row.integer(10),
+            lastReviewedAt: row.integer(11),
+            createdAt: row.integer(12)!,
+            updatedAt: row.integer(13)!,
+            deletedAt: row.integer(14)
+        )
+    }
+
+    private func decodeVocabContext(_ row: SQLRow) throws -> VocabContext {
+        let source = VocabContextSource(rawValue: row.text(3) ?? "rss") ?? .rss
+        return VocabContext(
+            id: row.text(0)!,
+            vocabId: row.text(1)!,
+            entryId: row.text(2)!,
+            source: source,
+            sentence: row.text(4)!,
+            translation: row.text(5),
+            quote: row.text(6)!,
+            prefix: row.text(7) ?? "",
+            suffix: row.text(8) ?? "",
+            startOffset: row.integer(9).map(Int.init),
+            endOffset: row.integer(10).map(Int.init),
+            createdAt: row.integer(11)!,
+            updatedAt: row.integer(12)!,
+            deletedAt: row.integer(13)
+        )
+    }
+
+    private func requireNonEmpty(_ raw: String, field: String) throws -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw StoreError(code: SQLITE_CONSTRAINT, message: "Vocab \(field) must not be empty")
+        }
+        return trimmed
+    }
+
+    // MARK: - X Entry Replies Cache
+
+    @discardableResult
+    public func replaceXReplies(entryId: String, replies: [XReplyItem]) throws -> [XReplyItem] {
+        let normalizedEntryID = entryId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedEntryID.isEmpty else {
+            throw StoreError(code: SQLITE_CONSTRAINT, message: "XReply entryId must not be empty")
+        }
+
+        var dedupedOrder: [String] = []
+        var deduped: [String: XReplyItem] = [:]
+        for reply in replies {
+            let replyID = reply.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !replyID.isEmpty else {
+                throw StoreError(code: SQLITE_CONSTRAINT, message: "XReply id must not be empty")
+            }
+            if deduped[replyID] == nil { dedupedOrder.append(replyID) }
+            deduped[replyID] = XReplyItem(
+                id: replyID,
+                entryId: normalizedEntryID,
+                parentId: reply.parentId,
+                authorName: reply.authorName,
+                authorHandle: reply.authorHandle,
+                authorAvatar: reply.authorAvatar,
+                contentHtml: reply.contentHtml,
+                media: reply.media,
+                publishedAt: reply.publishedAt,
+                likeCount: reply.likeCount,
+                replyCount: reply.replyCount,
+                fetchedAt: reply.fetchedAt
+            )
+        }
+
+        try db.transaction {
+            try db.run("DELETE FROM x_entry_replies WHERE entry_id = ?", [.text(normalizedEntryID)])
+            for id in dedupedOrder {
+                guard let reply = deduped[id] else { continue }
+                let mediaJSON = reply.media.isEmpty ? nil : try json(reply.media)
+                try db.run("""
+                    INSERT INTO x_entry_replies (
+                        id, entry_id, parent_id, author_name, author_handle, author_avatar,
+                        content_html, media_json, published_at, like_count, reply_count, fetched_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        entry_id = excluded.entry_id,
+                        parent_id = excluded.parent_id,
+                        author_name = excluded.author_name,
+                        author_handle = excluded.author_handle,
+                        author_avatar = excluded.author_avatar,
+                        content_html = excluded.content_html,
+                        media_json = excluded.media_json,
+                        published_at = excluded.published_at,
+                        like_count = excluded.like_count,
+                        reply_count = excluded.reply_count,
+                        fetched_at = excluded.fetched_at
+                    """, [
+                        .text(reply.id), .text(reply.entryId), .text(reply.parentId),
+                        .text(reply.authorName), .text(reply.authorHandle), .text(reply.authorAvatar),
+                        .text(reply.contentHtml), .text(mediaJSON), .integer(reply.publishedAt),
+                        .integer(Int64(reply.likeCount)), .integer(Int64(reply.replyCount)),
+                        .integer(reply.fetchedAt),
+                    ])
+            }
+        }
+        return try loadXReplies(entryId: normalizedEntryID)
+    }
+
+    public func loadXReplies(entryId: String, orderByLikes: Bool = false) throws -> [XReplyItem] {
+        let orderClause = orderByLikes
+            ? "like_count DESC, published_at ASC, id ASC"
+            : "published_at ASC, id ASC"
+        return try db.rows("""
+            SELECT id, entry_id, parent_id, author_name, author_handle, author_avatar,
+                content_html, media_json, published_at, like_count, reply_count, fetched_at
+            FROM x_entry_replies
+            WHERE entry_id = ?
+            ORDER BY \(orderClause)
+            """, [.text(entryId)]) { row in
+                let media: [XReplyMediaItem]
+                if let rawMedia = row.text(7), !rawMedia.isEmpty {
+                    media = (try? decode([XReplyMediaItem].self, rawMedia)) ?? []
+                } else {
+                    media = []
+                }
+                return XReplyItem(
+                    id: row.text(0)!,
+                    entryId: row.text(1)!,
+                    parentId: row.text(2),
+                    authorName: row.text(3)!,
+                    authorHandle: row.text(4)!,
+                    authorAvatar: row.text(5),
+                    contentHtml: row.text(6)!,
+                    media: media,
+                    publishedAt: row.integer(8)!,
+                    likeCount: Int(row.integer(9) ?? 0),
+                    replyCount: Int(row.integer(10) ?? 0),
+                    fetchedAt: row.integer(11)!
+                )
+            }
+    }
+
+    public func latestXRepliesFetchedAt(entryId: String) throws -> Int64? {
+        try db.rows("SELECT max(fetched_at) FROM x_entry_replies WHERE entry_id = ?", [.text(entryId)]) {
+            $0.integer(0)
+        }.first ?? nil
+    }
+
+    public func deleteXReplies(entryId: String) throws {
+        try db.run("DELETE FROM x_entry_replies WHERE entry_id = ?", [.text(entryId)])
     }
 
     public func entryIDsForReconciliation(limit: Int = 5000) throws -> [String] {

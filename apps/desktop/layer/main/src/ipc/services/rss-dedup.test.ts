@@ -123,3 +123,63 @@ describe("sitescrape 源的去重键", () => {
     )
   })
 })
+
+describe("x:// 源的去重键与身份隔离", () => {
+  it("规范化同一 x:// 源的不同大小写与尾斜杠写法", () => {
+    expect(normalizeFeedUrlForDedup("x://user/OpenAI/")).toBe("x://user/openai")
+    expect(normalizeFeedUrlForDedup("x://timeline/foryou/")).toBe("x://timeline/for-you")
+    expect(normalizeFeedUrlForDedup("x://timeline/following/")).toBe("x://timeline/following")
+    expect(normalizeFeedUrlForDedup("x://bookmarks/")).toBe("x://bookmarks")
+    expect(normalizeFeedUrlForDedup("x://list/123456/")).toBe("x://list/123456")
+  })
+
+  it("不同 X 内容源即使共享相同 siteUrl 也绝不合并去重", () => {
+    const existing = [
+      { id: "f-following", url: "x://timeline/following", siteUrl: "https://x.com/home" },
+      { id: "f-bookmarks", url: "x://bookmarks", siteUrl: "https://x.com/i/bookmarks" },
+      { id: "f-user-a", url: "x://user/karpathy", siteUrl: "https://x.com/karpathy" },
+      { id: "f-list-1", url: "x://list/111", siteUrl: "https://x.com/i/lists/111" },
+    ]
+
+    expect(
+      findDuplicateFeed(existing, "x://timeline/for-you", "https://x.com/home"),
+    ).toBeUndefined()
+    expect(findDuplicateFeed(existing, "x://user/sama", "https://x.com/sama")).toBeUndefined()
+    expect(findDuplicateFeed(existing, "x://list/222", "https://x.com/i/lists/222")).toBeUndefined()
+  })
+
+  it("同一 x:// 源视为重复，但绝不与 rsshub://twitter/... 或 sitescrape: 冲突", () => {
+    const existing = [
+      { id: "f-x", url: "x://user/karpathy", siteUrl: "https://x.com/karpathy" },
+      {
+        id: "f-rsshub",
+        url: "rsshub://twitter/user/karpathy",
+        siteUrl: "https://x.com/karpathy",
+      },
+    ]
+
+    expect(findDuplicateFeed(existing, "x://user/Karpathy/", "https://x.com/karpathy")?.id).toBe(
+      "f-x",
+    )
+    expect(
+      findDuplicateFeed(
+        [
+          {
+            id: "f-rsshub",
+            url: "rsshub://twitter/user/karpathy",
+            siteUrl: "https://x.com/karpathy",
+          },
+        ],
+        "x://user/karpathy",
+        "https://x.com/karpathy",
+      ),
+    ).toBeUndefined()
+    expect(
+      findDuplicateFeed(
+        [{ id: "f-x", url: "x://user/karpathy", siteUrl: "https://x.com/karpathy" }],
+        "sitescrape:https://x.com/karpathy",
+        "https://x.com/karpathy",
+      ),
+    ).toBeUndefined()
+  })
+})

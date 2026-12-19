@@ -5,35 +5,48 @@ import WebKit
 
 final class SuhuiWKWebView: WKWebView {
     enum SelectionAction: String {
-        case highlight = "高亮", translate = "划词翻译", correctTranslation = "纠正译法", note = "记笔记"
+        case lookup = "查词 / 入本"
+        case highlight = "高亮"
+        case translate = "划词翻译"
+        case correctTranslation = "纠正译法"
+        case note = "记笔记"
     }
 
-    struct SelectionAnchor {
+    struct SelectionAnchor: Sendable {
         let quote: String
         let prefix: String
         let suffix: String
         let startOffset: Int
         let endOffset: Int
         let paragraphText: String?
+        let sentence: String
+        let paragraph: String?
+        let translation: String?
+        let source: String
     }
 
+    var vocabEnabled = false
     var onSelection: ((SelectionAction, SelectionAnchor) -> Void)?
     var onSelectionError: ((String) -> Void)?
 
     override func buildMenu(with builder: any UIMenuBuilder) {
         super.buildMenu(with: builder)
         guard builder.system == .context else { return }
-        let actions: [UIAction] = [
+        var pairs: [(SelectionAction, String)] = []
+        if vocabEnabled {
+            pairs.append((.lookup, "book.closed"))
+        }
+        pairs.append(contentsOf: [
             (.highlight, "highlighter"),
             (.translate, "translate"),
             (.correctTranslation, "character.book.closed"),
             (.note, "note.text"),
-        ]
-            .map { (action: SelectionAction, icon: String) in
-                UIAction(title: action.rawValue, image: UIImage(systemName: icon)) { [weak self] _ in
-                    self?.readSelection(action)
-                }
+        ])
+        let actions: [UIAction] = pairs.map { (action, icon) in
+            UIAction(title: action.rawValue, image: UIImage(systemName: icon)) { [weak self] _ in
+                self?.readSelection(action)
             }
+        }
         builder.insertSibling(UIMenu(title: "", options: .displayInline, children: actions), afterMenu: .standardEdit)
     }
 
@@ -45,21 +58,34 @@ final class SuhuiWKWebView: WKWebView {
             }
             guard let data = result as? [String: Any],
                   let quote = data["quote"] as? String,
-                  let prefix = data["prefix"] as? String, let suffix = data["suffix"] as? String,
-                  let start = data["startOffset"] as? Int, let end = data["endOffset"] as? Int else {
+                  let prefix = data["prefix"] as? String,
+                  let suffix = data["suffix"] as? String,
+                  let start = data["startOffset"] as? Int,
+                  let end = data["endOffset"] as? Int else {
                 self?.onSelectionError?("无法定位选区，请在原文中重新选择。")
                 return
             }
             let rawParagraph = (data["paragraphText"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let paragraphText = (rawParagraph?.isEmpty == false) ? rawParagraph : nil
-            self?.onSelection?(action, .init(
-                quote: quote,
-                prefix: prefix,
-                suffix: suffix,
-                startOffset: start,
-                endOffset: end,
-                paragraphText: paragraphText
-            ))
+            let sentence = (data["sentence"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let paragraph = (data["paragraph"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let translation = (data["translation"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let source = (data["source"] as? String) ?? "article"
+            self?.onSelection?(
+                action,
+                .init(
+                    quote: quote,
+                    prefix: prefix,
+                    suffix: suffix,
+                    startOffset: start,
+                    endOffset: end,
+                    paragraphText: paragraphText,
+                    sentence: (sentence?.isEmpty == false ? sentence! : quote),
+                    paragraph: paragraph?.isEmpty == false ? paragraph : nil,
+                    translation: translation?.isEmpty == false ? translation : nil,
+                    source: source
+                )
+            )
         }
     }
 }
@@ -85,19 +111,57 @@ struct ReaderWebView: UIViewRepresentable {
         }
     }
 
-    let title: String
-    let byline: String
-    let html: String
-    let baseURL: URL?
     struct HighlightRequest: Equatable {
         let id = UUID()
         let highlight: EntryHighlight
     }
 
+    struct VocabEchoTargetJS: Equatable, Sendable {
+        let vocabId: String
+        let surface: String
+        let wordBounded: Bool
+    }
+
+    struct VocabTracebackRequest: Equatable, Sendable {
+        let id = UUID()
+        let context: VocabContext
+    }
+
+    struct XRepliesRenderState: Equatable, Sendable {
+        let visible: Bool
+        let loading: Bool
+        let fetched: Bool
+        let error: String?
+        let replies: [XReplyItem]
+    }
+
+    struct RawVocabEchoTap: Sendable {
+        let vocabId: String
+        let surface: String
+        let quote: String
+        let prefix: String
+        let suffix: String
+        let startOffset: Int?
+        let endOffset: Int?
+        let sentence: String
+        let paragraph: String?
+        let translation: String?
+        let source: String
+    }
+
+    let title: String
+    let byline: String
+    let html: String
+    let baseURL: URL?
     let highlights: [EntryHighlight]
     let translatedHTML: String?
     let translationMode: ReaderPreferences.TranslationDisplayMode
+    let vocabEnabled: Bool
+    let vocabEchoTargets: [VocabEchoTargetJS]
+    let xRepliesState: XRepliesRenderState?
     let scrollToHighlightRequest: HighlightRequest?
+    let scrollToVocabContextRequest: VocabTracebackRequest?
+    let scrollToXRepliesRequest: UUID?
     let selectionClearRequest: UUID?
     let onSelection: (SuhuiWKWebView.SelectionAction, SuhuiWKWebView.SelectionAnchor) -> Void
     let appearance: Appearance
@@ -106,6 +170,9 @@ struct ReaderWebView: UIViewRepresentable {
     let openLink: (URL) -> Void
     let onError: (String) -> Void
     var onUserScrolled: (() -> Void)? = nil
+    var onVocabEchoTap: ((RawVocabEchoTap) -> Void)? = nil
+    var onLoadXReplies: ((Bool) -> Void)? = nil
+    var onCopyText: ((String) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
@@ -115,6 +182,7 @@ struct ReaderWebView: UIViewRepresentable {
         config.userContentController.add(context.coordinator, name: "suhuiReader")
         config.setURLSchemeHandler(ReaderImageHandler(cache: cache), forURLScheme: "suhui-image")
         let webView = SuhuiWKWebView(frame: .zero, configuration: config)
+        webView.vocabEnabled = vocabEnabled
         webView.navigationDelegate = context.coordinator
         webView.isOpaque = false
         webView.backgroundColor = .clear
@@ -129,6 +197,7 @@ struct ReaderWebView: UIViewRepresentable {
     }
 
     func updateUIView(_ webView: SuhuiWKWebView, context: Context) {
+        webView.vocabEnabled = vocabEnabled
         webView.onSelection = onSelection
         webView.onSelectionError = onError
         context.coordinator.parent = self
@@ -165,16 +234,59 @@ struct ReaderWebView: UIViewRepresentable {
         }
 
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard message.frameInfo.isMainFrame, let body = message.body as? [String: String] else { return }
-            if body["type"] == "userScrolled" {
+            guard message.frameInfo.isMainFrame,
+                  let body = message.body as? [String: Any],
+                  let type = body["type"] as? String else { return }
+            switch type {
+            case "userScrolled":
                 parent.onUserScrolled?()
-                return
-            }
-            guard let address = body["url"], let url = URL(string: address), Self.isWebURL(url) else { return }
-            switch body["type"] {
-            case "imageTap": parent.openImage(url)
-            case "linkTap": parent.openLink(url)
-            default: break
+            case "loadXReplies":
+                let force = (body["force"] as? Bool) ?? false
+                parent.onLoadXReplies?(force)
+            case "copyText":
+                if let text = body["text"] as? String, !text.isEmpty {
+                    parent.onCopyText?(text)
+                }
+            case "vocabEchoTap":
+                guard let vocabId = body["vocabId"] as? String,
+                      let surface = body["surface"] as? String else { return }
+                let quote = (body["quote"] as? String) ?? surface
+                let prefix = (body["prefix"] as? String) ?? ""
+                let suffix = (body["suffix"] as? String) ?? ""
+                let rawStart = (body["startOffset"] as? NSNumber)?.intValue
+                let rawEnd = (body["endOffset"] as? NSNumber)?.intValue
+                let startOffset = rawStart.flatMap { $0 >= 0 ? $0 : nil }
+                let endOffset = rawEnd.flatMap { $0 >= 0 ? $0 : nil }
+                let sentence = ((body["sentence"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines))
+                    .flatMap { $0.isEmpty ? nil : $0 } ?? surface
+                let paragraph = ((body["paragraph"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines))
+                    .flatMap { $0.isEmpty ? nil : $0 }
+                let translation = ((body["translation"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines))
+                    .flatMap { $0.isEmpty ? nil : $0 }
+                let source = (body["source"] as? String) ?? "article"
+                parent.onVocabEchoTap?(RawVocabEchoTap(
+                    vocabId: vocabId,
+                    surface: surface,
+                    quote: quote,
+                    prefix: prefix,
+                    suffix: suffix,
+                    startOffset: startOffset,
+                    endOffset: endOffset,
+                    sentence: sentence,
+                    paragraph: paragraph,
+                    translation: translation,
+                    source: source
+                ))
+            case "imageTap":
+                if let address = body["url"] as? String, let url = URL(string: address), Self.isWebURL(url) {
+                    parent.openImage(url)
+                }
+            case "linkTap":
+                if let address = body["url"] as? String, let url = URL(string: address), Self.isWebURL(url) {
+                    parent.openLink(url)
+                }
+            default:
+                break
             }
         }
 
@@ -188,14 +300,24 @@ struct ReaderWebView: UIViewRepresentable {
             let highlightsChanged = old?.highlights != current.highlights
             let translationChanged = bodyChanged || old?.translatedHTML != current.translatedHTML ||
                 old?.translationMode != current.translationMode
+            let vocabEchoesChanged = bodyChanged || old?.vocabEchoTargets != current.vocabEchoTargets
+            let xRepliesChanged = bodyChanged || old?.xRepliesState != current.xRepliesState
             let highlightRequest = old?.scrollToHighlightRequest == current.scrollToHighlightRequest
                 ? nil : current.scrollToHighlightRequest
+            let tracebackRequest = old?.scrollToVocabContextRequest == current.scrollToVocabContextRequest
+                ? nil : current.scrollToVocabContextRequest
+            let scrollToReplies = old?.scrollToXRepliesRequest != current.scrollToXRepliesRequest
+                && current.scrollToXRepliesRequest != nil
             let clearSelection = old?.selectionClearRequest != current.selectionClearRequest
+
             guard appearanceChanged || bodyChanged || headerChanged || highlightsChanged || translationChanged ||
-                    highlightRequest != nil || clearSelection else { return }
+                    vocabEchoesChanged || xRepliesChanged || highlightRequest != nil || tracebackRequest != nil ||
+                    scrollToReplies || clearSelection else { return }
+
             rendered = current
             var script = ""
             var arguments: [String: Any] = [:]
+
             if appearanceChanged {
                 script += "setAppearance(appearance);"
                 arguments["appearance"] = current.appearance.arguments
@@ -219,16 +341,37 @@ struct ReaderWebView: UIViewRepresentable {
                 arguments["translation"] = current.translatedHTML ?? ""
                 arguments["mode"] = current.translationMode.rawValue
             }
+            if xRepliesChanged {
+                script += "setXReplies(xReplies);"
+                arguments["xReplies"] = current.xRepliesState.map(xRepliesArguments) ?? NSNull()
+            }
+            if vocabEchoesChanged {
+                script += "applyVocabEchoes(vocabEchoes);"
+                arguments["vocabEchoes"] = current.vocabEchoTargets.map { target -> [String: Any] in
+                    [
+                        "vocabId": target.vocabId,
+                        "surface": target.surface,
+                        "wordBounded": target.wordBounded,
+                    ]
+                }
+            }
             if clearSelection { script += "clearSelection();" }
+            if scrollToReplies { script += "scrollToXReplies();" }
             if let highlightRequest {
                 script += "return scrollToHighlight(target);"
                 arguments["target"] = highlightArguments(highlightRequest.highlight)
+            } else if let tracebackRequest {
+                script += "return scrollToVocabContext(tracebackTarget);"
+                arguments["tracebackTarget"] = vocabContextArguments(tracebackRequest.context)
             }
+
             webView.callAsyncJavaScript(script, arguments: arguments, in: nil, in: .page) { result in
                 switch result {
                 case let .failure(error): current.onError(error.localizedDescription)
                 case let .success(value) where highlightRequest != nil && value as? Bool == false:
                     current.onError("在当前原文中找不到该高亮。")
+                case let .success(value) where tracebackRequest != nil && value as? Bool == false:
+                    current.onError("在当前原文中未能精确定位该例句。")
                 default: break
                 }
             }
@@ -238,6 +381,55 @@ struct ReaderWebView: UIViewRepresentable {
             ["id": highlight.id, "quote": highlight.quote, "prefix": highlight.prefix, "suffix": highlight.suffix,
              "startOffset": highlight.startOffset.map { $0 as Any } ?? NSNull(),
              "endOffset": highlight.endOffset.map { $0 as Any } ?? NSNull()]
+        }
+
+        private func vocabContextArguments(_ context: VocabContext) -> [String: Any] {
+            [
+                "source": context.source.rawValue,
+                "sentence": context.sentence,
+                "quote": context.quote,
+                "prefix": context.prefix,
+                "suffix": context.suffix,
+                "startOffset": context.startOffset.map { $0 as Any } ?? NSNull(),
+                "endOffset": context.endOffset.map { $0 as Any } ?? NSNull(),
+            ]
+        }
+
+        private func xRepliesArguments(_ state: XRepliesRenderState) -> [String: Any] {
+            let now = Date()
+            let calendar = Calendar.current
+            let mappedReplies: [[String: Any]] = state.replies.map { reply in
+                let mappedMedia: [[String: Any]] = reply.media.map { item in
+                    var dict: [String: Any] = ["url": item.url, "type": item.type]
+                    if let preview = item.previewImageUrl {
+                        dict["previewImageUrl"] = preview
+                    }
+                    return dict
+                }
+                var dict: [String: Any] = [
+                    "id": reply.id,
+                    "authorName": reply.authorName,
+                    "authorHandle": reply.authorHandle,
+                    "contentHtml": reply.contentHtml,
+                    "likeCount": reply.likeCount,
+                    "replyCount": reply.replyCount,
+                    "relativeTime": reply.publishedAt > 0
+                        ? conciseRelativeTime(reply.publishedAt, now: now, calendar: calendar)
+                        : "",
+                    "media": mappedMedia,
+                ]
+                if let parentId = reply.parentId { dict["parentId"] = parentId }
+                if let avatar = reply.authorAvatar { dict["authorAvatar"] = avatar }
+                return dict
+            }
+            var result: [String: Any] = [
+                "visible": state.visible,
+                "loading": state.loading,
+                "fetched": state.fetched,
+                "replies": mappedReplies,
+            ]
+            if let error = state.error { result["error"] = error }
+            return result
         }
 
         fileprivate static func isWebURL(_ url: URL) -> Bool {

@@ -4,7 +4,7 @@ import Observation
 import SuhuiCore
 
 enum AppError: LocalizedError {
-    case invalidServer, unhealthyServer, disconnected, missingEntry, missingReadability, offline, emptyNote
+    case invalidServer, unhealthyServer, disconnected, missingEntry, missingReadability, offline, emptyNote, emptyVocabTerm
     case pairingCredentialsRequired, invalidPairingCode, mismatchedServer
 
     var errorDescription: String? {
@@ -16,6 +16,7 @@ enum AppError: LocalizedError {
         case .missingReadability: "服务器未能提取全文。"
         case .offline: "请连接服务器后重试。"
         case .emptyNote: "请输入笔记内容。"
+        case .emptyVocabTerm: "词条不能为空。"
         case .pairingCredentialsRequired: "服务器需要登录。请扫描含配对码或 Token 的二维码，或手动登录。"
         case .invalidPairingCode: "配对码无效或已过期，请刷新二维码后重试。"
         case .mismatchedServer: "该地址对应的不是同一台溯洄服务器。"
@@ -26,12 +27,14 @@ enum AppError: LocalizedError {
 @MainActor @Observable
 final class AppState {
     let preferences = ReaderPreferences()
+    let dictionaryStore = OfflineDictionaryStore()
     private let keychain = KeychainCredentialsStore(service: "io.suhui.ios")
     private let translationConfigStore = KeychainTranslationConfigStore(service: "io.suhui.ios", account: "local-translation-config")
     private let translationGlossaryStore = UserDefaultsTranslationGlossaryStore()
     let localTranslationClient = LocalTranslationClient()
     private(set) var localTranslationConfig = LocalTranslationConfig()
     private(set) var translationGlossaryEntries: [TranslationGlossaryEntry] = []
+    private var dictionaryDownloadTasks: [String: Task<Void, Never>] = [:]
 
     init() {
         translationGlossaryEntries = translationGlossaryStore.loadEntries()
@@ -97,6 +100,21 @@ final class AppState {
     private(set) var capabilities: ServerCapabilities?
     private(set) var latestTranslationProgress: TranslationProgressEvent?
 
+    // MARK: - X Account & Lists State
+    private(set) var xAccountStatus: XAccountStatus?
+    private(set) var xLists: [XListSummary] = []
+    private(set) var isLoadingXStatus = false
+    private(set) var isLoadingXLists = false
+
+    // MARK: - Offline Dictionary & Vocabulary State
+    private(set) var dictionaryPacks: [DictionaryPackStatus] = []
+    private(set) var dictionaryDownloadProgress: [String: Double] = [:]
+    private(set) var dictionaryDownloadingLangs: Set<String> = []
+    private(set) var dictionaryError: String?
+    private(set) var activeVocabItems: [VocabItem] = []
+    private(set) var vocabDueCount = 0
+    private(set) var vocabRevision = 0
+
     func displayFeedName(feedId: String?, fallback: String = "未知来源") -> String {
         guard let feedId else { return fallback }
         if let cached = feedNamesById[feedId] { return cached }
@@ -137,6 +155,7 @@ final class AppState {
             } catch {
                 report(error)
             }
+            await refreshDictionaryPacks()
             monitor.start(queue: DispatchQueue(label: "io.suhui.ios.network"))
             if isActive {
                 Task { await becomeActive() }
@@ -517,6 +536,11 @@ final class AppState {
         pendingOpsCount = 0
         imageCacheBytes = 0
         pendingOps = []
+        xAccountStatus = nil
+        xLists = []
+        activeVocabItems = []
+        vocabDueCount = 0
+        vocabRevision += 1
     }
 
     func requireClient() throws -> SuhuiAPIClient {
@@ -760,6 +784,7 @@ final class AppState {
             pendingOps = snapshot.pendingOps
             pendingOpsCount = snapshot.pendingOps.count
             lastSyncAt = snapshot.lastSyncTime.map { Date(timeIntervalSince1970: Double($0) / 1_000) }
+            try await reloadVocabCache(using: sqliteStore)
             dataRevision += 1
             return
         }
@@ -1076,6 +1101,9 @@ final class AppState {
         }
         startSSE()
         _ = await syncNow(prefetchOffline: true)
+        if canUseServer {
+            Task { await refreshXStatus(silent: true) }
+        }
     }
 
     func enterBackground() {
@@ -1231,8 +1259,512 @@ final class AppState {
         case let SuhuiAPIError.forbidden(message), let SuhuiAPIError.networkError(message),
              let SuhuiAPIError.decodingError(message): message
         case let error as LocalTranslationError: error.localizedDescription
+        case let error as OfflineDictionaryError: error.localizedDescription
+        case let error as XSourceURLError: error.localizedDescription
+        case let error as FSRSSchedulerError: error.localizedDescription
         case let error as SQLiteStore.StoreError: error.message
         default: error.localizedDescription
         }
+    }
+
+    // MARK: - X Account, Lists & Replies
+
+    var hasXSubscriptions: Bool {
+        subscriptions.contains { sub in
+            guard let fid = sub.feedId else { return false }
+            if sub.view == 1 { return true }
+            if let feed = feedsById[fid], XSourceURL.isXSourceURL(feed.url) { return true }
+            return false
+        }
+    }
+
+    func isSubscribedToXSource(_ sourceURL: String) -> Bool {
+        let normalizedTarget = sourceURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalizedTarget.isEmpty else { return false }
+        let subscribedFeedIDs = Set(subscriptions.compactMap(\.feedId))
+        return subscribedFeedIDs.contains { feedId in
+            feedsById[feedId]?.url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normalizedTarget
+        }
+    }
+
+    func refreshXStatus(silent: Bool = false) async {
+        guard canUseServer, !isChangingConnection else { return }
+        let session = sessionID
+        isLoadingXStatus = true
+        defer { if session == sessionID { isLoadingXStatus = false } }
+        do {
+            let status = try await requireClient().getXStatus()
+            guard session == sessionID else { return }
+            xAccountStatus = status
+        } catch {
+            guard session == sessionID else { return }
+            if !silent { report(error) }
+        }
+    }
+
+    @discardableResult
+    func connectXSession(
+        authToken: String,
+        ct0: String,
+        userHandle: String? = nil,
+        userName: String? = nil,
+        userAvatar: String? = nil
+    ) async throws -> XAccountStatus {
+        guard canUseServer else { throw AppError.offline }
+        let session = sessionID
+        let status = try await requireClient().setXSession(
+            authToken: authToken.trimmingCharacters(in: .whitespacesAndNewlines),
+            ct0: ct0.trimmingCharacters(in: .whitespacesAndNewlines),
+            userHandle: userHandle,
+            userName: userName,
+            userAvatar: userAvatar
+        )
+        guard session == sessionID else { return status }
+        xAccountStatus = status
+        return status
+    }
+
+    func disconnectXSession() async throws {
+        guard canUseServer else { throw AppError.offline }
+        let session = sessionID
+        try await requireClient().deleteXSession()
+        guard session == sessionID else { return }
+        xAccountStatus = XAccountStatus(connected: false, state: .disconnected)
+        xLists = []
+    }
+
+    @discardableResult
+    func loadXLists() async throws -> [XListSummary] {
+        guard canUseServer else { throw AppError.offline }
+        let session = sessionID
+        isLoadingXLists = true
+        defer { if session == sessionID { isLoadingXLists = false } }
+        let lists = try await requireClient().listXLists()
+        guard session == sessionID else { return lists }
+        xLists = lists
+        return lists
+    }
+
+    func quickSubscribeX(sourceURL: String, title: String? = nil) async throws {
+        guard canUseServer else { throw AppError.offline }
+        try await addSubscription(url: sourceURL, view: 1, category: "X", title: title)
+    }
+
+    func loadCachedXReplies(entryId: String) async -> [XReplyItem] {
+        guard let sqliteStore else { return [] }
+        return (try? await sqliteStore.loadXReplies(entryId: entryId, orderByLikes: true)) ?? []
+    }
+
+    func fetchXReplies(entryId: String, force: Bool = false) async throws -> [XReplyItem] {
+        guard !isChangingConnection else { throw AppError.disconnected }
+        guard canUseServer else { throw AppError.offline }
+        let session = sessionID
+        let fetched = try await requireClient().fetchXEntryReplies(entryId: entryId, force: force)
+        guard session == sessionID else { return fetched }
+        if let sqliteStore {
+            let stored = try await sqliteStore.replaceXReplies(entryId: entryId, replies: fetched)
+            return try await sqliteStore.loadXReplies(entryId: entryId, orderByLikes: true).isEmpty
+                ? stored
+                : (try await sqliteStore.loadXReplies(entryId: entryId, orderByLikes: true))
+        }
+        return fetched
+    }
+
+    // MARK: - Offline Dictionary Packs
+
+    var isEnglishDictionaryInstalled: Bool {
+        dictionaryPacks.first(where: { $0.lang == "en" })?.installed == true
+    }
+
+    func refreshDictionaryPacks() async {
+        do {
+            dictionaryPacks = try await dictionaryStore.listPacks()
+        } catch {
+            dictionaryError = Self.message(for: error)
+        }
+    }
+
+    func downloadDictionaryPack(lang: String = "en") {
+        let normalized = EnglishTokenizer.normalizeLanguageCode(lang)
+        guard !dictionaryDownloadingLangs.contains(normalized) else { return }
+        dictionaryError = nil
+        dictionaryDownloadingLangs.insert(normalized)
+        dictionaryDownloadProgress[normalized] = 0.0
+        let store = dictionaryStore
+        let onProgress: @Sendable (Double) -> Void = { [weak self] progress in
+            Task { @MainActor in
+                self?.dictionaryDownloadProgress[normalized] = progress
+            }
+        }
+        dictionaryDownloadTasks[normalized] = Task {
+            defer {
+                dictionaryDownloadingLangs.remove(normalized)
+                dictionaryDownloadProgress.removeValue(forKey: normalized)
+                dictionaryDownloadTasks.removeValue(forKey: normalized)
+            }
+            do {
+                _ = try await store.downloadPack(lang: normalized, onProgress: onProgress)
+                await refreshDictionaryPacks()
+            } catch is CancellationError {
+                await refreshDictionaryPacks()
+            } catch {
+                dictionaryError = Self.message(for: error)
+                await refreshDictionaryPacks()
+            }
+        }
+    }
+
+    func cancelDictionaryDownload(lang: String = "en") {
+        let normalized = EnglishTokenizer.normalizeLanguageCode(lang)
+        dictionaryDownloadTasks[normalized]?.cancel()
+    }
+
+    func removeDictionaryPack(lang: String = "en") async throws {
+        let normalized = EnglishTokenizer.normalizeLanguageCode(lang)
+        dictionaryError = nil
+        _ = try await dictionaryStore.removePack(lang: normalized)
+        await refreshDictionaryPacks()
+    }
+
+    func lookupOfflineWord(_ word: String, lang: String = "en") async -> DictionaryEntry? {
+        try? await dictionaryStore.lookup(word, lang: lang)
+    }
+
+    func lookupOfflineLemma(_ word: String, lang: String = "en") async -> String {
+        if let resolved = try? await dictionaryStore.lookupLemma(word, lang: lang), !resolved.isEmpty {
+            return resolved
+        }
+        let normalized = EnglishTokenizer.shared.normalize(word)
+        let fallback = EnglishTokenizer.shared.lemmatize(normalized)
+        return fallback.isEmpty ? word.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() : fallback
+    }
+
+    // MARK: - Vocabulary Notebook CRUD & Sync
+
+    func reloadVocabState() async {
+        guard let sqliteStore else { return }
+        try? await reloadVocabCache(using: sqliteStore)
+    }
+
+    private func reloadVocabCache(using store: SQLiteStore) async throws {
+        let list = try await store.loadVocabList(limit: 500, offset: 0)
+        let due = try await store.loadDueVocabItems(limit: 200, includeNew: true)
+        activeVocabItems = list.items.filter { $0.status != .mastered }.map(\.item)
+        vocabDueCount = due.count
+        vocabRevision += 1
+    }
+
+    @discardableResult
+    func saveVocabWithContext(
+        term: String,
+        lemma: String? = nil,
+        lang: String = "en",
+        phonetic: String? = nil,
+        dictSummary: String? = nil,
+        aiNote: String? = nil,
+        entryId: String? = nil,
+        source: VocabContextSource = .rss,
+        sentence: String? = nil,
+        translation: String? = nil,
+        quote: String? = nil,
+        prefix: String = "",
+        suffix: String = "",
+        startOffset: Int? = nil,
+        endOffset: Int? = nil
+    ) async throws -> VocabItem {
+        guard !isChangingConnection, let sqliteStore else { throw AppError.disconnected }
+        let session = sessionID
+        let cleanedTerm = term.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedTerm.isEmpty else {
+            throw AppError.emptyVocabTerm
+        }
+        let normalizedLang = EnglishTokenizer.normalizeLanguageCode(lang)
+        let resolvedLemma: String
+        if let lemma, !lemma.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            resolvedLemma = lemma.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        } else if normalizedLang == "en" {
+            resolvedLemma = await lookupOfflineLemma(cleanedTerm, lang: normalizedLang)
+        } else {
+            resolvedLemma = cleanedTerm.lowercased()
+        }
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        let upsertInput = VocabUpsertInput(
+            lang: normalizedLang,
+            term: cleanedTerm,
+            lemma: resolvedLemma,
+            phonetic: phonetic?.subscriptionField,
+            dictSummary: dictSummary?.subscriptionField,
+            aiNote: aiNote?.subscriptionField,
+            now: now
+        )
+
+        let existingLocal = try await sqliteStore.loadVocabItem(lang: normalizedLang, lemma: resolvedLemma)
+        let hasPendingForLemma = existingLocal.map { existing in
+            pendingOps.contains { $0.vocabID == existing.id }
+        } ?? false
+
+        let savedItem: VocabItem
+        var usedOffline = false
+        if canUseServer && !hasPendingForLemma {
+            do {
+                let remote = try await requireClient().upsertVocab(upsertInput)
+                guard session == sessionID else { return remote }
+                savedItem = try await sqliteStore.upsertVocabItem(
+                    VocabUpsertInput(
+                        id: remote.id,
+                        lang: remote.lang,
+                        term: remote.term,
+                        lemma: remote.lemma,
+                        phonetic: remote.phonetic,
+                        dictSummary: remote.dictSummary,
+                        aiNote: remote.aiNote,
+                        status: remote.status,
+                        reviewCount: remote.reviewCount,
+                        reviewState: remote.reviewState,
+                        dueAt: remote.dueAt,
+                        lastReviewedAt: remote.lastReviewedAt,
+                        now: remote.updatedAt
+                    ),
+                    enqueue: false
+                )
+            } catch SuhuiAPIError.networkError {
+                usedOffline = true
+                savedItem = try await sqliteStore.stageVocabUpsert(upsertInput)
+            }
+        } else {
+            usedOffline = true
+            savedItem = try await sqliteStore.stageVocabUpsert(upsertInput)
+        }
+
+        if let entryId,
+           let cleanedSentence = sentence?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !cleanedSentence.isEmpty {
+            let cleanedQuote = (quote?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? cleanedTerm
+            let contextInput = VocabContextAttachInput(
+                vocabId: savedItem.id,
+                entryId: entryId,
+                source: source,
+                sentence: cleanedSentence,
+                translation: translation?.subscriptionField,
+                quote: cleanedQuote,
+                prefix: prefix,
+                suffix: suffix,
+                startOffset: startOffset,
+                endOffset: endOffset,
+                now: now
+            )
+            if !usedOffline && canUseServer {
+                do {
+                    let remoteCtx = try await requireClient().attachVocabContext(vocabId: savedItem.id, input: contextInput)
+                    guard session == sessionID else { return savedItem }
+                    try await sqliteStore.attachVocabContext(
+                        VocabContextAttachInput(
+                            id: remoteCtx.id,
+                            vocabId: remoteCtx.vocabId,
+                            entryId: remoteCtx.entryId,
+                            source: remoteCtx.source,
+                            sentence: remoteCtx.sentence,
+                            translation: remoteCtx.translation,
+                            quote: remoteCtx.quote,
+                            prefix: remoteCtx.prefix,
+                            suffix: remoteCtx.suffix,
+                            startOffset: remoteCtx.startOffset,
+                            endOffset: remoteCtx.endOffset,
+                            now: remoteCtx.updatedAt
+                        ),
+                        enqueue: false
+                    )
+                } catch SuhuiAPIError.networkError {
+                    usedOffline = true
+                    _ = try await sqliteStore.stageVocabContextAttach(contextInput)
+                }
+            } else {
+                _ = try await sqliteStore.stageVocabContextAttach(contextInput)
+            }
+        }
+
+        guard session == sessionID else { return savedItem }
+        if usedOffline {
+            try await didChangeLocally()
+        } else {
+            try await reloadVocabCache(using: sqliteStore)
+            dataRevision += 1
+        }
+        return savedItem
+    }
+
+    @discardableResult
+    func attachVocabContext(
+        vocabId: String,
+        entryId: String,
+        source: VocabContextSource,
+        sentence: String,
+        translation: String? = nil,
+        quote: String,
+        prefix: String = "",
+        suffix: String = "",
+        startOffset: Int? = nil,
+        endOffset: Int? = nil
+    ) async throws -> VocabContext {
+        guard !isChangingConnection, let sqliteStore else { throw AppError.disconnected }
+        let session = sessionID
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        let input = VocabContextAttachInput(
+            vocabId: vocabId,
+            entryId: entryId,
+            source: source,
+            sentence: sentence,
+            translation: translation?.subscriptionField,
+            quote: quote,
+            prefix: prefix,
+            suffix: suffix,
+            startOffset: startOffset,
+            endOffset: endOffset,
+            now: now
+        )
+        let hasPendingForItem = pendingOps.contains { $0.vocabID == vocabId }
+        if canUseServer && !hasPendingForItem {
+            do {
+                let remote = try await requireClient().attachVocabContext(vocabId: vocabId, input: input)
+                guard session == sessionID else { return remote }
+                let stored = try await sqliteStore.attachVocabContext(
+                    VocabContextAttachInput(
+                        id: remote.id,
+                        vocabId: remote.vocabId,
+                        entryId: remote.entryId,
+                        source: remote.source,
+                        sentence: remote.sentence,
+                        translation: remote.translation,
+                        quote: remote.quote,
+                        prefix: remote.prefix,
+                        suffix: remote.suffix,
+                        startOffset: remote.startOffset,
+                        endOffset: remote.endOffset,
+                        now: remote.updatedAt
+                    ),
+                    enqueue: false
+                )
+                try await reloadVocabCache(using: sqliteStore)
+                dataRevision += 1
+                return stored
+            } catch SuhuiAPIError.networkError {
+                // Fall through to offline queue
+            }
+        }
+        let staged = try await sqliteStore.stageVocabContextAttach(input)
+        guard session == sessionID else { return staged }
+        try await didChangeLocally()
+        return staged
+    }
+
+    @discardableResult
+    func updateVocabItem(id: String, patch: VocabUpdateInput) async throws -> VocabItem? {
+        guard !isChangingConnection, let sqliteStore else { throw AppError.disconnected }
+        let session = sessionID
+        let hasPending = pendingOps.contains { $0.vocabID == id }
+        if canUseServer && !hasPending {
+            do {
+                let remote = try await requireClient().updateVocab(id: id, patch: patch)
+                guard session == sessionID else { return remote }
+                let stored = try await sqliteStore.updateVocabItem(
+                    id: remote.id,
+                    patch: VocabUpdateInput(
+                        term: remote.term,
+                        phonetic: .some(remote.phonetic),
+                        dictSummary: .some(remote.dictSummary),
+                        aiNote: .some(remote.aiNote),
+                        status: remote.status,
+                        reviewCount: remote.reviewCount,
+                        reviewState: .some(remote.reviewState),
+                        dueAt: .some(remote.dueAt),
+                        lastReviewedAt: .some(remote.lastReviewedAt),
+                        updatedAt: remote.updatedAt
+                    ),
+                    enqueue: false
+                )
+                try await reloadVocabCache(using: sqliteStore)
+                dataRevision += 1
+                return stored ?? remote
+            } catch SuhuiAPIError.networkError {
+                // Fall through to offline queue
+            }
+        }
+        let staged = try await sqliteStore.stageVocabUpdate(id: id, patch: patch)
+        guard session == sessionID else { return staged }
+        try await didChangeLocally()
+        return staged
+    }
+
+    @discardableResult
+    func reviewVocabItem(id: String, rating: VocabReviewRating) async throws -> VocabItem? {
+        guard !isChangingConnection, let sqliteStore else { throw AppError.disconnected }
+        let session = sessionID
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        let hasPending = pendingOps.contains { $0.vocabID == id }
+        if canUseServer && !hasPending {
+            do {
+                let remote = try await requireClient().reviewVocab(id: id, rating: rating, reviewedAt: now)
+                guard session == sessionID else { return remote }
+                let stored = try await sqliteStore.updateVocabItem(
+                    id: remote.id,
+                    patch: VocabUpdateInput(
+                        status: remote.status,
+                        reviewCount: remote.reviewCount,
+                        reviewState: .some(remote.reviewState),
+                        dueAt: .some(remote.dueAt),
+                        lastReviewedAt: .some(remote.lastReviewedAt),
+                        updatedAt: remote.updatedAt
+                    ),
+                    enqueue: false
+                )
+                try await reloadVocabCache(using: sqliteStore)
+                dataRevision += 1
+                return stored ?? remote
+            } catch SuhuiAPIError.networkError {
+                // Fall through to offline queue
+            }
+        }
+        let staged = try await sqliteStore.stageVocabReview(id: id, rating: rating, now: now)
+        guard session == sessionID else { return staged }
+        try await didChangeLocally()
+        return staged
+    }
+
+    func deleteVocabItem(id: String) async throws {
+        guard !isChangingConnection, let sqliteStore else { throw AppError.disconnected }
+        let session = sessionID
+        let hasPending = pendingOps.contains { $0.vocabID == id }
+        if canUseServer && !hasPending {
+            do {
+                try await requireClient().deleteVocab(id: id)
+                guard session == sessionID else { return }
+                _ = try await sqliteStore.deleteVocabItem(id: id, enqueue: false)
+                try await reloadVocabCache(using: sqliteStore)
+                dataRevision += 1
+                return
+            } catch SuhuiAPIError.networkError {
+                // Fall through to offline queue
+            }
+        }
+        _ = try await sqliteStore.stageVocabDelete(id: id)
+        guard session == sessionID else { return }
+        try await didChangeLocally()
+    }
+
+    func explainVocabInContext(
+        term: String,
+        sentence: String,
+        paragraph: String? = nil,
+        lang: String = "en"
+    ) async throws -> AiContextExplanation {
+        guard canUseServer else { throw AppError.offline }
+        let input = AiContextExplanationInput(
+            term: term,
+            sentence: sentence,
+            paragraph: paragraph,
+            lang: EnglishTokenizer.normalizeLanguageCode(lang),
+            targetLanguage: preferences.defaultTranslationLanguage.rawValue
+        )
+        return try await requireClient().explainVocabInContext(input)
     }
 }

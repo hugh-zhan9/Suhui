@@ -95,7 +95,16 @@ const parseNavigateEntryOptions = (options: NavigateEntryOptions): ParsedNavigat
 }
 
 export function getNavigateEntryPath(options: NavigateEntryOptions | ParsedNavigateEntryOptions) {
-  if ("feedId" in options) {
+  if (
+    "feedId" in options &&
+    typeof options.feedId === "string" &&
+    typeof options.timelineId === "string" &&
+    typeof options.entryId === "string" &&
+    !("view" in options) &&
+    !("folderName" in options) &&
+    !("listId" in options) &&
+    !("inboxId" in options)
+  ) {
     return `/timeline/${options.timelineId}/${options.feedId}/${options.entryId}`
   }
 
