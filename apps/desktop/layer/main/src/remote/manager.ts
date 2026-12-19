@@ -55,6 +55,25 @@ import {
   remoteSyncApplicationService,
 } from "~/application/sync/remote-sync-service"
 import type { entryTranslationApplicationService } from "~/application/translation/service"
+import {
+  VocabAiExplainConfigError,
+  VocabAiExplainInputError,
+  VocabAiExplainResponseError,
+} from "~/application/vocab/ai-explain"
+import {
+  vocabApplicationService,
+  type ExportVocabInput,
+  type SaveWordInput,
+  type UpdateVocabInput,
+  type VocabContextInput,
+  type VocabExplainInContextInput,
+  type VocabExportFormat,
+} from "~/application/vocab/service"
+import { xApplicationService, type XSaveSessionInput } from "~/application/x/service"
+import { redactXSecrets } from "~/application/x/session"
+import { XClientError } from "~/application/x/types"
+import type { VocabReviewRating, VocabSourceFilter, VocabStatus } from "@suhui/shared/vocab"
+import type { XReplyOrderBy } from "@suhui/database/services/x-reply"
 import { broadcastLocalFeedRefreshCompleted } from "~/manager/local-feed-refresh-events"
 import { DBManager } from "~/manager/db"
 import { getMainRuntime, hasMainRuntime } from "~/runtime/registry"
@@ -209,6 +228,36 @@ type RemoteServerDependencies = {
   removeFromReadingQueue: (entryId: string) => Promise<unknown>
   getReadingQueueStats: () => Promise<unknown>
   renderEntryPdf: (payload: EntryPdfInput) => Promise<Buffer>
+  listDictionaryPacks: () =>
+    | Promise<ReturnType<typeof vocabApplicationService.listDictionaryPacks>>
+    | ReturnType<typeof vocabApplicationService.listDictionaryPacks>
+  downloadDictionaryPack: (
+    lang: string,
+    options?: { filterCore?: boolean },
+  ) => ReturnType<typeof vocabApplicationService.downloadDictionaryPack>
+  removeDictionaryPack: (lang: string) => Promise<boolean> | boolean
+  lookupDictionaryWord: typeof vocabApplicationService.lookupWord
+  listVocab: typeof vocabApplicationService.list
+  getVocab: typeof vocabApplicationService.get
+  saveVocabWord: typeof vocabApplicationService.saveWord
+  addVocabContext: typeof vocabApplicationService.addContext
+  updateVocab: typeof vocabApplicationService.update
+  deleteVocab: typeof vocabApplicationService.delete
+  listActiveVocabForEcho: typeof vocabApplicationService.listActiveForEcho
+  listDueVocab: typeof vocabApplicationService.listDueForReview
+  reviewVocab: typeof vocabApplicationService.review
+  explainVocabInContext: typeof vocabApplicationService.explainInContext
+  exportVocab: typeof vocabApplicationService.exportVocab
+  getXStatus: () =>
+    | Promise<ReturnType<typeof xApplicationService.getAccountStatus>>
+    | ReturnType<typeof xApplicationService.getAccountStatus>
+  saveXSession: typeof xApplicationService.saveSession
+  clearXSession: () =>
+    | Promise<ReturnType<typeof xApplicationService.clearSession>>
+    | ReturnType<typeof xApplicationService.clearSession>
+  listXLists: typeof xApplicationService.listUserLists
+  getXCachedReplies: typeof xApplicationService.getCachedReplies
+  fetchXEntryReplies: typeof xApplicationService.fetchEntryReplies
   getRemoteIndexHtml: () => Promise<string | null>
   getRemoteAsset: (
     pathname: string,
@@ -246,6 +295,7 @@ type RemoteEventName =
   | "translation.progress"
   | "annotations.updated"
   | "reading-queue.updated"
+  | "vocab.updated"
 type RemoteEventPayload = Record<string, unknown>
 type RemoteMutationEventName = Extract<RemoteEventName, "entries.updated" | "subscriptions.updated">
 
@@ -699,8 +749,191 @@ export const isPrivateLocalReadingRoute = (pathname: string) =>
   pathname.startsWith("/api/highlights/") ||
   pathname === "/api/reading-queue" ||
   pathname.startsWith("/api/reading-queue/") ||
+  pathname === "/api/vocab" ||
+  pathname.startsWith("/api/vocab/") ||
+  pathname === "/api/x" ||
+  pathname.startsWith("/api/x/") ||
   /^\/api\/entries\/[^/]+\/(annotations|tags|hidden|highlights\/relocate)$/.test(pathname) ||
   /^\/api\/clusters\/[^/]+\/(representative|split)$/.test(pathname)
+
+const VALID_VOCAB_STATUSES = new Set<VocabStatus>(["new", "learning", "mastered"])
+const VALID_VOCAB_SOURCE_FILTERS = new Set<VocabSourceFilter>(["all", "rss", "x"])
+const VALID_VOCAB_REVIEW_RATINGS = new Set<VocabReviewRating>(["again", "hard", "good", "easy"])
+const VALID_VOCAB_EXPORT_FORMATS = new Set<VocabExportFormat>(["anki-tsv", "markdown"])
+const VALID_VOCAB_EXPORT_GROUPS = new Set(["lang", "status", "none"])
+const VALID_X_REPLY_ORDER_BY = new Set<XReplyOrderBy>(["publishedAt", "likes"])
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+
+const safeDecodePathSegment = (raw: string): string | null => {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return null
+  }
+}
+
+const parseOptionalStrictBoolean = (name: string, value: string | null): boolean | undefined => {
+  if (value === null) return undefined
+  const normalized = value.toLowerCase()
+  if (normalized === "true" || normalized === "1") return true
+  if (normalized === "false" || normalized === "0") return false
+  throw new TypeError(`${name} must be true, false, 1, or 0`)
+}
+
+const isVocabValidationError = (error: unknown): error is Error =>
+  error instanceof TypeError ||
+  error instanceof RangeError ||
+  (error instanceof Error &&
+    /^(?:Invalid |Unsupported |Vocab |Dictionary |saveToVocabId |includeNew |Review timestamp )/.test(
+      error.message,
+    ))
+
+const writeVocabError = (response: ServerResponse, error: unknown) => {
+  if (error instanceof AgentApplicationError) {
+    json(response, error.statusCode, {
+      error: { code: error.code, message: error.message },
+    })
+    return
+  }
+  if (error instanceof VocabAiExplainInputError || error instanceof VocabAiExplainConfigError) {
+    json(response, error.statusCode, {
+      error: { code: error.code, message: error.message },
+    })
+    return
+  }
+  if (error instanceof VocabAiExplainResponseError) {
+    json(response, 502, {
+      error: { code: "AI_EXPLAIN_FAILED", message: error.message },
+    })
+    return
+  }
+  if (error instanceof Error) {
+    if (error.name === "TimeoutError") {
+      json(response, 504, {
+        error: { code: "AI_EXPLAIN_TIMEOUT", message: error.message },
+      })
+      return
+    }
+    if (error.message.startsWith("AI 语境解析请求失败")) {
+      json(response, 502, {
+        error: { code: "AI_EXPLAIN_FAILED", message: error.message },
+      })
+      return
+    }
+    if (error.message === "Vocab item not found") {
+      json(response, 404, {
+        error: { code: "VOCAB_NOT_FOUND", message: error.message },
+      })
+      return
+    }
+    if (error.message.startsWith("No downloadable dictionary pack is registered")) {
+      json(response, 404, {
+        error: { code: "DICTIONARY_PACK_NOT_FOUND", message: error.message },
+      })
+      return
+    }
+    if (
+      error.message.includes("already downloading") ||
+      error.message.includes("currently downloading") ||
+      error.message.includes("while downloading")
+    ) {
+      json(response, 409, {
+        error: { code: "DICTIONARY_PACK_BUSY", message: error.message },
+      })
+      return
+    }
+    if (isVocabValidationError(error)) {
+      json(response, 400, {
+        error: { code: "INVALID_VOCAB_PAYLOAD", message: error.message },
+      })
+      return
+    }
+  }
+  throw error
+}
+
+const mapXErrorStatusCode = (code: XClientError["code"]): number => {
+  switch (code) {
+    case "X_INVALID_SOURCE": {
+      return 400
+    }
+    case "X_READ_ONLY_VIOLATION": {
+      return 405
+    }
+    case "X_NOT_CONNECTED":
+    case "X_AUTH_EXPIRED": {
+      return 412
+    }
+    case "X_VERIFICATION_REQUIRED": {
+      return 423
+    }
+    case "X_RATE_LIMITED":
+    case "X_POLL_THROTTLED": {
+      return 429
+    }
+    default: {
+      return 502
+    }
+  }
+}
+
+const writeXError = (
+  response: ServerResponse,
+  error: unknown,
+  secretsToRedact?: { authToken?: string; ct0?: string; cookieHeader?: string },
+) => {
+  const safe = (message: string) => {
+    let out = redactXSecrets(message, {
+      authToken: secretsToRedact?.authToken,
+      ct0: secretsToRedact?.ct0,
+    })
+    const cookieHeader = secretsToRedact?.cookieHeader?.trim()
+    if (cookieHeader) {
+      out = out.split(cookieHeader).join("[REDACTED]")
+    }
+    return out
+  }
+
+  if (error instanceof AgentApplicationError) {
+    json(response, error.statusCode, {
+      error: { code: error.code, message: safe(error.message) },
+    })
+    return
+  }
+  if (error instanceof XClientError) {
+    json(response, mapXErrorStatusCode(error.code), {
+      error: {
+        code: error.code,
+        message: safe(error.message),
+        ...(error.resetAt !== undefined ? { retryAfter: error.resetAt } : {}),
+      },
+    })
+    return
+  }
+  if (error instanceof Error) {
+    if (error.message.startsWith("Entry not found:")) {
+      json(response, 404, {
+        error: { code: "ENTRY_NOT_FOUND", message: safe(error.message) },
+      })
+      return
+    }
+    if (
+      error.message === "entryId is required" ||
+      error.message.includes("authToken") ||
+      error.message.includes("auth_token") ||
+      error.message.includes("ct0") ||
+      error.message.includes("Cookie")
+    ) {
+      json(response, 400, {
+        error: { code: "INVALID_X_PAYLOAD", message: safe(error.message) },
+      })
+      return
+    }
+  }
+  throw error
+}
 
 const isAuthorizedPerformanceHarnessRequest = (request: IncomingMessage) => {
   const expected = process.env.SUHUI_PERFORMANCE_CAPABILITY
@@ -1001,6 +1234,43 @@ ${renderQrSvg(pairUri)}
       !canUseTranslation(request)
     ) {
       json(response, 403, { error: "REMOTE_AUTH_REQUIRED_FOR_TRANSLATION" })
+      return
+    }
+
+    if (url.pathname === "/api/vocab/ai-explain" && !canUseTranslation(request)) {
+      json(response, 403, {
+        error: {
+          code: "REMOTE_AUTH_REQUIRED_FOR_AI_EXPLAIN",
+          message: "Authentication or direct local access is required for AI explain",
+        },
+      })
+      return
+    }
+
+    if (
+      (url.pathname === "/api/x" || url.pathname.startsWith("/api/x/")) &&
+      !canUseTranslation(request)
+    ) {
+      json(response, 403, {
+        error: {
+          code: "REMOTE_AUTH_REQUIRED_FOR_X",
+          message: "Authentication or direct local access is required for X routes",
+        },
+      })
+      return
+    }
+
+    if (
+      ((method === "POST" && /^\/api\/dictionary\/packs\/[^/]+\/download$/.test(url.pathname)) ||
+        (method === "DELETE" && /^\/api\/dictionary\/packs\/[^/]+$/.test(url.pathname))) &&
+      !canUseTranslation(request)
+    ) {
+      json(response, 403, {
+        error: {
+          code: "REMOTE_AUTH_REQUIRED_FOR_DICTIONARY_MANAGE",
+          message: "Authentication or direct local access is required to manage dictionary packs",
+        },
+      })
       return
     }
 
@@ -1922,6 +2192,491 @@ ${renderQrSvg(pairUri)}
       return
     }
 
+    // -------------------------------------------------------------------------
+    // Vocab & Dictionary API
+    // -------------------------------------------------------------------------
+
+    if (url.pathname === "/api/vocab" || url.pathname.startsWith("/api/vocab/")) {
+      try {
+        if (method === "GET" && url.pathname === "/api/vocab") {
+          const lang = url.searchParams.get("lang") ?? undefined
+          const status = url.searchParams.get("status") ?? undefined
+          const sourceType = url.searchParams.get("sourceType") ?? undefined
+          const query = url.searchParams.get("query") ?? undefined
+          const limit = parseOptionalInteger(url.searchParams.get("limit"))
+          const offset = parseOptionalInteger(url.searchParams.get("offset"))
+          const cursor = url.searchParams.get("cursor") ?? undefined
+          const includeDeleted = parseOptionalStrictBoolean(
+            "includeDeleted",
+            url.searchParams.get("includeDeleted"),
+          )
+
+          if (status !== undefined && !VALID_VOCAB_STATUSES.has(status as VocabStatus)) {
+            throw new Error(`Invalid vocab status: "${status}"`)
+          }
+          if (
+            sourceType !== undefined &&
+            !VALID_VOCAB_SOURCE_FILTERS.has(sourceType as VocabSourceFilter)
+          ) {
+            throw new Error(`Invalid vocab sourceType: "${sourceType}"`)
+          }
+          if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 500)) {
+            throw new Error("Vocab page limit must be an integer between 1 and 500")
+          }
+          if (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 0)) {
+            throw new Error("Vocab pagination offset must be a non-negative integer")
+          }
+
+          const data = await deps.listVocab({
+            ...(lang !== undefined ? { lang } : {}),
+            ...(status !== undefined ? { status: status as VocabStatus } : {}),
+            ...(sourceType !== undefined ? { sourceType: sourceType as VocabSourceFilter } : {}),
+            ...(query !== undefined ? { query } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+            ...(offset !== undefined ? { offset } : {}),
+            ...(cursor !== undefined ? { cursor } : {}),
+            ...(includeDeleted !== undefined ? { includeDeleted } : {}),
+          })
+          json(response, 200, { data })
+          return
+        }
+
+        if (method === "POST" && url.pathname === "/api/vocab") {
+          const payload = await readJsonBody<unknown>(request)
+          if (!isPlainObject(payload) || typeof payload.term !== "string" || !payload.term.trim()) {
+            throw new Error("Invalid saveWord input: term is required")
+          }
+          const data = await deps.saveVocabWord(payload as unknown as SaveWordInput)
+          broadcast("vocab.updated", { vocabId: data.item.id })
+          json(response, 200, { data })
+          return
+        }
+
+        if (method === "GET" && url.pathname === "/api/vocab/due") {
+          const lang = url.searchParams.get("lang") ?? undefined
+          const limit = parseOptionalInteger(url.searchParams.get("limit"))
+          const now = parseOptionalInteger(url.searchParams.get("now"))
+          const includeNew = parseOptionalStrictBoolean(
+            "includeNew",
+            url.searchParams.get("includeNew"),
+          )
+
+          if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 200)) {
+            throw new Error("Vocab page limit must be an integer between 1 and 200")
+          }
+          if (now !== undefined && !Number.isSafeInteger(now)) {
+            throw new RangeError("Review timestamp `now` must be a finite number")
+          }
+
+          const data = await deps.listDueVocab({
+            ...(lang !== undefined ? { lang } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+            ...(now !== undefined ? { now } : {}),
+            ...(includeNew !== undefined ? { includeNew } : {}),
+          })
+          json(response, 200, { data })
+          return
+        }
+
+        if (method === "GET" && url.pathname === "/api/vocab/echo") {
+          const lang = url.searchParams.get("lang") ?? undefined
+          const data = await deps.listActiveVocabForEcho(lang)
+          json(response, 200, { data })
+          return
+        }
+
+        if (method === "GET" && url.pathname === "/api/vocab/export") {
+          const format = (url.searchParams.get("format") ?? "anki-tsv") as VocabExportFormat
+          const lang = url.searchParams.get("lang") ?? undefined
+          const status = url.searchParams.get("status") ?? undefined
+          const sourceType = url.searchParams.get("sourceType") ?? undefined
+          const query = url.searchParams.get("query") ?? undefined
+          const title = url.searchParams.get("title") ?? undefined
+          const groupBy = url.searchParams.get("groupBy") ?? undefined
+          const includeHeader = parseOptionalStrictBoolean(
+            "includeHeader",
+            url.searchParams.get("includeHeader"),
+          )
+
+          if (!VALID_VOCAB_EXPORT_FORMATS.has(format)) {
+            throw new Error(`Unsupported vocab export format: "${String(format)}"`)
+          }
+          if (status !== undefined && !VALID_VOCAB_STATUSES.has(status as VocabStatus)) {
+            throw new Error(`Invalid vocab status: "${status}"`)
+          }
+          if (
+            sourceType !== undefined &&
+            !VALID_VOCAB_SOURCE_FILTERS.has(sourceType as VocabSourceFilter)
+          ) {
+            throw new Error(`Invalid vocab sourceType: "${sourceType}"`)
+          }
+          if (groupBy !== undefined && !VALID_VOCAB_EXPORT_GROUPS.has(groupBy)) {
+            throw new Error(`Invalid vocab export groupBy: "${groupBy}"`)
+          }
+
+          const result = await deps.exportVocab({
+            format,
+            ...(lang !== undefined ? { lang } : {}),
+            ...(status !== undefined ? { status: status as VocabStatus } : {}),
+            ...(sourceType !== undefined ? { sourceType: sourceType as VocabSourceFilter } : {}),
+            ...(query !== undefined ? { query } : {}),
+            ...(title !== undefined ? { title } : {}),
+            ...(groupBy !== undefined ? { groupBy: groupBy as ExportVocabInput["groupBy"] } : {}),
+            ...(includeHeader !== undefined ? { includeHeader } : {}),
+          })
+
+          const download = parseOptionalStrictBoolean("download", url.searchParams.get("download"))
+          if (download) {
+            const safeFilename = result.filename.replaceAll(/[^\w.-]/g, "_")
+            response.setHeader("Content-Disposition", `attachment; filename="${safeFilename}"`)
+            text(response, 200, result.content, result.mimeType)
+            return
+          }
+
+          json(response, 200, { data: result })
+          return
+        }
+
+        if (method === "POST" && url.pathname === "/api/vocab/ai-explain") {
+          const payload = await readJsonBody<unknown>(request)
+          if (
+            !isPlainObject(payload) ||
+            typeof payload.term !== "string" ||
+            !payload.term.trim() ||
+            typeof payload.sentence !== "string" ||
+            !payload.sentence.trim()
+          ) {
+            throw new VocabAiExplainInputError("term and sentence are required")
+          }
+          const result = await deps.explainVocabInContext(
+            payload as unknown as VocabExplainInContextInput,
+          )
+          if (result.savedItem) {
+            broadcast("vocab.updated", { vocabId: result.savedItem.id })
+          }
+          json(response, 200, {
+            data: {
+              ...result.explanation,
+              explanation: result.explanation,
+              savedItem: result.savedItem,
+            },
+          })
+          return
+        }
+
+        if (method === "POST" && /^\/api\/vocab\/[^/]+\/contexts$/.test(url.pathname)) {
+          const vocabId = safeDecodePathSegment(url.pathname.split("/")[3]!)
+          if (!vocabId || !vocabId.trim()) {
+            throw new Error("Vocab id must not be empty")
+          }
+          const payload = await readJsonBody<unknown>(request)
+          if (
+            !isPlainObject(payload) ||
+            typeof payload.entryId !== "string" ||
+            !payload.entryId.trim() ||
+            typeof payload.sentence !== "string" ||
+            !payload.sentence.trim()
+          ) {
+            throw new Error("Invalid vocab context input: entryId and sentence are required")
+          }
+          const data = await deps.addVocabContext(vocabId, payload as unknown as VocabContextInput)
+          broadcast("vocab.updated", { vocabId })
+          json(response, 200, { data })
+          return
+        }
+
+        if (method === "POST" && /^\/api\/vocab\/[^/]+\/review$/.test(url.pathname)) {
+          const id = safeDecodePathSegment(url.pathname.split("/")[3]!)
+          if (!id || !id.trim()) {
+            throw new Error("Vocab id must not be empty")
+          }
+          const payload = await readJsonBody<unknown>(request)
+          if (
+            !isPlainObject(payload) ||
+            typeof payload.rating !== "string" ||
+            !VALID_VOCAB_REVIEW_RATINGS.has(payload.rating as VocabReviewRating)
+          ) {
+            throw new RangeError(
+              `Unsupported vocab review rating: "${String(isPlainObject(payload) ? payload.rating : payload)}"`,
+            )
+          }
+          if (
+            payload.now !== undefined &&
+            (typeof payload.now !== "number" || !Number.isFinite(payload.now))
+          ) {
+            throw new RangeError("Review timestamp `now` must be a finite number")
+          }
+          if (
+            payload.requestRetention !== undefined &&
+            (typeof payload.requestRetention !== "number" ||
+              !Number.isFinite(payload.requestRetention) ||
+              payload.requestRetention <= 0 ||
+              payload.requestRetention >= 1)
+          ) {
+            throw new RangeError("requestRetention must be strictly between 0 and 1")
+          }
+          const data = await deps.reviewVocab(id, payload.rating as VocabReviewRating, {
+            ...(payload.now !== undefined ? { now: payload.now } : {}),
+            ...(payload.requestRetention !== undefined
+              ? { requestRetention: payload.requestRetention }
+              : {}),
+          })
+          broadcast("vocab.updated", { vocabId: data.item.id })
+          json(response, 200, { data })
+          return
+        }
+
+        if (/^\/api\/vocab\/[^/]+$/.test(url.pathname)) {
+          const id = safeDecodePathSegment(url.pathname.slice("/api/vocab/".length))
+          if (!id || !id.trim()) {
+            throw new Error("Vocab id must not be empty")
+          }
+          if (id === "due" || id === "echo" || id === "export" || id === "ai-explain") {
+            json(response, 404, { error: "REMOTE_ROUTE_NOT_FOUND" })
+            return
+          }
+
+          if (method === "GET") {
+            const item = await deps.getVocab(id)
+            if (!item) {
+              json(response, 404, {
+                error: { code: "VOCAB_NOT_FOUND", message: "Vocab item not found" },
+              })
+              return
+            }
+            json(response, 200, { data: item })
+            return
+          }
+
+          if (method === "PATCH") {
+            const payload = await readJsonBody<unknown>(request)
+            if (!isPlainObject(payload)) {
+              throw new Error("Invalid vocab update patch")
+            }
+            const data = await deps.updateVocab(id, payload as UpdateVocabInput)
+            broadcast("vocab.updated", { vocabId: data.id })
+            json(response, 200, { data })
+            return
+          }
+
+          if (method === "DELETE") {
+            const deleted = await deps.deleteVocab(id)
+            if (deleted) {
+              broadcast("vocab.updated", { vocabId: id })
+            }
+            json(response, 200, { ok: true, deleted })
+            return
+          }
+        }
+      } catch (error) {
+        writeVocabError(response, error)
+        return
+      }
+    }
+
+    if (url.pathname.startsWith("/api/dictionary/")) {
+      try {
+        if (method === "GET" && url.pathname === "/api/dictionary/packs") {
+          json(response, 200, { data: await deps.listDictionaryPacks() })
+          return
+        }
+
+        if (method === "POST" && /^\/api\/dictionary\/packs\/[^/]+\/download$/.test(url.pathname)) {
+          const lang = safeDecodePathSegment(url.pathname.split("/")[4]!)
+          if (!lang || !lang.trim()) {
+            throw new Error(`Invalid dictionary language code: "${String(lang)}"`)
+          }
+          const payload = await readJsonBody<unknown>(request, undefined, {})
+          if (!isPlainObject(payload)) {
+            throw new Error("Invalid dictionary download options")
+          }
+          if (payload.filterCore !== undefined && typeof payload.filterCore !== "boolean") {
+            throw new TypeError("Invalid dictionary download filterCore: must be a boolean")
+          }
+          // Never allow arbitrary URL overrides over remote HTTP (SSRF protection).
+          const data = await deps.downloadDictionaryPack(
+            lang,
+            payload.filterCore !== undefined ? { filterCore: payload.filterCore } : undefined,
+          )
+          json(response, 200, { data })
+          return
+        }
+
+        if (method === "DELETE" && /^\/api\/dictionary\/packs\/[^/]+$/.test(url.pathname)) {
+          const lang = safeDecodePathSegment(url.pathname.split("/")[4]!)
+          if (!lang || !lang.trim()) {
+            throw new Error(`Invalid dictionary language code: "${String(lang)}"`)
+          }
+          const removed = await deps.removeDictionaryPack(lang)
+          json(response, 200, { ok: true, removed })
+          return
+        }
+
+        if (method === "GET" && url.pathname === "/api/dictionary/lookup") {
+          const term = url.searchParams.get("term") ?? ""
+          if (!term.trim()) {
+            throw new Error("Vocab term must not be empty")
+          }
+          const lang = url.searchParams.get("lang") || undefined
+          json(response, 200, { data: await deps.lookupDictionaryWord(term, lang) })
+          return
+        }
+      } catch (error) {
+        writeVocabError(response, error)
+        return
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // X Reader API (strictly read-only + session management; guarded above)
+    // -------------------------------------------------------------------------
+
+    if (url.pathname.startsWith("/api/x/")) {
+      let xSecretsToRedact: { authToken?: string; ct0?: string; cookieHeader?: string } | undefined
+      try {
+        if (method === "GET" && url.pathname === "/api/x/status") {
+          response.setHeader("Cache-Control", "no-store")
+          json(response, 200, { data: await deps.getXStatus() })
+          return
+        }
+
+        if (method === "PUT" && url.pathname === "/api/x/session") {
+          const payload = await readJsonBody<unknown>(request)
+          if (!isPlainObject(payload)) {
+            json(response, 400, {
+              error: {
+                code: "INVALID_X_SESSION_PAYLOAD",
+                message: "X session payload must be a JSON object",
+              },
+            })
+            return
+          }
+          const authToken = typeof payload.authToken === "string" ? payload.authToken : undefined
+          const ct0 = typeof payload.ct0 === "string" ? payload.ct0 : undefined
+          const cookieHeader =
+            typeof payload.cookieHeader === "string" ? payload.cookieHeader : undefined
+          xSecretsToRedact = { authToken, ct0, cookieHeader }
+
+          const hasTokenPair = Boolean(authToken?.trim() && ct0?.trim())
+          const hasCookieHeader = Boolean(cookieHeader?.trim())
+          if (!hasTokenPair && !hasCookieHeader) {
+            json(response, 400, {
+              error: {
+                code: "INVALID_X_SESSION_PAYLOAD",
+                message: "authToken and ct0, or cookieHeader, are required",
+              },
+            })
+            return
+          }
+
+          response.setHeader("Cache-Control", "no-store")
+          const data = await deps.saveXSession(payload as unknown as XSaveSessionInput)
+          json(response, 200, { data })
+          return
+        }
+
+        if (method === "DELETE" && url.pathname === "/api/x/session") {
+          response.setHeader("Cache-Control", "no-store")
+          const data = await deps.clearXSession()
+          json(response, 200, { ok: true, data })
+          return
+        }
+
+        if (method === "GET" && url.pathname === "/api/x/lists") {
+          json(response, 200, { data: await deps.listXLists() })
+          return
+        }
+
+        if (/^\/api\/x\/entries\/[^/]+\/replies$/.test(url.pathname)) {
+          const entryId = safeDecodePathSegment(url.pathname.split("/")[4]!)
+          if (!entryId || !entryId.trim()) {
+            json(response, 400, {
+              error: { code: "INVALID_X_PAYLOAD", message: "entryId is required" },
+            })
+            return
+          }
+
+          if (method === "GET") {
+            const rawOrderBy = url.searchParams.get("orderBy")
+            if (rawOrderBy !== null && !VALID_X_REPLY_ORDER_BY.has(rawOrderBy as XReplyOrderBy)) {
+              json(response, 400, {
+                error: {
+                  code: "INVALID_X_REPLIES_QUERY",
+                  message: "orderBy must be publishedAt or likes",
+                },
+              })
+              return
+            }
+            const data = await deps.getXCachedReplies(
+              entryId,
+              rawOrderBy ? { orderBy: rawOrderBy as XReplyOrderBy } : undefined,
+            )
+            json(response, 200, { data })
+            return
+          }
+
+          if (method === "POST") {
+            const payload = await readJsonBody<unknown>(request, undefined, {})
+            if (!isPlainObject(payload)) {
+              json(response, 400, {
+                error: {
+                  code: "INVALID_X_REPLIES_PAYLOAD",
+                  message: "Replies refresh payload must be a JSON object",
+                },
+              })
+              return
+            }
+            if (payload.force !== undefined && typeof payload.force !== "boolean") {
+              json(response, 400, {
+                error: { code: "INVALID_X_REPLIES_PAYLOAD", message: "force must be a boolean" },
+              })
+              return
+            }
+            if (payload.forceRefresh !== undefined && typeof payload.forceRefresh !== "boolean") {
+              json(response, 400, {
+                error: {
+                  code: "INVALID_X_REPLIES_PAYLOAD",
+                  message: "forceRefresh must be a boolean",
+                },
+              })
+              return
+            }
+            if (
+              payload.orderBy !== undefined &&
+              (typeof payload.orderBy !== "string" ||
+                !VALID_X_REPLY_ORDER_BY.has(payload.orderBy as XReplyOrderBy))
+            ) {
+              json(response, 400, {
+                error: {
+                  code: "INVALID_X_REPLIES_PAYLOAD",
+                  message: "orderBy must be publishedAt or likes",
+                },
+              })
+              return
+            }
+
+            const forceRefresh =
+              payload.forceRefresh !== undefined
+                ? payload.forceRefresh
+                : payload.force !== undefined
+                  ? payload.force
+                  : undefined
+            const data = await deps.fetchXEntryReplies(entryId, {
+              ...(forceRefresh !== undefined ? { forceRefresh } : {}),
+              ...(payload.orderBy !== undefined
+                ? { orderBy: payload.orderBy as XReplyOrderBy }
+                : {}),
+            })
+            json(response, 200, { data })
+            return
+          }
+        }
+      } catch (error) {
+        writeXError(response, error, xSecretsToRedact)
+        return
+      }
+    }
+
     json(response, 404, { error: "REMOTE_ROUTE_NOT_FOUND" })
   }
 
@@ -2102,6 +2857,31 @@ class RemoteServerManagerStatic {
       removeFromReadingQueue: (entryId) => readingQueueApplicationService.remove(entryId),
       getReadingQueueStats: () => readingQueueApplicationService.stats(),
       renderEntryPdf: (payload) => pdfApplicationService.renderEntryPdf(payload),
+      listDictionaryPacks: () => vocabApplicationService.listDictionaryPacks(),
+      downloadDictionaryPack: (lang, options) =>
+        vocabApplicationService.downloadDictionaryPack(lang, undefined, options),
+      removeDictionaryPack: (lang) => vocabApplicationService.removeDictionaryPack(lang),
+      lookupDictionaryWord: (term, lang) => vocabApplicationService.lookupWord(term, lang),
+      listVocab: (query) => vocabApplicationService.list(query),
+      getVocab: (id) => vocabApplicationService.get(id),
+      saveVocabWord: (input) => vocabApplicationService.saveWord(input),
+      addVocabContext: (vocabId, context) => vocabApplicationService.addContext(vocabId, context),
+      updateVocab: (id, patch) => vocabApplicationService.update(id, patch),
+      deleteVocab: (id) => vocabApplicationService.delete(id),
+      listActiveVocabForEcho: (lang) => vocabApplicationService.listActiveForEcho(lang),
+      listDueVocab: (query) => vocabApplicationService.listDueForReview(query),
+      reviewVocab: (id, rating, options) => vocabApplicationService.review(id, rating, options),
+      explainVocabInContext: (input, options) =>
+        vocabApplicationService.explainInContext(input, options),
+      exportVocab: (input) => vocabApplicationService.exportVocab(input),
+      getXStatus: () => xApplicationService.getAccountStatus(),
+      saveXSession: (input) => xApplicationService.saveSession(input),
+      clearXSession: () => xApplicationService.clearSession(),
+      listXLists: () => xApplicationService.listUserLists(),
+      getXCachedReplies: (entryId, options) =>
+        xApplicationService.getCachedReplies(entryId, options),
+      fetchXEntryReplies: (entryId, options) =>
+        xApplicationService.fetchEntryReplies(entryId, options),
       getRemoteIndexHtml: () => getRemoteClientHtml(),
       getRemoteAsset: (pathname) => getRemoteClientAsset(pathname),
     }
@@ -2218,6 +2998,37 @@ class RemoteServerManagerStatic {
         ? { getReadingQueueStats: options.getReadingQueueStats }
         : {}),
       ...(options?.renderEntryPdf ? { renderEntryPdf: options.renderEntryPdf } : {}),
+      ...(options?.listDictionaryPacks ? { listDictionaryPacks: options.listDictionaryPacks } : {}),
+      ...(options?.downloadDictionaryPack
+        ? { downloadDictionaryPack: options.downloadDictionaryPack }
+        : {}),
+      ...(options?.removeDictionaryPack
+        ? { removeDictionaryPack: options.removeDictionaryPack }
+        : {}),
+      ...(options?.lookupDictionaryWord
+        ? { lookupDictionaryWord: options.lookupDictionaryWord }
+        : {}),
+      ...(options?.listVocab ? { listVocab: options.listVocab } : {}),
+      ...(options?.getVocab ? { getVocab: options.getVocab } : {}),
+      ...(options?.saveVocabWord ? { saveVocabWord: options.saveVocabWord } : {}),
+      ...(options?.addVocabContext ? { addVocabContext: options.addVocabContext } : {}),
+      ...(options?.updateVocab ? { updateVocab: options.updateVocab } : {}),
+      ...(options?.deleteVocab ? { deleteVocab: options.deleteVocab } : {}),
+      ...(options?.listActiveVocabForEcho
+        ? { listActiveVocabForEcho: options.listActiveVocabForEcho }
+        : {}),
+      ...(options?.listDueVocab ? { listDueVocab: options.listDueVocab } : {}),
+      ...(options?.reviewVocab ? { reviewVocab: options.reviewVocab } : {}),
+      ...(options?.explainVocabInContext
+        ? { explainVocabInContext: options.explainVocabInContext }
+        : {}),
+      ...(options?.exportVocab ? { exportVocab: options.exportVocab } : {}),
+      ...(options?.getXStatus ? { getXStatus: options.getXStatus } : {}),
+      ...(options?.saveXSession ? { saveXSession: options.saveXSession } : {}),
+      ...(options?.clearXSession ? { clearXSession: options.clearXSession } : {}),
+      ...(options?.listXLists ? { listXLists: options.listXLists } : {}),
+      ...(options?.getXCachedReplies ? { getXCachedReplies: options.getXCachedReplies } : {}),
+      ...(options?.fetchXEntryReplies ? { fetchXEntryReplies: options.fetchXEntryReplies } : {}),
       ...(options?.getRemoteIndexHtml ? { getRemoteIndexHtml: options.getRemoteIndexHtml } : {}),
       ...(options?.getRemoteAsset ? { getRemoteAsset: options.getRemoteAsset } : {}),
     }

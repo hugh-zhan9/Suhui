@@ -43,6 +43,9 @@ export interface GeneralSettings {
   // PDF Export (Desktop only)
   // 空字符串表示每次导出时弹出文件对话框，非空则直接写入到该目录
   pdfSavePath: string
+
+  // Language learning / Vocabulary module (optional, default hidden)
+  vocabLearningEnabled: boolean
 }
 
 export type AccentColor =

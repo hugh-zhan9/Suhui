@@ -290,6 +290,15 @@ import { agentReadStatusMaxEntryIds } from "~/application/agent/types"
 import { encodeEntryCursor } from "~/application/entry/query-cursor"
 import { entryQueryService } from "~/application/entry/query-service"
 import type { EntryListQuery } from "~/application/entry/query-types"
+import {
+  VocabAiExplainConfigError,
+  VocabAiExplainResponseError,
+} from "~/application/vocab/ai-explain"
+import {
+  XAuthExpiredError,
+  XRateLimitedError,
+  XVerificationRequiredError,
+} from "~/application/x/types"
 import { DbService } from "~/ipc/services/db"
 import { SyncService } from "~/ipc/services/sync"
 
@@ -2768,5 +2777,637 @@ describe("Phase 2B remote routes", () => {
     expect(await missing.json()).toEqual({
       error: { code: "READING_QUEUE_ITEM_NOT_FOUND", message: "Reading queue item not found" },
     })
+  })
+
+  it("routes Vocab, Dictionary, and X REST endpoints matching iOS SuhuiAPIClient contracts", async () => {
+    vi.stubEnv("SUHUI_PASSWORD", undefined)
+    vi.stubEnv("SUHUI_AUTH_TOKEN", undefined)
+
+    const sampleItem = {
+      id: "v1",
+      lang: "en",
+      term: "flywheel",
+      lemma: "flywheel",
+      phonetic: "/ˈflaɪwiːl/",
+      dictSummary: "n. 飞轮",
+      aiNote: null,
+      status: "learning" as const,
+      reviewCount: 1,
+      reviewState: {
+        stability: 3,
+        difficulty: 5,
+        intervalDays: 3,
+        lapses: 0,
+        lastRating: "good" as const,
+      },
+      dueAt: 264200000,
+      lastReviewedAt: 5000,
+      createdAt: 1,
+      updatedAt: 5000,
+      deletedAt: null,
+      contexts: [],
+    }
+    const sampleContext = {
+      id: "c1",
+      vocabId: "v1",
+      entryId: "e1",
+      source: "rss" as const,
+      sentence: "Spin the flywheel.",
+      translation: null,
+      quote: "flywheel",
+      prefix: "Spin the ",
+      suffix: ".",
+      startOffset: 9,
+      endOffset: 17,
+      createdAt: 1,
+      updatedAt: 1,
+      deletedAt: null,
+      articleId: "e1",
+      articleTitle: "Flywheel",
+      articleUrl: "https://example.test/flywheel",
+      feedId: "f1",
+      feedTitle: "Example",
+      feedUrl: "https://example.test/rss",
+    }
+    const sampleExplanation = {
+      term: "ship it",
+      lang: "en",
+      contextMeaning: "立即发布",
+      slangOrNuance: "硅谷常用语",
+      grammarNotes: null,
+      examples: ["Let's ship it."],
+      rawMarkdown: "### 语境释义\n立即发布",
+    }
+    const samplePack = {
+      lang: "en",
+      name: "English Core (ECDICT)",
+      state: "installed" as const,
+      installed: true,
+      filePath: "/tmp/en.sqlite",
+      fileSizeBytes: 1234,
+      entryCount: 100,
+      version: "ecdict-1.0.28-core",
+      updatedAt: 10,
+      downloadProgress: null,
+      error: null,
+      description: "ECDICT",
+      source: "https://example.test/ecdict.csv",
+      license: "MIT",
+      estimatedSizeBytes: 18000000,
+      lemmaCount: 50,
+      progress: null,
+    }
+    const sampleXStatus = {
+      connected: true,
+      status: "connected" as const,
+      state: "connected" as const,
+      userId: "42",
+      userHandle: "suhui",
+      userName: "Suhui",
+      userAvatar: null,
+      updatedAt: 20,
+      lastError: null,
+      rateLimitResetAt: null,
+      retryAfter: null,
+    }
+    const sampleReply = {
+      id: "r1",
+      entryId: "e-1",
+      parentId: null,
+      authorName: "A",
+      authorHandle: "a",
+      authorAvatar: null,
+      contentHtml: "<p>hi</p>",
+      media: [],
+      publishedAt: 1,
+      likeCount: 2,
+      replyCount: 0,
+      fetchedAt: 3,
+    }
+
+    const listVocab = vi.fn().mockResolvedValue({
+      items: [sampleItem],
+      total: 1,
+      offset: 0,
+      limit: 20,
+      hasMore: false,
+      nextCursor: null,
+    })
+    const getVocab = vi.fn(async (id: string) => (id === "v1" ? sampleItem : null))
+    const saveVocabWord = vi.fn().mockResolvedValue({
+      item: sampleItem,
+      context: sampleContext,
+      created: true,
+    })
+    const addVocabContext = vi.fn().mockResolvedValue(sampleContext)
+    const updateVocab = vi.fn().mockResolvedValue({ ...sampleItem, status: "mastered" as const })
+    const deleteVocab = vi.fn().mockResolvedValue(true)
+    const listActiveVocabForEcho = vi.fn().mockResolvedValue([
+      {
+        id: "v1",
+        lang: "en",
+        term: "flywheel",
+        lemma: "flywheel",
+        phonetic: "/ˈflaɪwiːl/",
+        dictSummary: "n. 飞轮",
+        aiNote: null,
+        status: "learning" as const,
+        contexts: [],
+      },
+    ])
+    const listDueVocab = vi.fn().mockResolvedValue([{ ...sampleItem, schedulePreview: {} as any }])
+    const reviewVocab = vi.fn().mockResolvedValue({
+      item: sampleItem,
+      schedule: {
+        status: "learning" as const,
+        reviewCount: 1,
+        lapses: 0,
+        stability: 3,
+        difficulty: 5,
+        intervalDays: 3,
+        dueAt: 264200000,
+        lastReviewedAt: 5000,
+        retrievability: 0.9,
+      },
+      schedulePreview: {} as any,
+    })
+    const explainVocabInContext = vi.fn().mockResolvedValue({
+      explanation: sampleExplanation,
+      savedItem: sampleItem,
+    })
+    const exportVocab = vi.fn().mockResolvedValue({
+      filename: "suhui-vocab-en-2026-12-19.tsv",
+      mimeType: "text/tab-separated-values; charset=utf-8",
+      content: "flywheel\t/ˈflaɪwiːl/\tn. 飞轮",
+      itemCount: 1,
+    })
+    const listDictionaryPacks = vi.fn().mockReturnValue([samplePack])
+    const downloadDictionaryPack = vi.fn().mockResolvedValue(samplePack)
+    const removeDictionaryPack = vi.fn().mockReturnValue(true)
+    const lookupDictionaryWord = vi.fn().mockResolvedValue({
+      entry: {
+        word: "flywheel",
+        lemma: "flywheel",
+        lang: "en",
+        phonetic: "/ˈflaɪwiːl/",
+        pos: "n.",
+        translation: "n. 飞轮",
+        definition: "a heavy wheel",
+        collins: 2,
+        oxford: false,
+        tag: null,
+        frq: 5000,
+        exchange: null,
+      },
+      normalizedTerm: "flywheel",
+      lemma: "flywheel",
+      existingItem: sampleItem,
+    })
+    const getXStatus = vi.fn().mockReturnValue(sampleXStatus)
+    const saveXSession = vi.fn().mockResolvedValue(sampleXStatus)
+    const clearXSession = vi.fn().mockReturnValue({
+      ...sampleXStatus,
+      connected: false,
+      status: "disconnected" as const,
+      state: "disconnected" as const,
+      userHandle: null,
+    })
+    const listXLists = vi.fn().mockResolvedValue([
+      {
+        id: "99",
+        name: "Tech",
+        description: null,
+        memberCount: 10,
+        subscriberCount: 5,
+        isPrivate: false,
+        ownerHandle: "suhui",
+        ownerName: "Suhui",
+        bannerUrl: null,
+        sourceUrl: "x://list/99" as const,
+        webUrl: "https://x.com/i/lists/99" as const,
+      },
+    ])
+    const getXCachedReplies = vi.fn().mockResolvedValue([sampleReply])
+    const fetchXEntryReplies = vi.fn().mockResolvedValue([sampleReply])
+    const broadcast = vi.spyOn(RemoteServerManager, "broadcast")
+
+    const { baseUrl } = await RemoteServerManager.start({
+      ...listen,
+      listVocab,
+      getVocab,
+      saveVocabWord,
+      addVocabContext,
+      updateVocab,
+      deleteVocab,
+      listActiveVocabForEcho,
+      listDueVocab,
+      reviewVocab,
+      explainVocabInContext,
+      exportVocab,
+      listDictionaryPacks,
+      downloadDictionaryPack,
+      removeDictionaryPack,
+      lookupDictionaryWord,
+      getXStatus,
+      saveXSession,
+      clearXSession,
+      listXLists,
+      getXCachedReplies,
+      fetchXEntryReplies,
+    })
+
+    // Vocab routes
+    const listRes = await fetch(
+      `${baseUrl}/api/vocab?lang=en&status=learning&sourceType=x&query=fly&limit=20&offset=0&includeDeleted=false`,
+    )
+    expect(listRes.status).toBe(200)
+    expect(await listRes.json()).toMatchObject({ data: { items: [{ id: "v1" }], total: 1 } })
+    expect(listVocab).toHaveBeenCalledWith({
+      lang: "en",
+      status: "learning",
+      sourceType: "x",
+      query: "fly",
+      limit: 20,
+      offset: 0,
+      includeDeleted: false,
+    })
+
+    const saveRes = await fetch(`${baseUrl}/api/vocab`, {
+      method: "POST",
+      body: JSON.stringify({ lang: "en", term: "flywheel", lemma: "flywheel" }),
+    })
+    expect(saveRes.status).toBe(200)
+    expect(await saveRes.json()).toMatchObject({ data: { item: { id: "v1" }, created: true } })
+    expect(broadcast).toHaveBeenCalledWith("vocab.updated", { vocabId: "v1" })
+
+    expect((await fetch(`${baseUrl}/api/vocab/v1`)).status).toBe(200)
+    const missingVocab = await fetch(`${baseUrl}/api/vocab/does-not-exist`)
+    expect(missingVocab.status).toBe(404)
+    expect(await missingVocab.json()).toMatchObject({ error: { code: "VOCAB_NOT_FOUND" } })
+
+    const patchRes = await fetch(`${baseUrl}/api/vocab/v1`, {
+      method: "PATCH",
+      body: JSON.stringify({ dictSummary: null, status: "mastered" }),
+    })
+    expect(patchRes.status).toBe(200)
+    expect(await patchRes.json()).toMatchObject({ data: { id: "v1", status: "mastered" } })
+    expect(updateVocab).toHaveBeenCalledWith("v1", { dictSummary: null, status: "mastered" })
+
+    const ctxRes = await fetch(`${baseUrl}/api/vocab/v1/contexts`, {
+      method: "POST",
+      body: JSON.stringify({
+        vocabId: "v1",
+        entryId: "e1",
+        source: "rss",
+        sentence: "Spin the flywheel.",
+        quote: "flywheel",
+      }),
+    })
+    expect(ctxRes.status).toBe(200)
+    expect(await ctxRes.json()).toMatchObject({ data: { id: "c1", vocabId: "v1" } })
+
+    const dueRes = await fetch(`${baseUrl}/api/vocab/due?lang=en&limit=10&now=5000&includeNew=true`)
+    expect(dueRes.status).toBe(200)
+    expect(listDueVocab).toHaveBeenCalledWith({
+      lang: "en",
+      limit: 10,
+      now: 5000,
+      includeNew: true,
+    })
+
+    const echoRes = await fetch(`${baseUrl}/api/vocab/echo?lang=en`)
+    expect(echoRes.status).toBe(200)
+    expect(listActiveVocabForEcho).toHaveBeenCalledWith("en")
+
+    const reviewRes = await fetch(`${baseUrl}/api/vocab/v1/review`, {
+      method: "POST",
+      body: JSON.stringify({ rating: "good", now: 5000 }),
+    })
+    expect(reviewRes.status).toBe(200)
+    expect(await reviewRes.json()).toMatchObject({ data: { item: { id: "v1", reviewCount: 1 } } })
+    expect(reviewVocab).toHaveBeenCalledWith("v1", "good", { now: 5000 })
+
+    // AI explain returns both flat AiContextExplanation fields (for iOS) and { explanation, savedItem }
+    const explainRes = await fetch(`${baseUrl}/api/vocab/ai-explain`, {
+      method: "POST",
+      body: JSON.stringify({
+        term: "ship it",
+        sentence: "Let's ship it.",
+        lang: "en",
+        targetLanguage: "zh-CN",
+      }),
+    })
+    expect(explainRes.status).toBe(200)
+    expect(await explainRes.json()).toEqual({
+      data: {
+        ...sampleExplanation,
+        explanation: sampleExplanation,
+        savedItem: sampleItem,
+      },
+    })
+
+    const exportJsonRes = await fetch(`${baseUrl}/api/vocab/export?format=anki-tsv&lang=en`)
+    expect(exportJsonRes.status).toBe(200)
+    expect(await exportJsonRes.json()).toMatchObject({
+      data: { filename: "suhui-vocab-en-2026-12-19.tsv", itemCount: 1 },
+    })
+
+    const exportDownloadRes = await fetch(
+      `${baseUrl}/api/vocab/export?format=anki-tsv&lang=en&download=1`,
+    )
+    expect(exportDownloadRes.status).toBe(200)
+    expect(exportDownloadRes.headers.get("content-disposition")).toContain(
+      'filename="suhui-vocab-en-2026-12-19.tsv"',
+    )
+    expect(await exportDownloadRes.text()).toBe("flywheel\t/ˈflaɪwiːl/\tn. 飞轮")
+
+    const deleteVocabRes = await fetch(`${baseUrl}/api/vocab/v1`, { method: "DELETE" })
+    expect(deleteVocabRes.status).toBe(200)
+    expect(await deleteVocabRes.json()).toEqual({ ok: true, deleted: true })
+
+    // Dictionary routes
+    const packsRes = await fetch(`${baseUrl}/api/dictionary/packs`)
+    expect(packsRes.status).toBe(200)
+    expect(await packsRes.json()).toMatchObject({ data: [{ lang: "en", installed: true }] })
+
+    const dlRes = await fetch(`${baseUrl}/api/dictionary/packs/en/download`, {
+      method: "POST",
+      body: JSON.stringify({ filterCore: true, urlOverride: "http://169.254.169.254/ssrf" }),
+    })
+    expect(dlRes.status).toBe(200)
+    // urlOverride must NEVER be forwarded from remote HTTP requests
+    expect(downloadDictionaryPack).toHaveBeenCalledWith("en", { filterCore: true })
+
+    const lookupRes = await fetch(`${baseUrl}/api/dictionary/lookup?term=flywheels&lang=en`)
+    expect(lookupRes.status).toBe(200)
+    expect(lookupDictionaryWord).toHaveBeenCalledWith("flywheels", "en")
+
+    const removePackRes = await fetch(`${baseUrl}/api/dictionary/packs/en`, { method: "DELETE" })
+    expect(removePackRes.status).toBe(200)
+    expect(await removePackRes.json()).toEqual({ ok: true, removed: true })
+
+    // X routes
+    const xStatusRes = await fetch(`${baseUrl}/api/x/status`)
+    expect(xStatusRes.status).toBe(200)
+    expect(xStatusRes.headers.get("cache-control")).toBe("no-store")
+    const xStatusBody = await xStatusRes.json()
+    expect(xStatusBody).toEqual({ data: sampleXStatus })
+    expect(JSON.stringify(xStatusBody)).not.toContain("authToken")
+    expect(JSON.stringify(xStatusBody)).not.toContain("ct0")
+
+    const putSessionRes = await fetch(`${baseUrl}/api/x/session`, {
+      method: "PUT",
+      body: JSON.stringify({ authToken: "tok", ct0: "csrf" }),
+    })
+    expect(putSessionRes.status).toBe(200)
+    expect(saveXSession).toHaveBeenCalledWith({ authToken: "tok", ct0: "csrf" })
+
+    const listsRes = await fetch(`${baseUrl}/api/x/lists`)
+    expect(listsRes.status).toBe(200)
+    expect(await listsRes.json()).toMatchObject({ data: [{ id: "99", sourceUrl: "x://list/99" }] })
+
+    const cachedRepliesRes = await fetch(`${baseUrl}/api/x/entries/e-1/replies?orderBy=likes`)
+    expect(cachedRepliesRes.status).toBe(200)
+    expect(getXCachedReplies).toHaveBeenCalledWith("e-1", { orderBy: "likes" })
+
+    const fetchRepliesRes = await fetch(`${baseUrl}/api/x/entries/e-1/replies`, {
+      method: "POST",
+      body: JSON.stringify({ force: true }),
+    })
+    expect(fetchRepliesRes.status).toBe(200)
+    expect(fetchXEntryReplies).toHaveBeenCalledWith("e-1", { forceRefresh: true })
+
+    const delSessionRes = await fetch(`${baseUrl}/api/x/session`, { method: "DELETE" })
+    expect(delSessionRes.status).toBe(200)
+    expect(await delSessionRes.json()).toMatchObject({ ok: true, data: { connected: false } })
+  })
+
+  it("enforces auth or direct local loopback guards on AI explain, X, and dictionary pack mutations", async () => {
+    vi.stubEnv("SUHUI_PASSWORD", undefined)
+    vi.stubEnv("SUHUI_AUTH_TOKEN", undefined)
+
+    const explainVocabInContext = vi.fn().mockResolvedValue({
+      explanation: {
+        term: "test",
+        lang: "en",
+        contextMeaning: "测试",
+        slangOrNuance: null,
+        grammarNotes: null,
+        examples: [],
+        rawMarkdown: "测试",
+      },
+      savedItem: null,
+    })
+    const getXStatus = vi.fn().mockReturnValue({
+      connected: false,
+      status: "disconnected" as const,
+      state: "disconnected" as const,
+      userId: null,
+      userHandle: null,
+      userName: null,
+      userAvatar: null,
+      updatedAt: null,
+      lastError: null,
+      rateLimitResetAt: null,
+      retryAfter: null,
+    })
+    const saveXSession = vi.fn()
+    const clearXSession = vi.fn()
+    const listXLists = vi.fn()
+    const getXCachedReplies = vi.fn()
+    const fetchXEntryReplies = vi.fn()
+    const downloadDictionaryPack = vi.fn().mockResolvedValue({ lang: "en", installed: true })
+    const removeDictionaryPack = vi.fn().mockReturnValue(true)
+
+    const { baseUrl } = await RemoteServerManager.start({
+      ...listen,
+      explainVocabInContext,
+      getXStatus,
+      saveXSession,
+      clearXSession,
+      listXLists,
+      getXCachedReplies,
+      fetchXEntryReplies,
+      downloadDictionaryPack,
+      removeDictionaryPack,
+    })
+
+    const proxiedHeaders = { "X-Forwarded-For": "192.0.2.1" }
+    const guardedCalls: Array<[string, string, unknown?, string?]> = [
+      [
+        "POST",
+        "/api/vocab/ai-explain",
+        { term: "test", sentence: "This is a test." },
+        "REMOTE_AUTH_REQUIRED_FOR_AI_EXPLAIN",
+      ],
+      ["GET", "/api/x/status", undefined, "REMOTE_AUTH_REQUIRED_FOR_X"],
+      ["PUT", "/api/x/session", { authToken: "a", ct0: "b" }, "REMOTE_AUTH_REQUIRED_FOR_X"],
+      ["DELETE", "/api/x/session", undefined, "REMOTE_AUTH_REQUIRED_FOR_X"],
+      ["GET", "/api/x/lists", undefined, "REMOTE_AUTH_REQUIRED_FOR_X"],
+      ["GET", "/api/x/entries/e1/replies", undefined, "REMOTE_AUTH_REQUIRED_FOR_X"],
+      ["POST", "/api/x/entries/e1/replies", { force: true }, "REMOTE_AUTH_REQUIRED_FOR_X"],
+      [
+        "POST",
+        "/api/dictionary/packs/en/download",
+        undefined,
+        "REMOTE_AUTH_REQUIRED_FOR_DICTIONARY_MANAGE",
+      ],
+      [
+        "DELETE",
+        "/api/dictionary/packs/en",
+        undefined,
+        "REMOTE_AUTH_REQUIRED_FOR_DICTIONARY_MANAGE",
+      ],
+    ]
+
+    for (const [method, path, body, expectedCode] of guardedCalls) {
+      const proxied = await fetch(baseUrl + path, {
+        method,
+        headers: proxiedHeaders,
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      })
+      expect(proxied.status, `${method} ${path}`).toBe(403)
+      expect(await proxied.json(), `${method} ${path}`).toMatchObject({
+        error: { code: expectedCode },
+      })
+    }
+
+    // Cross-origin local POST to X session / AI explain must also be blocked when auth is off
+    const crossOrigin = await fetch(`${baseUrl}/api/vocab/ai-explain`, {
+      method: "POST",
+      headers: { Origin: "https://evil.example" },
+      body: JSON.stringify({ term: "test", sentence: "This is a test." }),
+    })
+    expect(crossOrigin.status).toBe(403)
+
+    expect(explainVocabInContext).not.toHaveBeenCalled()
+    expect(getXStatus).not.toHaveBeenCalled()
+    expect(saveXSession).not.toHaveBeenCalled()
+    expect(clearXSession).not.toHaveBeenCalled()
+    expect(listXLists).not.toHaveBeenCalled()
+    expect(getXCachedReplies).not.toHaveBeenCalled()
+    expect(fetchXEntryReplies).not.toHaveBeenCalled()
+    expect(downloadDictionaryPack).not.toHaveBeenCalled()
+    expect(removeDictionaryPack).not.toHaveBeenCalled()
+
+    // With Bearer auth enabled, missing token gets 401 and valid Bearer token passes even through proxy
+    vi.stubEnv("SUHUI_AUTH_TOKEN", "static-test-token")
+    const unauth = await fetch(`${baseUrl}/api/x/status`)
+    expect(unauth.status).toBe(401)
+    expect(await unauth.json()).toEqual({ error: "REMOTE_AUTH_REQUIRED" })
+
+    const authHeaders = { ...proxiedHeaders, Authorization: "Bearer static-test-token" }
+    expect((await fetch(`${baseUrl}/api/x/status`, { headers: authHeaders })).status).toBe(200)
+    expect(
+      (
+        await fetch(`${baseUrl}/api/vocab/ai-explain`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ term: "test", sentence: "This is a test." }),
+        })
+      ).status,
+    ).toBe(200)
+    expect(
+      (
+        await fetch(`${baseUrl}/api/dictionary/packs/en/download`, {
+          method: "POST",
+          headers: authHeaders,
+        })
+      ).status,
+    ).toBe(200)
+  })
+
+  it("maps Vocab/X errors without leaking secrets or sending 401 for upstream X account states", async () => {
+    vi.stubEnv("SUHUI_PASSWORD", undefined)
+    vi.stubEnv("SUHUI_AUTH_TOKEN", undefined)
+
+    const { baseUrl } = await RemoteServerManager.start({
+      ...listen,
+      explainVocabInContext: vi
+        .fn()
+        .mockRejectedValueOnce(new VocabAiExplainConfigError("AI not configured"))
+        .mockRejectedValueOnce(new VocabAiExplainResponseError("Invalid AI JSON")),
+      saveXSession: vi
+        .fn()
+        .mockRejectedValue(
+          new Error("Invalid auth_token=supersecret1234567890 ct0=csrfsecret987654321"),
+        ),
+      listXLists: vi
+        .fn()
+        .mockRejectedValueOnce(new XAuthExpiredError("X 登录态已失效"))
+        .mockRejectedValueOnce(new XVerificationRequiredError("需要验证"))
+        .mockRejectedValueOnce(
+          new XRateLimitedError("限流", { retryAfterMs: 60_000, resetAt: 1_700_000_000 }),
+        ),
+      fetchXEntryReplies: vi.fn().mockRejectedValue(new Error("Entry not found: missing-id")),
+    })
+
+    // Validation 400s
+    expect((await fetch(`${baseUrl}/api/vocab?status=bad`)).status).toBe(400)
+    expect(
+      (await fetch(`${baseUrl}/api/vocab`, { method: "POST", body: JSON.stringify({}) })).status,
+    ).toBe(400)
+    expect(
+      (
+        await fetch(`${baseUrl}/api/vocab/v1/review`, {
+          method: "POST",
+          body: JSON.stringify({ rating: "invalid" }),
+        })
+      ).status,
+    ).toBe(400)
+    expect((await fetch(`${baseUrl}/api/dictionary/lookup`)).status).toBe(400)
+    expect(
+      (await fetch(`${baseUrl}/api/x/session`, { method: "PUT", body: JSON.stringify({}) })).status,
+    ).toBe(400)
+    expect((await fetch(`${baseUrl}/api/x/entries/e1/replies?orderBy=bad`)).status).toBe(400)
+
+    // AI explain errors
+    const unconfigured = await fetch(`${baseUrl}/api/vocab/ai-explain`, {
+      method: "POST",
+      body: JSON.stringify({ term: "ship it", sentence: "Ship it now." }),
+    })
+    expect(unconfigured.status).toBe(400)
+    expect(await unconfigured.json()).toMatchObject({ error: { code: "AI_PROVIDER_UNCONFIGURED" } })
+
+    const badAi = await fetch(`${baseUrl}/api/vocab/ai-explain`, {
+      method: "POST",
+      body: JSON.stringify({ term: "ship it", sentence: "Ship it now." }),
+    })
+    expect(badAi.status).toBe(502)
+    expect(await badAi.json()).toMatchObject({ error: { code: "AI_EXPLAIN_FAILED" } })
+
+    // X session error redacts secrets
+    const leaked = await fetch(`${baseUrl}/api/x/session`, {
+      method: "PUT",
+      body: JSON.stringify({
+        authToken: "supersecret1234567890",
+        ct0: "csrfsecret987654321",
+      }),
+    })
+    expect(leaked.status).toBe(400)
+    const leakedText = await leaked.text()
+    expect(leakedText).not.toContain("supersecret1234567890")
+    expect(leakedText).not.toContain("csrfsecret987654321")
+
+    // Upstream X errors NEVER return 401 (which logs iOS out of Suhui server) or 403
+    const expired = await fetch(`${baseUrl}/api/x/lists`)
+    expect(expired.status).toBe(412)
+    expect(await expired.json()).toMatchObject({ error: { code: "X_AUTH_EXPIRED" } })
+
+    const verification = await fetch(`${baseUrl}/api/x/lists`)
+    expect(verification.status).toBe(423)
+    expect(await verification.json()).toMatchObject({ error: { code: "X_VERIFICATION_REQUIRED" } })
+
+    const rateLimited = await fetch(`${baseUrl}/api/x/lists`)
+    expect(rateLimited.status).toBe(429)
+    expect(await rateLimited.json()).toMatchObject({
+      error: { code: "X_RATE_LIMITED", retryAfter: 1_700_000_000 },
+    })
+
+    const missingEntry = await fetch(`${baseUrl}/api/x/entries/missing-id/replies`, {
+      method: "POST",
+    })
+    expect(missingEntry.status).toBe(404)
+    expect(await missingEntry.json()).toMatchObject({ error: { code: "ENTRY_NOT_FOUND" } })
   })
 })

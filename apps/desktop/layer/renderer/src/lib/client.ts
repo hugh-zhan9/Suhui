@@ -5,13 +5,46 @@ import type {
   TranslationProviderConfigInput,
   TranslationProviderConfigView,
 } from "@suhui/shared/translation"
+import type {
+  RuntimeDictionaryPackStatus,
+  RuntimeExportVocabInput,
+  RuntimeExportVocabResult,
+  RuntimePickAndImportDictionaryPackResult,
+  RuntimeReviewVocabOptions,
+  RuntimeReviewVocabResult,
+  RuntimeSaveWordInput,
+  RuntimeSaveWordResult,
+  RuntimeUpdateVocabInput,
+  RuntimeVocabContextInput,
+  RuntimeVocabDueReviewItem,
+  RuntimeVocabEchoItem,
+  RuntimeVocabExplainInContextInput,
+  RuntimeVocabExplainInContextResult,
+  RuntimeVocabListInput,
+  RuntimeVocabListPageResult,
+  RuntimeVocabLookupResult,
+  RuntimeXAccountStatus,
+  RuntimeXFetchEntryRepliesOptions,
+  RuntimeXFetchSourceEntriesOptions,
+  RuntimeXListSummary,
+  RuntimeXLoginWindowResult,
+  RuntimeXPreviewSourceResult,
+  RuntimeXReplyOrderBy,
+  RuntimeXSaveSessionInput,
+  VocabContextWithEntry,
+  VocabDueQuery,
+  VocabItemWithContexts,
+  VocabReviewRating,
+  XReplyItem,
+} from "@suhui/store/runtime"
+import { runtimeClient } from "@suhui/store/runtime"
 import type { IpcRenderer } from "electron"
 import { createIpcProxy } from "electron-ipc-decorator/client"
 
 import { clearDbScopedPersistedRendererState } from "~/store/utils/clear"
 
-import { clearRendererQueryCache } from "./query-client"
 import type { IpcServices } from "../../../main/src/ipc"
+import { clearRendererQueryCache } from "./query-client"
 
 type DiscoverIpc = {
   getTrendingFeeds: (input: { language?: string; view?: number; limit?: number }) => Promise<any>
@@ -31,6 +64,67 @@ type TranslationIpc = {
   testConfig: () => Promise<{ translatedText: string }>
   generate: (input: GenerateEntryTranslationInput) => Promise<GeneratedEntryTranslation>
 }
+
+export type VocabIpc = {
+  listDictionaryPacks: () => Promise<RuntimeDictionaryPackStatus[]>
+  getDictionaryPackStatus: (lang: string) => Promise<RuntimeDictionaryPackStatus>
+  downloadDictionaryPack: (
+    lang: string,
+    options?: { urlOverride?: string; filterCore?: boolean },
+  ) => Promise<RuntimeDictionaryPackStatus>
+  importDictionaryPack: (
+    lang: string,
+    filePath: string,
+    options?: { filterCore?: boolean; version?: string },
+  ) => Promise<RuntimeDictionaryPackStatus>
+  pickAndImportDictionaryPack: (
+    lang?: string,
+    options?: { filterCore?: boolean; version?: string },
+  ) => Promise<RuntimePickAndImportDictionaryPackResult>
+  removeDictionaryPack: (lang: string) => Promise<boolean>
+  lookupWord: (term: string, lang?: string) => Promise<RuntimeVocabLookupResult>
+  list: (query?: RuntimeVocabListInput) => Promise<RuntimeVocabListPageResult>
+  get: (id: string) => Promise<VocabItemWithContexts | null>
+  saveWord: (input: RuntimeSaveWordInput) => Promise<RuntimeSaveWordResult>
+  addContext: (vocabId: string, context: RuntimeVocabContextInput) => Promise<VocabContextWithEntry>
+  update: (id: string, patch: RuntimeUpdateVocabInput) => Promise<VocabItemWithContexts>
+  delete: (id: string) => Promise<boolean>
+  listActiveForEcho: (lang?: string) => Promise<RuntimeVocabEchoItem[]>
+  listDueForReview: (query?: VocabDueQuery) => Promise<RuntimeVocabDueReviewItem[]>
+  review: (
+    id: string,
+    rating: VocabReviewRating,
+    options?: RuntimeReviewVocabOptions,
+  ) => Promise<RuntimeReviewVocabResult>
+  explainInContext: (
+    input: RuntimeVocabExplainInContextInput,
+  ) => Promise<RuntimeVocabExplainInContextResult>
+  exportVocab: (input: RuntimeExportVocabInput) => Promise<RuntimeExportVocabResult>
+}
+
+export type XIpc = {
+  getAccountStatus: () => Promise<RuntimeXAccountStatus>
+  openLoginWindow: (options?: {
+    clearExistingCookies?: boolean
+  }) => Promise<RuntimeXLoginWindowResult>
+  saveSession: (input: RuntimeXSaveSessionInput) => Promise<RuntimeXAccountStatus>
+  clearSession: () => Promise<RuntimeXAccountStatus>
+  listUserLists: () => Promise<RuntimeXListSummary[]>
+  previewSource: (
+    input: string,
+    options?: RuntimeXFetchSourceEntriesOptions,
+  ) => Promise<RuntimeXPreviewSourceResult>
+  getCachedReplies: (
+    entryId: string,
+    options?: { orderBy?: RuntimeXReplyOrderBy },
+  ) => Promise<XReplyItem[]>
+  fetchEntryReplies: (
+    entryId: string,
+    options?: RuntimeXFetchEntryRepliesOptions,
+  ) => Promise<XReplyItem[]>
+}
+
+export const DICTIONARY_DOWNLOAD_PROGRESS_CHANNEL = "vocab:dictionary-download-progress"
 
 export type RendererDbConfigView = {
   dbType: "postgres"
@@ -58,8 +152,11 @@ type AppDbConfigIpc = {
 }
 
 export const ipcServices = createIpcProxy<
-  IpcServices & { discover: DiscoverIpc; translation: TranslationIpc }
+  IpcServices & { discover: DiscoverIpc; translation: TranslationIpc; vocab: VocabIpc; x: XIpc }
 >(window.electron?.ipcRenderer as unknown as IpcRenderer)
+
+export const vocabClient = runtimeClient.vocab
+export const xClient = runtimeClient.x
 
 const getDbConfigIpc = () => (ipcServices?.app ?? undefined) as AppDbConfigIpc | undefined
 

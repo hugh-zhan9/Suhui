@@ -241,4 +241,129 @@ describe("runtimeClient", () => {
       read: true,
     })
   })
+
+  it("routes vocab and x operations through IPC on desktop", async () => {
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === "vocab.listDictionaryPacks") return [{ lang: "en", installed: true }]
+      if (channel === "vocab.lookupWord") {
+        return { entry: null, normalizedTerm: "run", lemma: "run", existingItem: null }
+      }
+      if (channel === "vocab.saveWord") {
+        return { item: { id: "v1" }, context: null, created: true }
+      }
+      if (channel === "x.getAccountStatus") {
+        return { connected: true, state: "connected", status: "connected" }
+      }
+      if (channel === "x.openLoginWindow") {
+        return { status: "authenticated", account: { connected: true, state: "connected" } }
+      }
+      if (channel === "x.fetchEntryReplies") return [{ id: "r1" }]
+      return
+    })
+    setIpc(invoke)
+
+    await expect(runtimeClient.vocab.listDictionaryPacks()).resolves.toEqual([
+      { lang: "en", installed: true },
+    ])
+    await runtimeClient.vocab.lookupWord("running", "en")
+    await runtimeClient.vocab.saveWord({ term: "running", lang: "en" })
+    await runtimeClient.vocab.review("v1", "good", { now: 123 })
+    await runtimeClient.x.getAccountStatus()
+    await runtimeClient.x.openLoginWindow({ clearExistingCookies: true })
+    await runtimeClient.x.fetchEntryReplies("e1", { forceRefresh: true })
+
+    expect(invoke).toHaveBeenCalledWith("vocab.listDictionaryPacks")
+    expect(invoke).toHaveBeenCalledWith("vocab.lookupWord", "running", "en")
+    expect(invoke).toHaveBeenCalledWith("vocab.saveWord", { term: "running", lang: "en" })
+    expect(invoke).toHaveBeenCalledWith("vocab.review", "v1", "good", { now: 123 })
+    expect(invoke).toHaveBeenCalledWith("x.getAccountStatus")
+    expect(invoke).toHaveBeenCalledWith("x.openLoginWindow", { clearExistingCookies: true })
+    expect(invoke).toHaveBeenCalledWith("x.fetchEntryReplies", "e1", { forceRefresh: true })
+  })
+
+  it("routes vocab, dictionary, and x operations through HTTP in remote mode", async () => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === "/api/dictionary/packs") {
+        return jsonResponse({ data: [{ lang: "en", installed: true }] })
+      }
+      if (url.startsWith("/api/dictionary/lookup?")) {
+        return jsonResponse({
+          data: { entry: null, normalizedTerm: "flywheel", lemma: "flywheel", existingItem: null },
+        })
+      }
+      if (url === "/api/vocab" && init?.method === "POST") {
+        return jsonResponse({ data: { item: { id: "v1" }, context: null, created: true } })
+      }
+      if (url === "/api/vocab/ai-explain") {
+        return jsonResponse({
+          data: {
+            term: "ship it",
+            lang: "en",
+            contextMeaning: "发布",
+            slangOrNuance: null,
+            grammarNotes: null,
+            examples: [],
+            rawMarkdown: "发布",
+            savedItem: null,
+          },
+        })
+      }
+      if (url === "/api/x/status") {
+        return jsonResponse({
+          data: { connected: true, state: "connected", status: "connected" },
+        })
+      }
+      if (url === "/api/x/entries/e-1/replies" && init?.method === "POST") {
+        return jsonResponse({ data: [{ id: "r1" }] })
+      }
+      if (url === "/api/x/session" && init?.method === "DELETE") {
+        return jsonResponse({ ok: true })
+      }
+      return jsonResponse({ data: {} })
+    })
+    vi.stubGlobal("fetch", fetchMock)
+    setRemoteRuntime(true)
+
+    await expect(runtimeClient.vocab.getDictionaryPackStatus("en")).resolves.toEqual({
+      lang: "en",
+      installed: true,
+    })
+    await runtimeClient.vocab.lookupWord("flywheel", "en")
+    await runtimeClient.vocab.saveWord({ term: "flywheel", lang: "en" })
+    const explained = await runtimeClient.vocab.explainInContext({
+      term: "ship it",
+      sentence: "Ship it.",
+    })
+    expect(explained).toEqual({
+      explanation: {
+        term: "ship it",
+        lang: "en",
+        contextMeaning: "发布",
+        slangOrNuance: null,
+        grammarNotes: null,
+        examples: [],
+        rawMarkdown: "发布",
+      },
+      savedItem: null,
+    })
+    await expect(runtimeClient.x.openLoginWindow()).rejects.toThrow("only available on Desktop")
+    await runtimeClient.x.getAccountStatus()
+    await runtimeClient.x.fetchEntryReplies("e-1", { forceRefresh: true })
+    await expect(runtimeClient.x.clearSession()).resolves.toMatchObject({
+      connected: false,
+      state: "disconnected",
+    })
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/dictionary/lookup?term=flywheel&lang=en",
+      expect.anything(),
+    )
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/x/entries/e-1/replies",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ force: true, forceRefresh: true }),
+      }),
+    )
+  })
 })

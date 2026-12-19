@@ -2,6 +2,42 @@ import { FeedViewType } from "@suhui/constants"
 import { EntryService } from "@suhui/database/services/entry"
 import { SubscriptionService } from "@suhui/database/services/subscription"
 import type { EntryChangeResponse } from "@suhui/shared/entry-change"
+import type {
+  AiContextExplanation,
+  VocabContextWithEntry,
+  VocabDueQuery,
+  VocabItemWithContexts,
+  VocabReviewRating,
+} from "@suhui/shared/vocab"
+import type { XReplyItem } from "@suhui/shared/x"
+
+import type {
+  RuntimeDictionaryPackStatus,
+  RuntimeExportVocabInput,
+  RuntimeExportVocabResult,
+  RuntimePickAndImportDictionaryPackResult,
+  RuntimeReviewVocabOptions,
+  RuntimeReviewVocabResult,
+  RuntimeSaveWordInput,
+  RuntimeSaveWordResult,
+  RuntimeUpdateVocabInput,
+  RuntimeVocabContextInput,
+  RuntimeVocabDueReviewItem,
+  RuntimeVocabEchoItem,
+  RuntimeVocabExplainInContextInput,
+  RuntimeVocabExplainInContextResult,
+  RuntimeVocabListInput,
+  RuntimeVocabListPageResult,
+  RuntimeVocabLookupResult,
+  RuntimeXAccountStatus,
+  RuntimeXFetchEntryRepliesOptions,
+  RuntimeXFetchSourceEntriesOptions,
+  RuntimeXListSummary,
+  RuntimeXLoginWindowResult,
+  RuntimeXPreviewSourceResult,
+  RuntimeXReplyOrderBy,
+  RuntimeXSaveSessionInput,
+} from "./types"
 
 import { dbStoreMorph } from "../morph/db-store"
 import { buildSubscriptionDbId, storeDbMorph } from "../morph/store-db"
@@ -70,6 +106,55 @@ const jsonRequest = async <T>(url: string, init?: RequestInit): Promise<T> => {
   })
   if (!response.ok) throw new Error(`HTTP ${response.status}`)
   return response.json() as Promise<T>
+}
+
+const apiJsonRequest = async <T>(url: string, init?: RequestInit): Promise<T> => {
+  const response = await fetch(url, {
+    ...init,
+    headers: {
+      ...(init?.body ? { "Content-Type": "application/json" } : {}),
+      ...init?.headers,
+    },
+  })
+  if (!response.ok) {
+    let message = `HTTP ${response.status}`
+    try {
+      const body = (await response.json()) as {
+        error?: string | { code?: string; message?: string }
+      }
+      if (typeof body?.error === "string" && body.error) {
+        message = body.error
+      } else if (body?.error && typeof body.error === "object") {
+        message = body.error.message || body.error.code || message
+      }
+    } catch {
+      // Fall back to HTTP status text when response body is not JSON.
+    }
+    throw new Error(message)
+  }
+  return response.json() as Promise<T>
+}
+
+const requireIpc = (): IpcRendererLike => {
+  const ipc = getIpc()
+  if (!ipc) {
+    throw new Error("Electron IPC is not available in this runtime")
+  }
+  return ipc
+}
+
+const DEFAULT_DISCONNECTED_X_STATUS: RuntimeXAccountStatus = {
+  connected: false,
+  state: "disconnected",
+  status: "disconnected",
+  userId: null,
+  userHandle: null,
+  userName: null,
+  userAvatar: null,
+  updatedAt: null,
+  lastError: null,
+  rateLimitResetAt: null,
+  retryAfter: null,
 }
 
 const handleRemoteMutationResponse = <T extends object>(
@@ -993,6 +1078,436 @@ export const runtimeClient = {
       const response = await fetch(`/api/entries/${encodeURIComponent(entryId)}/pdf`)
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
       return response.blob()
+    },
+  },
+
+  vocab: {
+    async listDictionaryPacks(): Promise<RuntimeDictionaryPackStatus[]> {
+      if (getRuntimeEnv().isRemote) {
+        const { data } = await apiJsonRequest<{ data: RuntimeDictionaryPackStatus[] }>(
+          "/api/dictionary/packs",
+        )
+        return data ?? []
+      }
+      const ipc = getIpc()
+      if (!ipc) return []
+      return (await ipc.invoke("vocab.listDictionaryPacks")) as RuntimeDictionaryPackStatus[]
+    },
+
+    async getDictionaryPackStatus(lang: string): Promise<RuntimeDictionaryPackStatus | null> {
+      if (getRuntimeEnv().isRemote) {
+        const packs = await this.listDictionaryPacks()
+        const normalized = lang.trim().toLowerCase()
+        return packs.find((pack) => pack.lang.toLowerCase() === normalized) ?? null
+      }
+      const ipc = getIpc()
+      if (!ipc) return null
+      return (await ipc.invoke(
+        "vocab.getDictionaryPackStatus",
+        lang,
+      )) as RuntimeDictionaryPackStatus
+    },
+
+    async downloadDictionaryPack(
+      lang: string,
+      options?: { urlOverride?: string; filterCore?: boolean },
+    ): Promise<RuntimeDictionaryPackStatus> {
+      if (getRuntimeEnv().isRemote) {
+        const body =
+          options?.filterCore !== undefined
+            ? JSON.stringify({ filterCore: options.filterCore })
+            : undefined
+        const { data } = await apiJsonRequest<{ data: RuntimeDictionaryPackStatus }>(
+          `/api/dictionary/packs/${encodeURIComponent(lang)}/download`,
+          { method: "POST", ...(body ? { body } : {}) },
+        )
+        return data
+      }
+      return (await requireIpc().invoke(
+        "vocab.downloadDictionaryPack",
+        lang,
+        options,
+      )) as RuntimeDictionaryPackStatus
+    },
+
+    async importDictionaryPack(
+      lang: string,
+      filePath: string,
+      options?: { filterCore?: boolean; version?: string },
+    ): Promise<RuntimeDictionaryPackStatus> {
+      if (getRuntimeEnv().isRemote) {
+        throw new Error("Local dictionary file import is only available on Desktop")
+      }
+      return (await requireIpc().invoke(
+        "vocab.importDictionaryPack",
+        lang,
+        filePath,
+        options,
+      )) as RuntimeDictionaryPackStatus
+    },
+
+    async pickAndImportDictionaryPack(
+      lang = "en",
+      options?: { filterCore?: boolean; version?: string },
+    ): Promise<RuntimePickAndImportDictionaryPackResult> {
+      if (getRuntimeEnv().isRemote) {
+        throw new Error("Local dictionary file import is only available on Desktop")
+      }
+      return (await requireIpc().invoke(
+        "vocab.pickAndImportDictionaryPack",
+        lang,
+        options,
+      )) as RuntimePickAndImportDictionaryPackResult
+    },
+
+    async removeDictionaryPack(lang: string): Promise<boolean> {
+      if (getRuntimeEnv().isRemote) {
+        const res = await apiJsonRequest<{ ok: boolean; removed?: boolean }>(
+          `/api/dictionary/packs/${encodeURIComponent(lang)}`,
+          { method: "DELETE" },
+        )
+        return res.removed ?? Boolean(res.ok)
+      }
+      return (await requireIpc().invoke("vocab.removeDictionaryPack", lang)) as boolean
+    },
+
+    async lookupWord(term: string, lang?: string): Promise<RuntimeVocabLookupResult> {
+      if (getRuntimeEnv().isRemote) {
+        const params = new URLSearchParams({ term })
+        if (lang) params.set("lang", lang)
+        const { data } = await apiJsonRequest<{ data: RuntimeVocabLookupResult }>(
+          `/api/dictionary/lookup?${params.toString()}`,
+        )
+        return data
+      }
+      return (await requireIpc().invoke("vocab.lookupWord", term, lang)) as RuntimeVocabLookupResult
+    },
+
+    async list(query?: RuntimeVocabListInput): Promise<RuntimeVocabListPageResult> {
+      if (getRuntimeEnv().isRemote) {
+        const params = new URLSearchParams()
+        if (query?.lang) params.set("lang", query.lang)
+        if (query?.status) params.set("status", query.status)
+        if (query?.sourceType) params.set("sourceType", query.sourceType)
+        if (query?.query) params.set("query", query.query)
+        if (query?.limit !== undefined) params.set("limit", String(query.limit))
+        if (query?.offset !== undefined) params.set("offset", String(query.offset))
+        if (query?.cursor !== undefined && query.cursor !== null) {
+          params.set("cursor", String(query.cursor))
+        }
+        if (query?.includeDeleted !== undefined) {
+          params.set("includeDeleted", String(query.includeDeleted))
+        }
+        const qs = params.toString()
+        const { data } = await apiJsonRequest<{ data: RuntimeVocabListPageResult }>(
+          `/api/vocab${qs ? `?${qs}` : ""}`,
+        )
+        return data
+      }
+      const ipc = getIpc()
+      if (!ipc) {
+        return {
+          items: [],
+          total: 0,
+          offset: query?.offset ?? 0,
+          limit: query?.limit ?? 50,
+          hasMore: false,
+          nextCursor: null,
+        }
+      }
+      return (await ipc.invoke("vocab.list", query)) as RuntimeVocabListPageResult
+    },
+
+    async get(id: string): Promise<VocabItemWithContexts | null> {
+      if (getRuntimeEnv().isRemote) {
+        const response = await fetch(`/api/vocab/${encodeURIComponent(id)}`)
+        if (response.status === 404) return null
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+        const { data } = (await response.json()) as { data: VocabItemWithContexts | null }
+        return data ?? null
+      }
+      const ipc = getIpc()
+      if (!ipc) return null
+      return (await ipc.invoke("vocab.get", id)) as VocabItemWithContexts | null
+    },
+
+    async saveWord(input: RuntimeSaveWordInput): Promise<RuntimeSaveWordResult> {
+      if (getRuntimeEnv().isRemote) {
+        const { data } = await apiJsonRequest<{ data: RuntimeSaveWordResult }>("/api/vocab", {
+          method: "POST",
+          body: JSON.stringify(input),
+        })
+        return data
+      }
+      return (await requireIpc().invoke("vocab.saveWord", input)) as RuntimeSaveWordResult
+    },
+
+    async addContext(
+      vocabId: string,
+      context: RuntimeVocabContextInput,
+    ): Promise<VocabContextWithEntry> {
+      if (getRuntimeEnv().isRemote) {
+        const { data } = await apiJsonRequest<{ data: VocabContextWithEntry }>(
+          `/api/vocab/${encodeURIComponent(vocabId)}/contexts`,
+          {
+            method: "POST",
+            body: JSON.stringify(context),
+          },
+        )
+        return data
+      }
+      return (await requireIpc().invoke(
+        "vocab.addContext",
+        vocabId,
+        context,
+      )) as VocabContextWithEntry
+    },
+
+    async update(id: string, patch: RuntimeUpdateVocabInput): Promise<VocabItemWithContexts> {
+      if (getRuntimeEnv().isRemote) {
+        const { data } = await apiJsonRequest<{ data: VocabItemWithContexts }>(
+          `/api/vocab/${encodeURIComponent(id)}`,
+          {
+            method: "PATCH",
+            body: JSON.stringify(patch),
+          },
+        )
+        return data
+      }
+      return (await requireIpc().invoke("vocab.update", id, patch)) as VocabItemWithContexts
+    },
+
+    async delete(id: string): Promise<boolean> {
+      if (getRuntimeEnv().isRemote) {
+        const res = await apiJsonRequest<{ ok: boolean; deleted?: boolean }>(
+          `/api/vocab/${encodeURIComponent(id)}`,
+          { method: "DELETE" },
+        )
+        return res.deleted ?? Boolean(res.ok)
+      }
+      return (await requireIpc().invoke("vocab.delete", id)) as boolean
+    },
+
+    async listActiveForEcho(lang?: string): Promise<RuntimeVocabEchoItem[]> {
+      if (getRuntimeEnv().isRemote) {
+        const qs = lang ? `?lang=${encodeURIComponent(lang)}` : ""
+        const { data } = await apiJsonRequest<{ data: RuntimeVocabEchoItem[] }>(
+          `/api/vocab/echo${qs}`,
+        )
+        return data ?? []
+      }
+      const ipc = getIpc()
+      if (!ipc) return []
+      return (await ipc.invoke("vocab.listActiveForEcho", lang)) as RuntimeVocabEchoItem[]
+    },
+
+    async listDueForReview(query?: VocabDueQuery): Promise<RuntimeVocabDueReviewItem[]> {
+      if (getRuntimeEnv().isRemote) {
+        const params = new URLSearchParams()
+        if (query?.lang) params.set("lang", query.lang)
+        if (query?.limit !== undefined) params.set("limit", String(query.limit))
+        if (query?.now !== undefined) params.set("now", String(query.now))
+        if (query?.includeNew !== undefined) params.set("includeNew", String(query.includeNew))
+        const qs = params.toString()
+        const { data } = await apiJsonRequest<{ data: RuntimeVocabDueReviewItem[] }>(
+          `/api/vocab/due${qs ? `?${qs}` : ""}`,
+        )
+        return data ?? []
+      }
+      const ipc = getIpc()
+      if (!ipc) return []
+      return (await ipc.invoke("vocab.listDueForReview", query)) as RuntimeVocabDueReviewItem[]
+    },
+
+    async review(
+      id: string,
+      rating: VocabReviewRating,
+      options?: RuntimeReviewVocabOptions,
+    ): Promise<RuntimeReviewVocabResult> {
+      if (getRuntimeEnv().isRemote) {
+        const { data } = await apiJsonRequest<{ data: RuntimeReviewVocabResult }>(
+          `/api/vocab/${encodeURIComponent(id)}/review`,
+          {
+            method: "POST",
+            body: JSON.stringify({ rating, ...options }),
+          },
+        )
+        return data
+      }
+      return (await requireIpc().invoke(
+        "vocab.review",
+        id,
+        rating,
+        options,
+      )) as RuntimeReviewVocabResult
+    },
+
+    async explainInContext(
+      input: RuntimeVocabExplainInContextInput,
+    ): Promise<RuntimeVocabExplainInContextResult> {
+      if (getRuntimeEnv().isRemote) {
+        const { data } = await apiJsonRequest<{
+          data: AiContextExplanation & {
+            explanation?: AiContextExplanation
+            savedItem?: VocabItemWithContexts | null
+          }
+        }>("/api/vocab/ai-explain", {
+          method: "POST",
+          body: JSON.stringify(input),
+        })
+        const explanation: AiContextExplanation = data.explanation ?? {
+          term: data.term,
+          lang: data.lang,
+          contextMeaning: data.contextMeaning,
+          slangOrNuance: data.slangOrNuance ?? null,
+          grammarNotes: data.grammarNotes ?? null,
+          examples: data.examples,
+          rawMarkdown: data.rawMarkdown,
+        }
+        return {
+          explanation,
+          savedItem: data.savedItem ?? null,
+        }
+      }
+      return (await requireIpc().invoke(
+        "vocab.explainInContext",
+        input,
+      )) as RuntimeVocabExplainInContextResult
+    },
+
+    async exportVocab(input: RuntimeExportVocabInput): Promise<RuntimeExportVocabResult> {
+      if (getRuntimeEnv().isRemote) {
+        const params = new URLSearchParams({ format: input.format })
+        if (input.lang) params.set("lang", input.lang)
+        if (input.status) params.set("status", input.status)
+        if (input.sourceType) params.set("sourceType", input.sourceType)
+        if (input.query) params.set("query", input.query)
+        if (input.title) params.set("title", input.title)
+        if (input.groupBy) params.set("groupBy", input.groupBy)
+        if (input.includeHeader !== undefined) {
+          params.set("includeHeader", String(input.includeHeader))
+        }
+        const { data } = await apiJsonRequest<{ data: RuntimeExportVocabResult }>(
+          `/api/vocab/export?${params.toString()}`,
+        )
+        return data
+      }
+      return (await requireIpc().invoke("vocab.exportVocab", input)) as RuntimeExportVocabResult
+    },
+  },
+
+  x: {
+    async getAccountStatus(): Promise<RuntimeXAccountStatus> {
+      if (getRuntimeEnv().isRemote) {
+        const { data } = await apiJsonRequest<{ data: RuntimeXAccountStatus }>("/api/x/status")
+        return data
+      }
+      const ipc = getIpc()
+      if (!ipc) return DEFAULT_DISCONNECTED_X_STATUS
+      return (await ipc.invoke("x.getAccountStatus")) as RuntimeXAccountStatus
+    },
+
+    async openLoginWindow(options?: {
+      clearExistingCookies?: boolean
+    }): Promise<RuntimeXLoginWindowResult> {
+      if (getRuntimeEnv().isRemote) {
+        throw new Error("Interactive X login window is only available on Desktop")
+      }
+      return (await requireIpc().invoke("x.openLoginWindow", options)) as RuntimeXLoginWindowResult
+    },
+
+    async saveSession(input: RuntimeXSaveSessionInput): Promise<RuntimeXAccountStatus> {
+      if (getRuntimeEnv().isRemote) {
+        const { data } = await apiJsonRequest<{ data: RuntimeXAccountStatus }>("/api/x/session", {
+          method: "PUT",
+          body: JSON.stringify(input),
+        })
+        return data
+      }
+      return (await requireIpc().invoke("x.saveSession", input)) as RuntimeXAccountStatus
+    },
+
+    async clearSession(): Promise<RuntimeXAccountStatus> {
+      if (getRuntimeEnv().isRemote) {
+        const res = await apiJsonRequest<{ ok: boolean; data?: RuntimeXAccountStatus }>(
+          "/api/x/session",
+          { method: "DELETE" },
+        )
+        return res.data ?? DEFAULT_DISCONNECTED_X_STATUS
+      }
+      return (await requireIpc().invoke("x.clearSession")) as RuntimeXAccountStatus
+    },
+
+    async listUserLists(): Promise<RuntimeXListSummary[]> {
+      if (getRuntimeEnv().isRemote) {
+        const { data } = await apiJsonRequest<{ data: RuntimeXListSummary[] }>("/api/x/lists")
+        return data ?? []
+      }
+      const ipc = getIpc()
+      if (!ipc) return []
+      return (await ipc.invoke("x.listUserLists")) as RuntimeXListSummary[]
+    },
+
+    async previewSource(
+      input: string,
+      options?: RuntimeXFetchSourceEntriesOptions,
+    ): Promise<RuntimeXPreviewSourceResult> {
+      if (getRuntimeEnv().isRemote) {
+        const { data } = await apiJsonRequest<{ data: RuntimeXPreviewSourceResult }>(
+          "/api/feeds/preview",
+          {
+            method: "POST",
+            body: JSON.stringify({ url: input }),
+          },
+        )
+        return data
+      }
+      return (await requireIpc().invoke(
+        "x.previewSource",
+        input,
+        options,
+      )) as RuntimeXPreviewSourceResult
+    },
+
+    async getCachedReplies(
+      entryId: string,
+      options?: { orderBy?: RuntimeXReplyOrderBy },
+    ): Promise<XReplyItem[]> {
+      if (getRuntimeEnv().isRemote) {
+        const qs = options?.orderBy ? `?orderBy=${encodeURIComponent(options.orderBy)}` : ""
+        const { data } = await apiJsonRequest<{ data: XReplyItem[] }>(
+          `/api/x/entries/${encodeURIComponent(entryId)}/replies${qs}`,
+        )
+        return data ?? []
+      }
+      const ipc = getIpc()
+      if (!ipc) return []
+      return (await ipc.invoke("x.getCachedReplies", entryId, options)) as XReplyItem[]
+    },
+
+    async fetchEntryReplies(
+      entryId: string,
+      options?: RuntimeXFetchEntryRepliesOptions,
+    ): Promise<XReplyItem[]> {
+      if (getRuntimeEnv().isRemote) {
+        const body: Record<string, unknown> = {}
+        if (options?.forceRefresh !== undefined) {
+          body.force = options.forceRefresh
+          body.forceRefresh = options.forceRefresh
+        }
+        if (options?.orderBy !== undefined) {
+          body.orderBy = options.orderBy
+        }
+        const { data } = await apiJsonRequest<{ data: XReplyItem[] }>(
+          `/api/x/entries/${encodeURIComponent(entryId)}/replies`,
+          {
+            method: "POST",
+            ...(Object.keys(body).length > 0 ? { body: JSON.stringify(body) } : {}),
+          },
+        )
+        return data ?? []
+      }
+      return (await requireIpc().invoke("x.fetchEntryReplies", entryId, options)) as XReplyItem[]
     },
   },
 
