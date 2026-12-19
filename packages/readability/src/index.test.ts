@@ -58,6 +58,12 @@ describe("readability lazy image promotion", () => {
       <p>${longProse}</p>
       <img src="${SVG_PLACEHOLDER}" data-src="/uploads/main.webp" data-srcset="/uploads/main-400.webp 400w, //cdn.example.com/cdn-cgi/image/w=800,q=85/main.webp 800w" alt="srcset-1">
       <img src="${GIF_PLACEHOLDER}" data-lazy-srcset="photos/p-1x.jpg 1x, photos/p-2x.jpg 2x" alt="srcset-2">
+      <img src="${SVG_PLACEHOLDER}" data-srcset="//cdn.example.com/cdn-cgi/image/w=800,q=85/comma.webp 800w, //cdn.example.com/cdn-cgi/image/w=1200,q=85/comma.webp 1200w" alt="srcset-comma">
+      <picture>
+        <source srcset="${SVG_PLACEHOLDER} 1x" type="image/webp">
+        <source srcset="javascript:alert(1) 1x" type="image/avif">
+        <img src="${SVG_PLACEHOLDER}" srcset="${SVG_PLACEHOLDER} 1x" data-src="/uploads/fallback-img.webp" alt="picture-placeholder-source">
+      </picture>
     </article>
   </body>
 </html>`
@@ -74,6 +80,12 @@ describe("readability lazy image promotion", () => {
     )
     // When only data-lazy-srcset exists and src is a placeholder, src also promotes to the first safe URL.
     expect(content).toContain('src="https://example.com/blog/entry/photos/p-1x.jpg"')
+    // Comma-containing CDN URLs in data-srcset must not be truncated when promoted to src.
+    expect(content).toContain('src="https://cdn.example.com/cdn-cgi/image/w=800,q=85/comma.webp"')
+    // Placeholder or unsafe srcset on <picture><source> and <img> must be cleared when unreplaceable.
+    expect(content).toContain('src="https://example.com/uploads/fallback-img.webp"')
+    expect(content).not.toContain(SVG_PLACEHOLDER)
+    expect(content).not.toMatch(/javascript:/i)
   })
 
   it("blocks javascript:, vbscript:, obfuscated schemes, and data:text/html in lazy attributes and HTML", () => {
@@ -325,6 +337,35 @@ describe("readability image-heavy article recovery and footer guard", () => {
     expect(content).toContain("https://www.youtube.com/embed/dQw4w9WgXcQ")
     expect(content).not.toContain("evil.example")
     expect(content).not.toMatch(/javascript:/i)
+    expect(content).not.toContain("We only use one domain name")
+  })
+
+  it("does not strip layout wrapper ancestors with ad-* classes such as ad-free", () => {
+    const html = `<!doctype html>
+<html>
+  <head><title>Ad-Free Gallery</title></head>
+  <body>
+    <div class="ad-free">
+      <article>
+        <div class="ad-slot"><span>Remove this inline ad</span></div>
+        <figure><img src="${SVG_PLACEHOLDER}" data-src="/photos/01.webp" alt="1"></figure>
+        <figure><img src="${SVG_PLACEHOLDER}" data-src="/photos/02.webp" alt="2"></figure>
+      </article>
+    </div>
+    <footer id="theme-footer">
+      <div id="footer-second" class="footer-widgets-box">
+        <p>We only use one domain name, Example.com. Please bookmark our official site and beware of fake clones. Contact us if any content infringes your copyright.</p>
+      </div>
+    </footer>
+  </body>
+</html>`
+
+    const parsed = readabilityFromHtml("https://gallery.example.com", html)
+    expect(parsed).not.toBeNull()
+    const content = parsed?.content ?? ""
+    expect(content).toContain("https://gallery.example.com/photos/01.webp")
+    expect(content).toContain("https://gallery.example.com/photos/02.webp")
+    expect(content).not.toContain("Remove this inline ad")
     expect(content).not.toContain("We only use one domain name")
   })
 

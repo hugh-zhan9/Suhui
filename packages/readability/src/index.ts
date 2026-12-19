@@ -341,16 +341,13 @@ function promoteLazyImages(document: Document, baseUrl: string) {
     if (finalSrcset) {
       img.setAttribute("srcset", finalSrcset)
     } else if (currentSrcset) {
-      const hasUnsafe = parseSrcsetCandidates(currentSrcset).some(
-        ({ url }) => !isPlaceholderImageSrc(url) && !isSafeMediaUrl(url),
-      )
-      if (hasUnsafe) img.removeAttribute("srcset")
+      img.removeAttribute("srcset")
     }
 
     // If src is still missing or a placeholder, promote the first safe candidate from srcset.
     const updatedSrc = img.getAttribute("src")?.trim() ?? ""
     if ((!updatedSrc || isPlaceholderImageSrc(updatedSrc)) && finalSrcset) {
-      const firstFromSrcset = finalSrcset.split(",", 1)[0]?.trim().split(/\s+/, 1)[0]
+      const firstFromSrcset = parseSrcsetCandidates(finalSrcset)[0]?.url
       if (firstFromSrcset && /^https?:\/\//i.test(firstFromSrcset)) {
         img.setAttribute("src", firstFromSrcset)
       }
@@ -380,7 +377,11 @@ function promoteLazyImages(document: Document, baseUrl: string) {
         }
       }
     }
-    if (finalSrcset) source.setAttribute("srcset", finalSrcset)
+    if (finalSrcset) {
+      source.setAttribute("srcset", finalSrcset)
+    } else if (currentSrcset) {
+      source.removeAttribute("srcset")
+    }
     for (const attr of LAZY_IMAGE_SRCSET_ATTRS) {
       source.removeAttribute(attr)
     }
@@ -500,16 +501,17 @@ function isStrippableBoilerplate(el: Element): boolean {
   const className = (el.getAttribute("class") ?? "").toLowerCase()
   const classTokens = className ? className.split(/\s+/).filter(Boolean) : []
 
+  const wrapsPrimaryArticle = () =>
+    tag === "main" || Boolean(el.querySelector(LAYOUT_WRAPPER_GUARD_SELECTOR))
+
   if (
     classTokens.some(
       (token) => token === "e3lan" || token.startsWith("e3lan-") || token.startsWith("ad-"),
     )
   ) {
-    return true
+    if (tag === "article") return false
+    return !wrapsPrimaryArticle() && !el.querySelector("article")
   }
-
-  const wrapsPrimaryArticle = () =>
-    tag === "main" || Boolean(el.querySelector(LAYOUT_WRAPPER_GUARD_SELECTOR))
 
   if (id.includes("footer") || className.includes("footer") || className.includes("widget")) {
     return !wrapsPrimaryArticle()
