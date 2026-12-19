@@ -135,6 +135,14 @@ struct ReaderWebView: UIViewRepresentable {
         let replies: [XReplyItem]
     }
 
+    struct SocialHeader: Equatable, Sendable {
+        let authorName: String
+        let authorHandle: String?
+        let authorProfileURL: String?
+        let avatarURL: String?
+        let dateText: String
+    }
+
     struct RawVocabEchoTap: Sendable {
         let vocabId: String
         let surface: String
@@ -150,9 +158,13 @@ struct ReaderWebView: UIViewRepresentable {
     }
 
     let title: String
+    let rawTitle: String
     let byline: String
     let html: String
     let baseURL: URL?
+    let media: [EntryMedia]
+    let isSocialMedia: Bool
+    let socialHeader: SocialHeader?
     let highlights: [EntryHighlight]
     let translatedHTML: String?
     let translationMode: ReaderPreferences.TranslationDisplayMode
@@ -179,6 +191,7 @@ struct ReaderWebView: UIViewRepresentable {
     func makeUIView(context: Context) -> SuhuiWKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
+        config.allowsInlineMediaPlayback = true
         config.userContentController.add(context.coordinator, name: "suhuiReader")
         config.setURLSchemeHandler(ReaderImageHandler(cache: cache), forURLScheme: "suhui-image")
         let webView = SuhuiWKWebView(frame: .zero, configuration: config)
@@ -296,7 +309,10 @@ struct ReaderWebView: UIViewRepresentable {
             let current = parent
             let appearanceChanged = old?.appearance != current.appearance
             let bodyChanged = old?.html != current.html || old?.baseURL != current.baseURL
-            let headerChanged = old?.title != current.title || old?.byline != current.byline
+            let mediaChanged = bodyChanged || old?.media != current.media
+            let headerChanged = old?.title != current.title || old?.rawTitle != current.rawTitle ||
+                old?.byline != current.byline || old?.isSocialMedia != current.isSocialMedia ||
+                old?.socialHeader != current.socialHeader
             let highlightsChanged = old?.highlights != current.highlights
             let translationChanged = bodyChanged || old?.translatedHTML != current.translatedHTML ||
                 old?.translationMode != current.translationMode
@@ -310,9 +326,9 @@ struct ReaderWebView: UIViewRepresentable {
                 && current.scrollToXRepliesRequest != nil
             let clearSelection = old?.selectionClearRequest != current.selectionClearRequest
 
-            guard appearanceChanged || bodyChanged || headerChanged || highlightsChanged || translationChanged ||
-                    vocabEchoesChanged || xRepliesChanged || highlightRequest != nil || tracebackRequest != nil ||
-                    scrollToReplies || clearSelection else { return }
+            guard appearanceChanged || bodyChanged || mediaChanged || headerChanged || highlightsChanged ||
+                    translationChanged || vocabEchoesChanged || xRepliesChanged || highlightRequest != nil ||
+                    tracebackRequest != nil || scrollToReplies || clearSelection else { return }
 
             rendered = current
             var script = ""
@@ -322,9 +338,22 @@ struct ReaderWebView: UIViewRepresentable {
                 script += "setAppearance(appearance);"
                 arguments["appearance"] = current.appearance.arguments
             }
-            if bodyChanged || headerChanged {
+            if bodyChanged || headerChanged || mediaChanged {
                 script += "setDocument(article);"
-                var article: [String: Any] = ["title": current.title, "byline": current.byline]
+                var article: [String: Any] = [
+                    "title": current.title,
+                    "rawTitle": current.rawTitle,
+                    "byline": current.byline,
+                    "isSocialMedia": current.isSocialMedia,
+                ]
+                if let socialHeader = current.socialHeader {
+                    article["socialHeader"] = socialHeaderArguments(socialHeader)
+                } else {
+                    article["socialHeader"] = NSNull()
+                }
+                if mediaChanged {
+                    article["media"] = current.media.map(mediaArguments)
+                }
                 if bodyChanged {
                     article["html"] = current.html
                     article["baseURL"] = current.baseURL?.absoluteString ?? ""
@@ -381,6 +410,40 @@ struct ReaderWebView: UIViewRepresentable {
             ["id": highlight.id, "quote": highlight.quote, "prefix": highlight.prefix, "suffix": highlight.suffix,
              "startOffset": highlight.startOffset.map { $0 as Any } ?? NSNull(),
              "endOffset": highlight.endOffset.map { $0 as Any } ?? NSNull()]
+        }
+
+        private func mediaArguments(_ item: EntryMedia) -> [String: Any] {
+            var dict: [String: Any] = [
+                "url": item.url,
+                "type": item.type,
+            ]
+            if let preview = item.previewImageUrl {
+                dict["preview_image_url"] = preview
+            }
+            if let width = item.width {
+                dict["width"] = width
+            }
+            if let height = item.height {
+                dict["height"] = height
+            }
+            return dict
+        }
+
+        private func socialHeaderArguments(_ header: SocialHeader) -> [String: Any] {
+            var dict: [String: Any] = [
+                "authorName": header.authorName,
+                "dateText": header.dateText,
+            ]
+            if let handle = header.authorHandle {
+                dict["authorHandle"] = handle
+            }
+            if let profileURL = header.authorProfileURL {
+                dict["authorProfileURL"] = profileURL
+            }
+            if let avatarURL = header.avatarURL {
+                dict["avatarURL"] = avatarURL
+            }
+            return dict
         }
 
         private func vocabContextArguments(_ context: VocabContext) -> [String: Any] {

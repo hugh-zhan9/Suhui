@@ -109,12 +109,38 @@ struct EntryReaderView: View {
         _initialVocabContext = State(initialValue: initialVocabContext)
     }
 
+    private static let xWebHosts: Set<String> = [
+        "x.com", "www.x.com", "mobile.x.com",
+        "twitter.com", "www.twitter.com", "mobile.twitter.com",
+    ]
+
+    private static func isXWebURL(_ raw: String?) -> Bool {
+        guard let address = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let host = URL(string: address)?.host?.lowercased() else {
+            return false
+        }
+        return xWebHosts.contains(host)
+    }
+
+    private static func extractXHandle(from raw: String?) -> String? {
+        guard let address = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let url = URL(string: address),
+              let host = url.host?.lowercased(),
+              xWebHosts.contains(host) else {
+            return nil
+        }
+        let segments = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
+        guard let first = segments.first,
+              XSourceURL.normalizeHandle(first) != nil else {
+            return nil
+        }
+        return first
+    }
+
     private var isXEntry: Bool {
         guard let detail else { return false }
         if detail.id.lowercased().hasPrefix("x:") { return true }
-        if let address = detail.url?.lowercased(),
-           let host = URL(string: address)?.host,
-           ["x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"].contains(host) {
+        if Self.isXWebURL(detail.url) || Self.isXWebURL(detail.authorUrl) {
             return true
         }
         if let feedId = detail.feedId {
@@ -126,6 +152,56 @@ struct EntryReaderView: View {
             }
         }
         return false
+    }
+
+    private func rawReaderTitle(_ detail: EntryDetail) -> String {
+        decodeHTMLEntities(detail.title ?? "").subscriptionField ?? ""
+    }
+
+    private func socialAuthorHeader(_ detail: EntryDetail) -> ReaderWebView.SocialHeader? {
+        guard isXEntry else { return nil }
+        let feed = detail.feedId.flatMap { state.feedsById[$0] }
+        let feedName = state.displayFeedName(feedId: detail.feedId)
+        let handleFromFeed: String? = {
+            guard let feed else { return nil }
+            if case let .user(handle) = XSourceURL.parse(feed.url) { return handle }
+            return nil
+        }()
+        let handle = Self.extractXHandle(from: detail.authorUrl)
+            ?? Self.extractXHandle(from: detail.url)
+            ?? handleFromFeed
+        let authorName = decodeHTMLEntities(detail.author ?? "").subscriptionField
+            ?? handle.map { "@\($0)" }
+            ?? feedName
+        let dateText = detail.publishedAt > 0
+            ? Date(timeIntervalSince1970: Double(detail.publishedAt) / 1_000)
+                .formatted(date: .abbreviated, time: .shortened)
+            : ""
+        let avatarURL: String? = {
+            guard let feed else { return nil }
+            if XSourceURL.isXSourceURL(feed.url) {
+                guard case let .user(feedHandle) = XSourceURL.parse(feed.url) else { return nil }
+                if let handle, handle.lowercased() != feedHandle.lowercased() { return nil }
+                return resolvedWebURL(feed.image, relativeTo: feed.siteUrl, feed.url)?.absoluteString
+            }
+            return resolvedWebURL(feed.image, relativeTo: feed.siteUrl, feed.url)?.absoluteString
+        }()
+        let profileURL: String? = {
+            if let raw = detail.authorUrl, let url = resolvedWebURL(raw) {
+                return url.absoluteString
+            }
+            if let handle {
+                return "https://x.com/\(handle)"
+            }
+            return nil
+        }()
+        return .init(
+            authorName: authorName,
+            authorHandle: handle,
+            authorProfileURL: profileURL,
+            avatarURL: avatarURL,
+            dateText: dateText
+        )
     }
 
     private var activeHTML: String {
@@ -166,9 +242,13 @@ struct EntryReaderView: View {
             if let detail {
                 ReaderWebView(
                     title: readerTitle(detail),
+                    rawTitle: rawReaderTitle(detail),
                     byline: byline(detail),
                     html: activeHTML,
                     baseURL: originalURL,
+                    media: detail.media ?? [],
+                    isSocialMedia: isXEntry,
+                    socialHeader: socialAuthorHeader(detail),
                     highlights: annotations.highlights.filter {
                         $0.source == (showingFullText ? "readability" : "rss") && $0.status == "active"
                     },

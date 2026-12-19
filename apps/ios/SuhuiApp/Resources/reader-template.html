@@ -67,10 +67,14 @@
         padding: 28px clamp(18px, 5vw, 45px) 46px;
         font: var(--size)/var(--leading) var(--font);
       }
-      header {
+      main > header {
         margin: 0 0 1.55em;
         padding-bottom: 1.1em;
         border-bottom: 1px solid var(--rule);
+      }
+      main > header.is-social-compact {
+        margin: 0 0 1.15em;
+        padding-bottom: 0.9em;
       }
       #title {
         white-space: pre-line;
@@ -79,6 +83,10 @@
         line-height: 1.23;
         font-weight: 750;
         letter-spacing: -0.028em;
+      }
+      #title[hidden],
+      #byline[hidden] {
+        display: none;
       }
       #byline {
         margin-top: 0.7em;
@@ -89,6 +97,155 @@
       }
       #byline:empty {
         display: none;
+      }
+      #x-author-header {
+        display: flex;
+        align-items: center;
+        gap: 11px;
+        font-family: -apple-system, sans-serif;
+      }
+      #x-author-header[hidden] {
+        display: none;
+      }
+      main > header.has-social-title #x-author-header {
+        margin-top: 0.85em;
+      }
+      .suhui-x-author-avatar {
+        width: 40px;
+        height: 40px;
+        border-radius: 999px;
+        object-fit: cover;
+        flex: 0 0 auto;
+        background: color-mix(in srgb, var(--link) 16%, transparent);
+      }
+      .suhui-x-author-avatar-fallback {
+        width: 40px;
+        height: 40px;
+        border-radius: 999px;
+        flex: 0 0 auto;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 0.98em;
+        font-weight: 700;
+        color: var(--link);
+        background: color-mix(in srgb, var(--link) 16%, transparent);
+      }
+      .suhui-x-author-info {
+        min-width: 0;
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .suhui-x-author-name {
+        font-size: 0.98em;
+        font-weight: 700;
+        line-height: 1.28;
+        color: var(--ink);
+        overflow-wrap: anywhere;
+      }
+      .suhui-x-author-meta {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0 6px;
+        font-size: 0.78em;
+        line-height: 1.4;
+        color: var(--muted);
+      }
+      .suhui-x-author-handle {
+        color: var(--muted);
+        text-decoration: none;
+      }
+      .x-retweet-banner {
+        margin-bottom: 0.7em;
+        color: var(--muted);
+        font:
+          500 0.8em/1.4 -apple-system,
+          sans-serif;
+      }
+      .x-tweet-media {
+        margin: 1em 0;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .x-tweet-media img {
+        display: block;
+        border-radius: 10px;
+        border: 1px solid color-mix(in srgb, var(--rule) 55%, transparent);
+      }
+      .x-tweet-media video {
+        display: block;
+        width: 100%;
+        max-height: 70vh;
+        height: auto;
+        border-radius: 10px;
+        background: #000;
+      }
+      .x-quote-tweet {
+        margin: 1em 0;
+        padding: 0.8em 1em;
+        border: 1px solid var(--rule);
+        border-inline-start: 3px solid color-mix(in srgb, var(--link) 55%, var(--rule));
+        border-radius: 10px;
+        background: var(--wash);
+      }
+      .x-quote-header {
+        margin: 0 0 0.45em;
+        padding: 0;
+        border: 0;
+        font:
+          500 0.85em/1.35 -apple-system,
+          sans-serif;
+        color: var(--muted);
+      }
+      .x-quote-header strong {
+        color: var(--ink);
+      }
+      .x-link-card {
+        margin: 1em 0;
+        padding: 0.8em 1em;
+        border: 1px solid var(--rule);
+        border-radius: 10px;
+        background: var(--wash);
+        font-size: 0.9em;
+      }
+      .x-link-card-domain {
+        font-size: 0.82em;
+        color: var(--muted);
+        margin-bottom: 0.25em;
+      }
+      #entry-media {
+        margin-top: 1.15em;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      #entry-media[hidden] {
+        display: none;
+      }
+      .suhui-entry-media-item {
+        margin: 0;
+      }
+      .suhui-entry-media-item img {
+        display: block;
+        max-width: 100%;
+        width: auto;
+        height: auto;
+        border-radius: 10px;
+        cursor: zoom-in;
+        border: 1px solid color-mix(in srgb, var(--rule) 55%, transparent);
+      }
+      .suhui-entry-media-item video {
+        display: block;
+        width: 100%;
+        max-width: 100%;
+        max-height: 70vh;
+        height: auto;
+        border-radius: 10px;
+        background: #000;
       }
       article p,
       article ul,
@@ -436,12 +593,14 @@
   <body>
     <div id="reading-progress" aria-hidden="true"></div>
     <main>
-      <header>
+      <header id="entry-header">
         <h1 id="title"></h1>
         <div id="byline"></div>
+        <div id="x-author-header" hidden></div>
       </header>
       <article id="original"></article>
       <article id="translation" hidden></article>
+      <section id="entry-media" hidden></section>
       <section id="x-replies" hidden></section>
     </main>
     <script nonce="suhui-reader">
@@ -606,11 +765,14 @@
         return ranges
       }
 
+      const entryHeader = document.querySelector("#entry-header")
       const original = document.querySelector("#original")
       const translation = document.querySelector("#translation")
+      const entryMediaContainer = document.querySelector("#entry-media")
       const xReplies = document.querySelector("#x-replies")
       const title = document.querySelector("#title")
       const byline = document.querySelector("#byline")
+      const xAuthorHeader = document.querySelector("#x-author-header")
       const progress = document.querySelector("#reading-progress")
       const protectedTags = new Set("pre code svg math img picture video iframe canvas".split(" "))
       const echoSkipSelector =
@@ -657,6 +819,12 @@
       const paragraphSelector =
         "p, h1, h2, h3, h4, h5, h6, li, blockquote, figcaption, dt, dd, td, th"
       let baseURL
+      let entryMedia = []
+      let currentTitle = ""
+      let currentRawTitle = ""
+      let currentByline = ""
+      let currentIsSocialMedia = false
+      let currentSocialHeader = null
       let highlights = []
       let vocabEchoTargets = []
       let xRepliesState = null
@@ -671,6 +839,28 @@
         } catch {
           return null
         }
+      }
+
+      function configureCachedImage(element, url) {
+        element.dataset.suhuiImage = url
+        element.setAttribute("src", "suhui-image://asset/?url=" + encodeURIComponent(url))
+        element.removeAttribute("srcset")
+        element.addEventListener(
+          "error",
+          () => {
+            if (element.dataset.suhuiFallback) return
+            element.dataset.suhuiFallback = "1"
+            const note = document.createElement("div")
+            note.className = "suhui-img-fallback"
+            note.dataset.suhuiImage = url
+            note.textContent = element.alt
+              ? "图片加载受限（" + element.alt + "），可点右下角「更多」在 Safari 查看原文"
+              : "图片加载受限，可点右下角「更多」在 Safari 查看原文"
+            element.replaceWith(note)
+          },
+          { once: true },
+        )
+        element.loading = "lazy"
       }
 
       function safeFragment(html) {
@@ -745,25 +935,24 @@
             const url =
               httpURL(element.getAttribute("src")) ?? httpURL(element.getAttribute("data-src"))
             if (url) {
-              element.dataset.suhuiImage = url
-              element.setAttribute("src", "suhui-image://asset/?url=" + encodeURIComponent(url))
-              element.removeAttribute("srcset")
-              element.addEventListener(
-                "error",
-                () => {
-                  if (element.dataset.suhuiFallback) return
-                  element.dataset.suhuiFallback = "1"
-                  const note = document.createElement("div")
-                  note.className = "suhui-img-fallback"
-                  note.textContent = element.alt
-                    ? "图片加载受限（" + element.alt + "），可点右下角「更多」在 Safari 查看原文"
-                    : "图片加载受限，可点右下角「更多」在 Safari 查看原文"
-                  element.replaceWith(note)
-                },
-                { once: true },
+              configureCachedImage(element, url)
+            } else {
+              element.loading = "lazy"
+            }
+          }
+          if (tag === "video") {
+            element.setAttribute("playsinline", "")
+            element.setAttribute("webkit-playsinline", "")
+            if (!element.hasAttribute("controls")) element.setAttribute("controls", "")
+            if (!element.hasAttribute("preload")) element.setAttribute("preload", "metadata")
+            const posterURL = httpURL(element.getAttribute("poster"))
+            if (posterURL) {
+              element.dataset.suhuiPoster = posterURL
+              element.setAttribute(
+                "poster",
+                "suhui-image://asset/?url=" + encodeURIComponent(posterURL),
               )
             }
-            element.loading = "lazy"
           }
           if (tag === "source" && element.parentElement?.localName === "picture") {
             const image = element.parentElement.querySelector("img")
@@ -1625,24 +1814,362 @@
         }
       }
 
+      function collectRenderedMediaURLs(container) {
+        const urls = new Set()
+        if (!container) return urls
+        const add = (raw) => {
+          const normalized = httpURL(raw)
+          if (normalized) urls.add(normalized)
+        }
+        for (const node of container.querySelectorAll("[data-suhui-image]")) {
+          add(node.dataset.suhuiImage)
+        }
+        for (const img of container.querySelectorAll("img[src]")) {
+          add(img.getAttribute("src"))
+        }
+        for (const video of container.querySelectorAll("video[src]")) {
+          add(video.getAttribute("src"))
+        }
+        for (const source of container.querySelectorAll("video source[src]")) {
+          add(source.getAttribute("src"))
+        }
+        for (const iframe of container.querySelectorAll("iframe[src]")) {
+          add(iframe.getAttribute("src"))
+        }
+        return urls
+      }
+
+      function isWebVideoPageURL(url) {
+        if (!url) return false
+        try {
+          const parsed = new URL(url)
+          const host = parsed.hostname.toLowerCase()
+          const isEmbedHost =
+            host === "youtu.be" ||
+            host.endsWith(".youtu.be") ||
+            host === "youtube.com" ||
+            host.endsWith(".youtube.com") ||
+            host === "youtube-nocookie.com" ||
+            host.endsWith(".youtube-nocookie.com") ||
+            host === "bilibili.com" ||
+            host.endsWith(".bilibili.com")
+          if (!isEmbedHost) return false
+          return !/\.(?:mp4|m4v|webm|mov|m3u8|ogv)(?:[?#]|$)/i.test(parsed.pathname)
+        } catch {
+          return false
+        }
+      }
+
+      function renderEntryMedia(mediaList) {
+        entryMedia = Array.isArray(mediaList) ? mediaList : []
+        entryMediaContainer.replaceChildren()
+        if (!entryMedia.length) {
+          entryMediaContainer.hidden = true
+          return
+        }
+
+        const seen = collectRenderedMediaURLs(original)
+        const fragment = document.createDocumentFragment()
+
+        for (const item of entryMedia) {
+          if (!item || typeof item !== "object") continue
+          const mediaURL = httpURL(item.url)
+          if (!mediaURL || seen.has(mediaURL)) continue
+
+          const kind = String(item.type || "").toLowerCase()
+          if (kind === "video" || kind === "animated_gif") {
+            if (isWebVideoPageURL(mediaURL)) continue
+            seen.add(mediaURL)
+            const figure = document.createElement("figure")
+            figure.className = "suhui-entry-media-item"
+            const video = document.createElement("video")
+            video.controls = true
+            video.playsInline = true
+            video.setAttribute("playsinline", "")
+            video.setAttribute("webkit-playsinline", "")
+            video.preload = "metadata"
+            const posterURL = httpURL(item.preview_image_url || item.previewImageUrl)
+            if (posterURL) {
+              video.dataset.suhuiPoster = posterURL
+              video.setAttribute(
+                "poster",
+                "suhui-image://asset/?url=" + encodeURIComponent(posterURL),
+              )
+            }
+            if (
+              Number.isInteger(item.width) &&
+              item.width > 0 &&
+              Number.isInteger(item.height) &&
+              item.height > 0
+            ) {
+              video.width = item.width
+              video.height = item.height
+            }
+            const source = document.createElement("source")
+            source.src = mediaURL
+            if (/\.mp4(?:[?#]|$)/i.test(mediaURL)) {
+              source.type = "video/mp4"
+            } else if (/\.m3u8(?:[?#]|$)/i.test(mediaURL)) {
+              source.type = "application/x-mpegURL"
+            } else if (/\.webm(?:[?#]|$)/i.test(mediaURL)) {
+              source.type = "video/webm"
+            }
+            video.append(source)
+            figure.append(video)
+            fragment.append(figure)
+          } else if (kind === "photo" || kind === "image") {
+            seen.add(mediaURL)
+            const figure = document.createElement("figure")
+            figure.className = "suhui-entry-media-item"
+            const img = document.createElement("img")
+            img.alt = ""
+            if (
+              Number.isInteger(item.width) &&
+              item.width > 0 &&
+              Number.isInteger(item.height) &&
+              item.height > 0
+            ) {
+              img.width = item.width
+              img.height = item.height
+            }
+            configureCachedImage(img, mediaURL)
+            figure.append(img)
+            fragment.append(figure)
+          }
+        }
+
+        if (fragment.childElementCount > 0) {
+          entryMediaContainer.append(fragment)
+          entryMediaContainer.hidden = false
+        } else {
+          entryMediaContainer.hidden = true
+        }
+      }
+
+      function extractCleanText(root, excludeRetweetBanner) {
+        if (!root) return ""
+        const clone = root.cloneNode(true)
+        const dropSelector = excludeRetweetBanner
+          ? "[data-suhui-translation], .suhui-img-fallback, .x-retweet-banner, script, style, noscript"
+          : "[data-suhui-translation], .suhui-img-fallback, script, style, noscript"
+        for (const el of clone.querySelectorAll(dropSelector)) el.remove()
+        return buildTextIndex(clone).text.trim()
+      }
+
+      function stripUrlScheme(value) {
+        return value.replaceAll(/https?:\/\/(?:www\.)?/gi, "")
+      }
+
+      function startsWithTitle(bodyText, titleText, allowMidWord) {
+        if (!bodyText || !titleText) return false
+        if (!bodyText.startsWith(titleText)) return false
+        if (allowMidWord || bodyText.length === titleText.length) return true
+        const prevChar = titleText[titleText.length - 1]
+        const nextChar = bodyText[titleText.length]
+        if (/[A-Za-z0-9]/.test(prevChar) && /[A-Za-z0-9]/.test(nextChar)) return false
+        return true
+      }
+
+      function shouldHideRedundantTitle(isSocial, rawTitle) {
+        const social = Boolean(isSocial || original.querySelector("article.x-tweet, .x-tweet-body"))
+        if (!social) return false
+
+        const cleanTitle = collapseWhitespace(String(rawTitle || "")).trim()
+        if (!cleanTitle) return true
+
+        const tweetBodyEl = original.querySelector(".x-tweet-body")
+        const tweetBodyText = tweetBodyEl ? extractCleanText(tweetBodyEl, false) : ""
+        const fullNoBanner = extractCleanText(original, true)
+        const fullRaw = extractCleanText(original, false)
+
+        const candidates = []
+        if (tweetBodyText) candidates.push(tweetBodyText)
+        if (fullNoBanner && !candidates.includes(fullNoBanner)) candidates.push(fullNoBanner)
+        if (fullRaw && !candidates.includes(fullRaw)) candidates.push(fullRaw)
+
+        if (!tweetBodyText && /^(?:Post by |Quoted )?@[A-Za-z0-9_]{1,15}$/i.test(cleanTitle)) {
+          return true
+        }
+
+        const strippedTitle = cleanTitle.replace(/(?:\.{3}|…)+$/, "").trim()
+        const wasTruncated = strippedTitle.length < cleanTitle.length && strippedTitle.length > 0
+
+        for (const bodyText of candidates) {
+          if (startsWithTitle(bodyText, cleanTitle, false)) return true
+          if (wasTruncated && startsWithTitle(bodyText, strippedTitle, true)) return true
+
+          const normBody = stripUrlScheme(bodyText)
+          const normTitle = stripUrlScheme(cleanTitle)
+          if (normTitle && startsWithTitle(normBody, normTitle, false)) return true
+          if (wasTruncated) {
+            const normStripped = stripUrlScheme(strippedTitle)
+            if (normStripped && startsWithTitle(normBody, normStripped, true)) return true
+          }
+        }
+
+        return false
+      }
+
+      function createAuthorAvatarFallback(name, handle) {
+        const fallback = document.createElement("div")
+        fallback.className = "suhui-x-author-avatar-fallback"
+        fallback.setAttribute("aria-hidden", "true")
+        const label = (name || handle || "X").replace(/^@+/, "").trim()
+        fallback.textContent = (label.slice(0, 1) || "X").toUpperCase()
+        return fallback
+      }
+
+      function renderHeader() {
+        const hasTweetMarkup = Boolean(original.querySelector("article.x-tweet, .x-tweet-body"))
+        const social = Boolean(currentIsSocialMedia || hasTweetMarkup)
+        const hideTitle = shouldHideRedundantTitle(social, currentRawTitle)
+
+        if (hideTitle) {
+          title.hidden = true
+          title.textContent = ""
+        } else {
+          title.hidden = false
+          if (title.textContent !== currentTitle) title.textContent = currentTitle
+        }
+
+        const handleFromDOM = original
+          .querySelector("[data-x-author-handle]")
+          ?.getAttribute("data-x-author-handle")
+          ?.trim()
+        let resolvedSocial = currentSocialHeader
+        if (!resolvedSocial && social && handleFromDOM) {
+          resolvedSocial = {
+            authorName: "@" + handleFromDOM,
+            authorHandle: handleFromDOM,
+            authorProfileURL: "https://x.com/" + encodeURIComponent(handleFromDOM),
+            avatarURL: null,
+            dateText: "",
+          }
+        }
+
+        if (social && resolvedSocial) {
+          const authorHandle = (resolvedSocial.authorHandle || handleFromDOM || "")
+            .replace(/^@+/, "")
+            .trim()
+          const authorName =
+            String(resolvedSocial.authorName || "").trim() ||
+            (authorHandle ? "@" + authorHandle : "") ||
+            currentByline
+          const dateText = String(resolvedSocial.dateText || "").trim()
+          const avatarURL = httpURL(resolvedSocial.avatarURL)
+          const profileURL =
+            httpURL(resolvedSocial.authorProfileURL) ||
+            (authorHandle ? "https://x.com/" + encodeURIComponent(authorHandle) : null)
+
+          xAuthorHeader.replaceChildren()
+          if (avatarURL) {
+            const avatarImg = document.createElement("img")
+            avatarImg.className = "suhui-x-author-avatar"
+            avatarImg.src = "suhui-image://asset/?url=" + encodeURIComponent(avatarURL)
+            avatarImg.alt = ""
+            avatarImg.addEventListener(
+              "error",
+              () => {
+                avatarImg.replaceWith(createAuthorAvatarFallback(authorName, authorHandle))
+              },
+              { once: true },
+            )
+            xAuthorHeader.append(avatarImg)
+          } else {
+            xAuthorHeader.append(createAuthorAvatarFallback(authorName, authorHandle))
+          }
+
+          const info = document.createElement("div")
+          info.className = "suhui-x-author-info"
+
+          const nameEl = document.createElement("div")
+          nameEl.className = "suhui-x-author-name"
+          nameEl.textContent = authorName
+          info.append(nameEl)
+
+          const metaParts = []
+          const showHandleInMeta =
+            authorHandle && authorName.toLowerCase() !== ("@" + authorHandle).toLowerCase()
+          if (showHandleInMeta) {
+            if (profileURL) {
+              const link = document.createElement("a")
+              link.className = "suhui-x-author-handle"
+              link.href = profileURL
+              link.textContent = "@" + authorHandle
+              metaParts.push(link)
+            } else {
+              const handleEl = document.createElement("span")
+              handleEl.className = "suhui-x-author-handle"
+              handleEl.textContent = "@" + authorHandle
+              metaParts.push(handleEl)
+            }
+          }
+          if (dateText) {
+            const dateEl = document.createElement("span")
+            dateEl.textContent = dateText
+            metaParts.push(dateEl)
+          }
+          if (metaParts.length) {
+            const metaEl = document.createElement("div")
+            metaEl.className = "suhui-x-author-meta"
+            metaParts.forEach((node, idx) => {
+              if (idx > 0) {
+                const sep = document.createElement("span")
+                sep.textContent = "·"
+                sep.setAttribute("aria-hidden", "true")
+                metaEl.append(sep)
+              }
+              metaEl.append(node)
+            })
+            info.append(metaEl)
+          }
+
+          xAuthorHeader.append(info)
+          xAuthorHeader.hidden = false
+          byline.hidden = true
+          entryHeader.classList.toggle("is-social-compact", hideTitle)
+          entryHeader.classList.toggle("has-social-title", !hideTitle)
+        } else {
+          xAuthorHeader.hidden = true
+          xAuthorHeader.replaceChildren()
+          byline.hidden = false
+          if (byline.textContent !== currentByline) byline.textContent = currentByline
+          entryHeader.classList.toggle("is-social-compact", hideTitle)
+          entryHeader.classList.remove("has-social-title")
+        }
+      }
+
       function setDocument(documentData) {
         const bodyChanged =
           documentData.html !== undefined &&
           (sourceHTML !== documentData.html || baseURL !== documentData.baseURL)
+        const mediaChanged = documentData.media !== undefined
         const article = original.hidden ? translation : original
         const top = bodyChanged || window.scrollY <= 0 ? null : article.getBoundingClientRect().top
-        if (title.textContent !== documentData.title) title.textContent = documentData.title
-        if (byline.textContent !== documentData.byline) byline.textContent = documentData.byline
+
+        currentTitle = documentData.title ?? ""
+        currentRawTitle = documentData.rawTitle ?? documentData.title ?? ""
+        currentByline = documentData.byline ?? ""
+        currentIsSocialMedia = Boolean(documentData.isSocialMedia)
+        currentSocialHeader = documentData.socialHeader ?? null
+
         if (!bodyChanged) {
+          renderHeader()
+          if (mediaChanged) {
+            renderEntryMedia(documentData.media)
+          }
           if (top !== null) {
             const shift = article.getBoundingClientRect().top - top
             if (shift) window.scrollBy(0, shift)
           }
           return
         }
+
         sourceHTML = documentData.html
         baseURL = documentData.baseURL
         original.replaceChildren(safeFragment(sourceHTML))
+        renderHeader()
+        renderEntryMedia(mediaChanged ? documentData.media : entryMedia)
         reportedScroll = false
         applyTranslation("", "bilingual")
         applyHighlights(documentData.highlights)
@@ -1659,6 +2186,8 @@
         root.style.setProperty("--leading", lineHeight)
         if (wasDark !== (theme === "dark")) {
           original.replaceChildren(safeFragment(sourceHTML))
+          renderHeader()
+          renderEntryMedia(entryMedia)
           reportedScroll = false
           applyHighlights(highlights)
           applyTranslation(translationHTML, translationMode)
@@ -1744,7 +2273,9 @@
             return
           }
         }
-        const image = event.target.closest("img:not(.suhui-x-reply-avatar)")
+        const image = event.target.closest(
+          "img:not(.suhui-x-reply-avatar):not(.suhui-x-author-avatar)",
+        )
         const link = event.target.closest("a[href]")
         const imageURL = httpURL(image?.dataset.suhuiImage || image?.currentSrc)
         const linkURL = httpURL(link?.getAttribute("href"))
