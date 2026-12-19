@@ -283,6 +283,7 @@ type RemoteServerDependencies = {
   listXLists: typeof xApplicationService.listUserLists
   getXCachedReplies: typeof xApplicationService.getCachedReplies
   fetchXEntryReplies: typeof xApplicationService.fetchEntryReplies
+  fetchXEntryArticle: typeof xApplicationService.fetchEntryArticle
   unfollowXUser: typeof xApplicationService.unfollowUser
   getRemoteIndexHtml: () => Promise<string | null>
   getRemoteAsset: (
@@ -884,6 +885,9 @@ const mapXErrorStatusCode = (code: XClientError["code"]): number => {
   switch (code) {
     case "X_INVALID_SOURCE": {
       return 400
+    }
+    case "X_ARTICLE_NOT_FOUND": {
+      return 404
     }
     case "X_READ_ONLY_VIOLATION": {
       return 405
@@ -2807,6 +2811,56 @@ ${renderQrSvg(pairUri)}
             return
           }
         }
+
+        if (method === "POST" && /^\/api\/x\/entries\/[^/]+\/article$/.test(url.pathname)) {
+          const entryId = safeDecodePathSegment(url.pathname.split("/")[4]!)
+          if (!entryId || !entryId.trim()) {
+            json(response, 400, {
+              error: { code: "INVALID_X_PAYLOAD", message: "entryId is required" },
+            })
+            return
+          }
+
+          const payload = await readJsonBody<unknown>(request, undefined, {})
+          if (!isPlainObject(payload)) {
+            json(response, 400, {
+              error: {
+                code: "INVALID_X_ARTICLE_PAYLOAD",
+                message: "Article hydrate payload must be a JSON object",
+              },
+            })
+            return
+          }
+          if (payload.force !== undefined && typeof payload.force !== "boolean") {
+            json(response, 400, {
+              error: { code: "INVALID_X_ARTICLE_PAYLOAD", message: "force must be a boolean" },
+            })
+            return
+          }
+          if (payload.forceRefresh !== undefined && typeof payload.forceRefresh !== "boolean") {
+            json(response, 400, {
+              error: {
+                code: "INVALID_X_ARTICLE_PAYLOAD",
+                message: "forceRefresh must be a boolean",
+              },
+            })
+            return
+          }
+
+          const forceRefresh =
+            payload.forceRefresh !== undefined
+              ? payload.forceRefresh
+              : payload.force !== undefined
+                ? payload.force
+                : undefined
+          response.setHeader("Cache-Control", "no-store")
+          const data = await deps.fetchXEntryArticle(
+            entryId,
+            forceRefresh !== undefined ? { forceRefresh } : undefined,
+          )
+          json(response, 200, { data })
+          return
+        }
       } catch (error) {
         writeXError(response, error, xSecretsToRedact)
         return
@@ -3038,6 +3092,8 @@ class RemoteServerManagerStatic {
         xApplicationService.getCachedReplies(entryId, options),
       fetchXEntryReplies: (entryId, options) =>
         xApplicationService.fetchEntryReplies(entryId, options),
+      fetchXEntryArticle: (entryId, options) =>
+        xApplicationService.fetchEntryArticle(entryId, options),
       unfollowXUser: (input) => xApplicationService.unfollowUser(input),
       getRemoteIndexHtml: () => getRemoteClientHtml(),
       getRemoteAsset: (pathname) => getRemoteClientAsset(pathname),
@@ -3201,6 +3257,7 @@ class RemoteServerManagerStatic {
       ...(options?.listXLists ? { listXLists: options.listXLists } : {}),
       ...(options?.getXCachedReplies ? { getXCachedReplies: options.getXCachedReplies } : {}),
       ...(options?.fetchXEntryReplies ? { fetchXEntryReplies: options.fetchXEntryReplies } : {}),
+      ...(options?.fetchXEntryArticle ? { fetchXEntryArticle: options.fetchXEntryArticle } : {}),
       ...(options?.unfollowXUser ? { unfollowXUser: options.unfollowXUser } : {}),
       ...(options?.getRemoteIndexHtml ? { getRemoteIndexHtml: options.getRemoteIndexHtml } : {}),
       ...(options?.getRemoteAsset ? { getRemoteAsset: options.getRemoteAsset } : {}),

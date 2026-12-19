@@ -3,6 +3,7 @@ import type { MainRuntime } from "~/runtime/types"
 
 import {
   extractUserProfileFromResponse,
+  parseArticleByTweetIdResponse,
   parseTimelineResponse,
   parseTweetDetailResponse,
   parseUserListsResponse,
@@ -11,6 +12,7 @@ import type { XSessionStore } from "./session"
 import { redactXSecrets, xSessionStore } from "./session"
 import type {
   XAccountStatus,
+  XArticleTweetDetail,
   XListSummary,
   XPollTrigger,
   XSessionCredentials,
@@ -55,6 +57,7 @@ export const ALLOWED_READ_ONLY_OPERATIONS = [
   "ListLatestTweetsTimeline",
   "ListsManagementPageTimeline",
   "TweetDetail",
+  "ArticleByTweetId",
 ] as const
 
 export type XReadOnlyOperationName = (typeof ALLOWED_READ_ONLY_OPERATIONS)[number]
@@ -81,6 +84,7 @@ export const DEFAULT_X_GRAPHQL_QUERY_IDS: Readonly<Record<XReadOnlyOperationName
   ListLatestTweetsTimeline: "vJI2dL0WzUlL7hA7W4Tjng",
   ListsManagementPageTimeline: "498tYt0IHvYiy1J2VikrLw",
   TweetDetail: "iWMJEy_rWIJ0kgAUcIY2Og",
+  ArticleByTweetId: "cdlQRFp3jA0rkHZOQqZM7Q",
 }
 
 /** Wire GraphQL operation names used by x.com's live x-web Relay client. */
@@ -95,6 +99,7 @@ export const DEFAULT_X_GRAPHQL_WIRE_OPERATION_NAMES: Readonly<
   ListLatestTweetsTimeline: "ListTimeline",
   ListsManagementPageTimeline: "listsManagementQuery",
   TweetDetail: "TweetDetail",
+  ArticleByTweetId: "ArticleByTweetId",
 }
 
 /** Strict allowlist mapping wire operation names (both live x-web Relay and legacy responsive-web) back to canonical read-only operations. */
@@ -111,6 +116,7 @@ const WIRE_OPERATION_TO_CANONICAL: Readonly<Record<string, XReadOnlyOperationNam
   ListsManagementPageTimeline: "ListsManagementPageTimeline",
   listsManagementQuery: "ListsManagementPageTimeline",
   TweetDetail: "TweetDetail",
+  ArticleByTweetId: "ArticleByTweetId",
 }
 
 const DEFAULT_X_RELAY_TIMELINE_PROVIDED_VARIABLE_KEYS = [
@@ -146,6 +152,7 @@ const DEFAULT_X_OPERATION_PROVIDED_VARIABLES: Readonly<
   ListLatestTweetsTimeline: DEFAULT_X_RELAY_TIMELINE_PROVIDED_VARIABLE_KEYS,
   ListsManagementPageTimeline: DEFAULT_X_RELAY_TIMELINE_PROVIDED_VARIABLE_KEYS,
   TweetDetail: DEFAULT_X_RELAY_TIMELINE_PROVIDED_VARIABLE_KEYS,
+  ArticleByTweetId: [],
 }
 
 export const DEFAULT_X_GRAPHQL_FEATURES: Readonly<Record<string, boolean>> = {
@@ -558,6 +565,7 @@ const WEBPACK_OPERATION_CHUNK_KEYWORDS: Readonly<
   ListLatestTweetsTimeline: ["list", "sphere", "api", "endpoints"],
   ListsManagementPageTimeline: ["list", "sphere", "api", "endpoints"],
   TweetDetail: ["tweetdetail", "conversation", "status", "tweet", "api", "endpoints"],
+  ArticleByTweetId: ["article", "tweetdetail", "status", "tweet", "api", "endpoints"],
 }
 
 export function extractWebpackChunkUrls(
@@ -640,6 +648,13 @@ const XWEB_OPERATION_ROUTES: Readonly<Record<XReadOnlyOperationName, readonly st
   ListLatestTweetsTimeline: ["/i/lists/$listId/", "/i/lists/$listId"],
   ListsManagementPageTimeline: ["/$username/lists/", "/i/lists"],
   TweetDetail: ["/$username/status/$id/"],
+  ArticleByTweetId: [
+    "/$username/status/$id/",
+    "/$username/article/$id/",
+    "/$username/article/$id",
+    "/i/article/$id",
+    "/i/article/$id/",
+  ],
 }
 
 function extractXWebStartupUrls(
@@ -876,6 +891,7 @@ export class XClient {
       ListLatestTweetsTimeline: "relay",
       ListsManagementPageTimeline: "relay",
       TweetDetail: "relay",
+      ArticleByTweetId: "relay",
     }
     for (const op of ALLOWED_READ_ONLY_OPERATIONS) {
       this.providedVariablesByOp.set(op, [...DEFAULT_X_OPERATION_PROVIDED_VARIABLES[op]])
@@ -1532,12 +1548,17 @@ export class XClient {
           : variables
       params.set("variables", JSON.stringify(requestVariables))
 
-      if (format === "legacy" || options?.features) {
-        params.set("features", JSON.stringify(options?.features ?? this.features))
+      const featuresToSend = options?.features ?? (format === "legacy" ? this.features : undefined)
+      if (featuresToSend && Object.keys(featuresToSend).length > 0) {
+        params.set("features", JSON.stringify(featuresToSend))
       }
 
       const fieldToggles = this.buildFieldTogglesFor(operationName, options?.fieldToggles)
-      if (fieldToggles && (format === "legacy" || options?.fieldToggles)) {
+      if (
+        fieldToggles &&
+        Object.keys(fieldToggles).length > 0 &&
+        (format === "legacy" || options?.fieldToggles)
+      ) {
         params.set("fieldToggles", JSON.stringify(fieldToggles))
       }
 
@@ -1863,6 +1884,20 @@ export class XClient {
       fieldToggles: { ...DEFAULT_X_FIELD_TOGGLES },
     })
     return parseTweetDetailResponse(payload, { focalTweetId: tweetId, fetchedAt: this.now() })
+  }
+
+  async fetchArticleByTweetId(
+    tweetIdOrUrl: string,
+    options: XRequestOptions = {},
+  ): Promise<XArticleTweetDetail | null> {
+    const trimmed = tweetIdOrUrl.trim()
+    const tweetId = /^\d{1,32}$/.test(trimmed) ? trimmed : parseXTweetUrl(trimmed)?.tweetId
+    if (!tweetId) {
+      throw new XClientError("X_INVALID_SOURCE", `无效的推文 ID 或链接：${tweetIdOrUrl}`)
+    }
+
+    const payload = await this.requestGraphQL("ArticleByTweetId", { restId: tweetId }, options)
+    return parseArticleByTweetIdResponse(payload, tweetId)
   }
 
   /**

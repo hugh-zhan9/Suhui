@@ -19,6 +19,7 @@ import {
   buildStableXEntryId,
   createXApplicationService,
   extractTweetIdFromEntry,
+  MAX_AUTO_HYDRATE_ARTICLES_PER_SYNC,
   X_DEFAULT_FEED_VIEW,
   X_MIN_UNFOLLOW_INTERVAL_MS,
   X_REPLIES_CACHE_TTL_MS,
@@ -832,6 +833,290 @@ describe("XApplicationService", () => {
         XVerificationRequiredError,
       )
       expect(sessionStore.getStatus().status).toBe("verification_required")
+    })
+  })
+
+  describe("X Article auto-hydration on sync & on-demand fetchEntryArticle", () => {
+    it("auto-hydrates up to MAX_AUTO_HYDRATE_ARTICLES_PER_SYNC articles with bounded concurrency <= 2 and stays fail-soft on errors", async () => {
+      let inFlight = 0
+      let maxInFlight = 0
+      const hydratedTweetIds: string[] = []
+
+      const timelineTweets = Array.from({ length: 7 }, (_, idx) => {
+        const id = String(5001 + idx)
+        if (idx === 1) {
+          // Bare /i/article/ link tweet with no timeline article metadata
+          return {
+            ...makeTweetResult({
+              id,
+              text: `https://t.co/art${idx}`,
+            }),
+            legacy: {
+              ...makeTweetResult({ id, text: `https://t.co/art${idx}` }).legacy,
+              entities: {
+                urls: [
+                  {
+                    url: `https://t.co/art${idx}`,
+                    expanded_url: `https://x.com/i/article/${9001 + idx}`,
+                    display_url: `x.com/i/article/${9001 + idx}`,
+                  },
+                ],
+              },
+            },
+          }
+        }
+        return {
+          ...makeTweetResult({
+            id,
+            text: `https://t.co/art${idx}`,
+          }),
+          article: {
+            article_results: {
+              result: {
+                rest_id: String(9001 + idx),
+                title: `Article Preview ${idx + 1}`,
+                preview_text: `Preview excerpt ${idx + 1}`,
+              },
+            },
+          },
+        }
+      })
+
+      const fetchMock = vi.fn<XFetch>(async (url) => {
+        if (url.includes("/HomeLatestTimeline")) {
+          return jsonResponse(makeTimelinePayload(timelineTweets as any, "home"))
+        }
+        if (url.includes("/ArticleByTweetId")) {
+          inFlight += 1
+          maxInFlight = Math.max(maxInFlight, inFlight)
+          const vars = JSON.parse(new URL(url).searchParams.get("variables") ?? "{}") as {
+            restId: string
+          }
+          hydratedTweetIds.push(vars.restId)
+          await new Promise((resolve) => setTimeout(resolve, 15))
+          inFlight -= 1
+
+          // Tweet 5003 fails with HTTP 500 -> sync must stay fail-soft and keep preview card.
+          if (vars.restId === "5003") {
+            return new Response("Upstream failure", { status: 500 })
+          }
+
+          return jsonResponse({
+            data: {
+              tweet_result_by_rest_id: {
+                result: {
+                  __typename: "Tweet",
+                  rest_id: vars.restId,
+                  article: {
+                    article_results: {
+                      result: {
+                        rest_id: `full_${vars.restId}`,
+                        title: `Hydrated Title ${vars.restId}`,
+                        preview_text: `Hydrated excerpt ${vars.restId}`,
+                        cover_media_results: {
+                          result: {
+                            media_info: {
+                              __typename: "ApiImage",
+                              original_img_url: `https://pbs.twimg.com/media/cover_${vars.restId}.jpg`,
+                            },
+                          },
+                        },
+                        content_state: {
+                          blocks: [
+                            { key: "b1", text: `Full body for ${vars.restId}`, type: "unstyled" },
+                          ],
+                          entity_map: [],
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          })
+        }
+        return new Response("Not Found", { status: 404 })
+      })
+
+      const { service } = setupService(fetchMock)
+      await service.saveSession({ authToken: "tok", ct0: "ct0", verify: false })
+
+      const result = await service.fetchSourceEntries(X_FOLLOWING_URL, {
+        feedId: "feed-x-following",
+      })
+
+      expect(result.entries).toHaveLength(7)
+      expect(hydratedTweetIds).toHaveLength(MAX_AUTO_HYDRATE_ARTICLES_PER_SYNC)
+      expect(maxInFlight).toBeLessThanOrEqual(2)
+
+      // Hydrated article (including bare /i/article/ link tweet 5002) has full body & cover media
+      const entry5002 = result.entries.find((e) => e.guid === "x:tweet:5002")!
+      expect(entry5002.title).toBe("Hydrated Title 5002")
+      expect(entry5002.content).toContain('data-x-article-state="full"')
+      expect(entry5002.content).toContain("Full body for 5002")
+      expect(entry5002.media).toEqual([
+        { url: "https://pbs.twimg.com/media/cover_5002.jpg", type: "photo" },
+      ])
+
+      // Failed hydration on 5003 kept its preview card without failing timeline sync
+      const entry5003 = result.entries.find((e) => e.guid === "x:tweet:5003")!
+      expect(entry5003.title).toBe("Article Preview 3")
+      expect(entry5003.content).toContain('data-x-article-state="preview"')
+
+      // 6th & 7th articles beyond MAX_AUTO_HYDRATE_ARTICLES_PER_SYNC remain previews
+      const entry5006 = result.entries.find((e) => e.guid === "x:tweet:5006")!
+      expect(entry5006.content).toContain('data-x-article-state="preview"')
+    })
+
+    it("hydrates an existing SQLite entry on demand, caches full content, supports forceRefresh, preserves commentary, read status, and annotations", async () => {
+      raw.exec("INSERT INTO feeds (id, url) VALUES ('feed-x-art', 'x://timeline/following')")
+      await EntryService.upsertMany([
+        {
+          id: "entry-art-1",
+          feedId: "feed-x-art",
+          guid: "x:tweet:70001",
+          url: "https://x.com/alice/status/70001",
+          title: "https://x.com/i/article/88001",
+          description: "https://x.com/i/article/88001",
+          content:
+            '<article class="x-tweet" data-x-tweet-id="70001" data-x-author-handle="alice"><div class="x-tweet-body"><p>Author note: <a href="https://x.com/i/article/88001">x.com/i/article/88001</a></p></div></article>',
+          publishedAt: nowMs - 10_000,
+          insertedAt: nowMs - 10_000,
+          media: null,
+          read: true,
+        },
+        {
+          id: "entry-no-art",
+          feedId: "feed-x-art",
+          guid: "x:tweet:70002",
+          url: "https://x.com/alice/status/70002",
+          title: "Plain tweet",
+          content: "<p>No article here</p>",
+          publishedAt: nowMs - 5_000,
+          insertedAt: nowMs - 5_000,
+          read: false,
+        },
+      ] as any)
+
+      // Seed an annotation note to verify fetchEntryArticle NEVER deletes annotations
+      raw.exec(
+        "INSERT INTO entry_notes (id, entry_id, content, created_at, updated_at) VALUES ('note-1', 'entry-art-1', 'Keep this note!', 1000, 1000)",
+      )
+
+      let callCount = 0
+      const fetchMock = vi.fn<XFetch>(async (url) => {
+        if (!url.includes("/ArticleByTweetId")) return new Response("Not Found", { status: 404 })
+        const vars = JSON.parse(new URL(url).searchParams.get("variables") ?? "{}") as {
+          restId: string
+        }
+        if (vars.restId === "70002") {
+          return jsonResponse({
+            data: {
+              tweet_result_by_rest_id: {
+                result: { __typename: "Tweet", rest_id: "70002", legacy: { full_text: "Plain" } },
+              },
+            },
+          })
+        }
+        callCount += 1
+        return jsonResponse({
+          data: {
+            tweet_result_by_rest_id: {
+              result: {
+                __typename: "Tweet",
+                rest_id: "70001",
+                article: {
+                  article_results: {
+                    result: {
+                      rest_id: "88001",
+                      title: callCount === 1 ? "SQLite Deep Dive" : "SQLite Deep Dive (Rev 2)",
+                      preview_text: "Why WAL mode matters.",
+                      cover_media_results: {
+                        result: {
+                          media_info: {
+                            __typename: "ApiImage",
+                            original_img_url: "https://pbs.twimg.com/media/wal-cover.jpg",
+                            original_img_width: 1200,
+                            original_img_height: 675,
+                          },
+                        },
+                      },
+                      content_state: {
+                        blocks: [
+                          {
+                            key: "p1",
+                            text:
+                              callCount === 1
+                                ? "Full article content v1."
+                                : "Full article content v2.",
+                            type: "unstyled",
+                          },
+                        ],
+                        entity_map: [],
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        })
+      })
+
+      const trackedSpy = vi.fn((task: () => Promise<any>) => task())
+      const { service } = setupService(fetchMock, trackedSpy)
+      await service.saveSession({ authToken: "tok", ct0: "ct0", verify: false })
+
+      const hydrated = await service.fetchEntryArticle("entry-art-1")
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(trackedSpy).toHaveBeenCalledTimes(1)
+      expect(hydrated).toMatchObject({
+        entryId: "entry-art-1",
+        articleId: "88001",
+        articleState: "full",
+        title: "SQLite Deep Dive",
+        description: "Why WAL mode matters.",
+        media: [
+          {
+            url: "https://pbs.twimg.com/media/wal-cover.jpg",
+            type: "photo",
+            width: 1200,
+            height: 675,
+          },
+        ],
+      })
+      expect(hydrated.content).toContain('<div class="x-tweet-body"><p>Author note:</p></div>')
+      expect(hydrated.content).toContain('data-x-article-state="full"')
+      expect(hydrated.content).toContain("Full article content v1.")
+
+      // Verify SQLite preserved `read: true` and existing notes!
+      const [persisted] = await EntryService.getEntryMany(["entry-art-1"])
+      expect(persisted!.read).toBe(true)
+      expect(persisted!.title).toBe("SQLite Deep Dive")
+      const noteRow = raw.prepare("SELECT content FROM entry_notes WHERE id = 'note-1'").get() as {
+        content: string
+      }
+      expect(noteRow.content).toBe("Keep this note!")
+
+      // Second call without forceRefresh returns cached full article without calling X!
+      const cached = await service.fetchEntryArticle("entry-art-1")
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(cached).toEqual(hydrated)
+
+      // forceRefresh: true re-fetches and patches DB cleanly
+      const refreshed = await service.fetchEntryArticle("entry-art-1", { forceRefresh: true })
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(refreshed.title).toBe("SQLite Deep Dive (Rev 2)")
+      expect(refreshed.content).toContain("Full article content v2.")
+
+      // Tweet without article throws clean X_ARTICLE_NOT_FOUND
+      const notFoundErr = await service.fetchEntryArticle("entry-no-art").catch((e) => e)
+      expect(notFoundErr).toBeInstanceOf(XClientError)
+      expect(notFoundErr.code).toBe("X_ARTICLE_NOT_FOUND")
+      expect(notFoundErr.message).toBe("未找到该推文对应的 X 长文内容")
+
+      // Missing entry throws Entry not found
+      await expect(service.fetchEntryArticle("missing-entry")).rejects.toThrow(/Entry not found/)
     })
   })
 })

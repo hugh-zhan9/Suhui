@@ -16,6 +16,7 @@ const { openXLoginWindow, fetchCurrentUserProfile, updateProfile, waitUntilUsabl
       previewSource: vi.fn(),
       getCachedReplies: vi.fn(),
       fetchEntryReplies: vi.fn(),
+      fetchEntryArticle: vi.fn(),
       unfollowUser: vi.fn(),
     },
   }))
@@ -114,10 +115,20 @@ describe("XIpcService", () => {
     expect(fetchCurrentUserProfile).not.toHaveBeenCalled()
   })
 
-  it("waits for DB readiness before loading cached or live entry replies", async () => {
+  it("waits for DB readiness before loading cached or live entry replies or articles", async () => {
     const service = new XIpcService()
     xService.getCachedReplies.mockResolvedValueOnce([])
     xService.fetchEntryReplies.mockResolvedValueOnce([{ id: "r1" }])
+    const articleResult = {
+      entryId: "e1",
+      articleId: "art1",
+      articleState: "full" as const,
+      title: "X Article",
+      description: "Excerpt",
+      content: '<article class="x-tweet x-article-tweet"></article>',
+      media: null,
+    }
+    xService.fetchEntryArticle.mockResolvedValueOnce(articleResult)
 
     await expect(service.getCachedReplies({} as any, "e1", { orderBy: "likes" })).resolves.toEqual(
       [],
@@ -125,7 +136,11 @@ describe("XIpcService", () => {
     await expect(
       service.fetchEntryReplies({} as any, "e1", { forceRefresh: true }),
     ).resolves.toEqual([{ id: "r1" }])
-    expect(waitUntilUsable).toHaveBeenCalledTimes(2)
+    await expect(
+      service.fetchEntryArticle({} as any, "e1", { forceRefresh: true }),
+    ).resolves.toEqual(articleResult)
+    expect(xService.fetchEntryArticle).toHaveBeenCalledWith("e1", { forceRefresh: true })
+    expect(waitUntilUsable).toHaveBeenCalledTimes(3)
   })
 
   it("delegates manual single-user unfollowUser to xApplicationService", async () => {

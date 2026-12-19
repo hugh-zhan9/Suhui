@@ -3,12 +3,19 @@ import { describe, expect, it } from "vitest"
 import { articleText } from "~/application/annotations/anchor"
 
 import {
+  applyHydratedArticleToTweet,
+  buildThreadEntry,
+  detectXArticleLinkInText,
+  extractArticleFromTweet,
   extractUserProfileFromResponse,
   mergeSelfThreads,
   normalizeTweetResult,
+  parseArticleByTweetIdResponse,
   parseTimelineResponse,
   parseTweetDetailResponse,
   parseUserListsResponse,
+  renderDraftJsContentStateToHtml,
+  renderHydratedEntryArticleHtml,
 } from "./parser"
 
 function makeUser(overrides: {
@@ -1412,5 +1419,491 @@ describe("X GraphQL response parser", () => {
       },
     })
     expect(unknownFollowing?.following).toBeUndefined()
+  })
+
+  describe("X Articles parsing & safe Draft.js rendering", () => {
+    it("renders Draft.js blocks, grouped lists/code, inline styles/links, CJK+emoji code-point offsets, and atomic entities safely", () => {
+      const contentState = {
+        blocks: [
+          { key: "h1", text: "架构总览", type: "header-one" },
+          { key: "h2", text: "核心原理", type: "header-two" },
+          { key: "h3", text: "细节分析", type: "header-three" },
+          { key: "h4", text: "补充说明", type: "header-four" },
+          {
+            key: "p1",
+            text: "🔥你好 World 链接与样式",
+            type: "unstyled",
+            inline_style_ranges: [
+              // Code-point offsets: 🔥(0) 你(1) 好(2) space(3) W(4)..d(8)
+              { offset: 0, length: 3, style: "Bold" },
+              { offset: 4, length: 5, style: "ITALIC" },
+              { offset: 4, length: 5, style: "Underline" },
+              { offset: 10, length: 2, style: "Code" },
+              { offset: 13, length: 2, style: "Strikethrough" },
+            ],
+            entity_ranges: [{ key: 0, offset: 10, length: 2 }],
+          },
+          { key: "spacer", text: "   ", type: "unstyled" },
+          { key: "bq", text: "Local-first software lasts longer.", type: "blockquote" },
+          { key: "ul1", text: "Bullet A", type: "unordered-list-item" },
+          { key: "ul2", text: "Bullet B", type: "unordered-list-item" },
+          { key: "ol1", text: "Step 1", type: "ordered-list-item" },
+          { key: "ol2", text: "Step 2", type: "ordered-list-item" },
+          { key: "cb1", text: "const x = 1 < 2;", type: "code-block" },
+          { key: "cb2", text: "console.log(x);", type: "code-block" },
+          {
+            key: "a_media",
+            text: " ",
+            type: "atomic",
+            entity_ranges: [{ key: 1, offset: 0, length: 1 }],
+          },
+          {
+            key: "a_video",
+            text: " ",
+            type: "atomic",
+            entity_ranges: [{ key: 2, offset: 0, length: 1 }],
+          },
+          {
+            key: "a_md",
+            text: " ",
+            type: "atomic",
+            entity_ranges: [{ key: 3, offset: 0, length: 1 }],
+          },
+          {
+            key: "a_tweet",
+            text: " ",
+            type: "atomic",
+            entity_ranges: [{ key: 4, offset: 0, length: 1 }],
+          },
+          {
+            key: "a_link",
+            text: " ",
+            type: "atomic",
+            entity_ranges: [{ key: 5, offset: 0, length: 1 }],
+          },
+          {
+            key: "a_div",
+            text: " ",
+            type: "atomic",
+            entity_ranges: [{ key: 6, offset: 0, length: 1 }],
+          },
+        ],
+        entity_map: [
+          {
+            key: "0",
+            value: { type: "LINK", data: { url: "https://suhui.app/docs?a=1&b=2" } },
+          },
+          {
+            key: "1",
+            value: {
+              type: "MEDIA",
+              data: {
+                caption: 'Diagram <1> "alpha"',
+                media_items: [{ media_id: "img_1", media_category: "DraftTweetImage" }],
+              },
+            },
+          },
+          {
+            key: "2",
+            value: {
+              type: "MEDIA",
+              data: {
+                caption: "Demo clip",
+                media_items: [{ media_id: "vid_1", media_category: "DraftTweetVideo" }],
+              },
+            },
+          },
+          {
+            key: "3",
+            value: {
+              type: "MARKDOWN",
+              data: {
+                markdown: [
+                  "### Code Sample",
+                  "",
+                  "```ts",
+                  'const tag = "<script>alert(1)</script>";',
+                  "```",
+                  "",
+                  "- Item **one** with [safe](https://example.com) and `code`",
+                  "- Item [bad](javascript:alert(1)) & <b>raw</b>",
+                ].join("\n"),
+              },
+            },
+          },
+          {
+            key: "4",
+            value: { type: "TWEET", data: { tweet_id: "1899999999999" } },
+          },
+          {
+            key: "5",
+            value: {
+              type: "LINK",
+              data: {
+                url: "https://sqlite.org/wal.html",
+                title: "SQLite WAL",
+                caption: "Write-Ahead Logging",
+              },
+            },
+          },
+          {
+            key: "6",
+            value: { type: "DIVIDER", data: {} },
+          },
+        ],
+      }
+
+      const mediaEntities = [
+        {
+          media_id: "img_1",
+          media_info: {
+            __typename: "ApiImage",
+            original_img_url: "https://pbs.twimg.com/media/article-diagram.png",
+            alt_text: 'Arch "v2"',
+            original_img_width: 1600,
+            original_img_height: 900,
+          },
+        },
+        {
+          media_id: "vid_1",
+          media_info: {
+            __typename: "ApiVideo",
+            preview_image: { original_img_url: "https://pbs.twimg.com/media/video-poster.jpg" },
+            variants: [
+              {
+                bit_rate: 832000,
+                content_type: "video/mp4",
+                url: "https://video.twimg.com/low.mp4",
+              },
+              {
+                bit_rate: 2176000,
+                content_type: "video/mp4",
+                url: "https://video.twimg.com/high.mp4",
+              },
+            ],
+          },
+        },
+      ]
+
+      const html = renderDraftJsContentStateToHtml(contentState, mediaEntities)
+
+      expect(html).toContain("<h1>架构总览</h1><h2>核心原理</h2><h3>细节分析</h3><h4>补充说明</h4>")
+      // CJK + emoji surrogate pair must remain intact inside <strong>
+      expect(html).toContain("<strong>🔥你好</strong>")
+      expect(html).toContain("<em><u>World</u></em>")
+      expect(html).toContain(
+        '<a href="https://suhui.app/docs?a=1&amp;b=2" target="_blank" rel="noopener noreferrer"><code>链接</code></a>',
+      )
+      expect(html).toContain("<del>样式</del>")
+      expect(html).toContain("<blockquote><p>Local-first software lasts longer.</p></blockquote>")
+      expect(html).toContain("<ul><li>Bullet A</li><li>Bullet B</li></ul>")
+      expect(html).toContain("<ol><li>Step 1</li><li>Step 2</li></ol>")
+      expect(html).toContain("<pre><code>const x = 1 &lt; 2;\nconsole.log(x);</code></pre>")
+      expect(html).toContain(
+        '<figure class="x-article-media"><img src="https://pbs.twimg.com/media/article-diagram.png" loading="lazy" alt="Arch &quot;v2&quot;" /><figcaption>Diagram &lt;1&gt; &quot;alpha&quot;</figcaption></figure>',
+      )
+      expect(html).toContain(
+        '<figure class="x-article-media"><video controls playsinline poster="https://pbs.twimg.com/media/video-poster.jpg"><source src="https://video.twimg.com/high.mp4" type="video/mp4" /></video><figcaption>Demo clip</figcaption></figure>',
+      )
+      expect(html).toContain(
+        '<h3>Code Sample</h3><pre><code class="language-ts">const tag = &quot;&lt;script&gt;alert(1)&lt;/script&gt;&quot;;</code></pre>',
+      )
+      expect(html).toContain(
+        '<li>Item <strong>one</strong> with <a href="https://example.com/" target="_blank" rel="noopener noreferrer">safe</a> and <code>code</code></li>',
+      )
+      // Unsafe javascript: links and raw HTML in markdown must never pass through unescaped
+      expect(html).not.toContain("javascript:")
+      expect(html).not.toContain("<script>")
+      expect(html).not.toContain("<b>raw</b>")
+      expect(html).toContain("<li>Item bad &amp; &lt;b&gt;raw&lt;/b&gt;</li>")
+      expect(html).toContain(
+        '<aside class="x-article-tweet-embed" data-x-embed-tweet-id="1899999999999"><a href="https://x.com/i/web/status/1899999999999" target="_blank" rel="noopener noreferrer">查看引用推文 (x.com/i/web/status/1899999999999)</a></aside>',
+      )
+      expect(html).toContain(
+        '<aside class="x-link-card" data-x-card-url="https://sqlite.org/wal.html"><a href="https://sqlite.org/wal.html" target="_blank" rel="noopener noreferrer">SQLite WAL</a><p>Write-Ahead Logging</p></aside>',
+      )
+      expect(html).toContain('<hr class="x-article-divider" />')
+    })
+
+    it("blocks XSS payloads in Draft.js text, attributes, entity links, and markdown blocks", () => {
+      const xssHtml = renderDraftJsContentStateToHtml({
+        blocks: [
+          {
+            key: "b1",
+            text: "<img src=x onerror=alert(1)> Click",
+            type: "unstyled",
+            entityRanges: [{ key: 0, offset: 29, length: 5 }],
+          },
+          {
+            key: "b2",
+            text: " ",
+            type: "atomic",
+            entityRanges: [{ key: 1, offset: 0, length: 1 }],
+          },
+          {
+            key: "b3",
+            text: " ",
+            type: "atomic",
+            entityRanges: [{ key: 2, offset: 0, length: 1 }],
+          },
+        ],
+        entityMap: {
+          "0": { type: "LINK", data: { url: "javascript:alert(document.cookie)" } },
+          "1": {
+            type: "MARKDOWN",
+            data: {
+              markdown:
+                '```js" onload="alert(1)\n<svg/onload=alert(1)>\n```\n<script>evil()</script>',
+            },
+          },
+          "2": {
+            type: "IMAGE",
+            data: {
+              url: "data:text/html,<script>alert(1)</script>",
+              caption: "<script>bad</script>",
+            },
+          },
+        },
+      })
+
+      expect(xssHtml).toBe(
+        "<p>&lt;img src=x onerror=alert(1)&gt; Click</p><pre><code>&lt;svg/onload=alert(1)&gt;</code></pre><p>&lt;script&gt;evil()&lt;/script&gt;</p>",
+      )
+      expect(xssHtml).not.toContain("<script")
+      expect(xssHtml).not.toContain("<img")
+      expect(xssHtml).not.toContain("<svg")
+      expect(xssHtml).not.toContain("<a ")
+      expect(xssHtml).not.toContain("javascript:")
+      expect(xssHtml).not.toContain("data:")
+    })
+
+    it("normalizes timeline article tweets with real title, stripped /i/article/ link, non-duplicated cover media, and quote article preview", () => {
+      const quotedArticleTweet = {
+        ...makeTweet({
+          id: "88002",
+          user: bob,
+          fullText: "https://t.co/quoteArt",
+          urls: [
+            {
+              url: "https://t.co/quoteArt",
+              expanded_url: "https://x.com/i/article/77002",
+              display_url: "x.com/i/article/77002",
+            },
+          ],
+        }),
+        article_results: {
+          result: {
+            articleEntity: {
+              rest_id: "77002",
+              title: "Quoted Deep Dive",
+              preview_text: "A concise preview of the quoted article.",
+              cover_media: {
+                media_info: {
+                  __typename: "ApiImage",
+                  original_img_url: "https://pbs.twimg.com/media/quoted-cover.jpg",
+                  original_img_width: 1200,
+                  original_img_height: 630,
+                },
+              },
+            },
+          },
+        },
+      }
+
+      const mainArticleTweet = {
+        ...makeTweet({
+          id: "88001",
+          user: alice,
+          fullText: "https://t.co/artMain",
+          urls: [
+            {
+              url: "https://t.co/artMain",
+              expanded_url: "https://x.com/i/article/77001",
+              display_url: "x.com/i/article/77001",
+            },
+          ],
+          quotedTweet: quotedArticleTweet,
+        }),
+        article: {
+          article_results: {
+            result: {
+              rest_id: "77001",
+              title: "Building Local-First Readers in 2026",
+              preview_text: "Why local SQLite beats cloud sync for personal reading.",
+              metadata: { first_published_at_secs: 1766000000 },
+              cover_media_results: {
+                result: {
+                  media_info: {
+                    __typename: "ApiImage",
+                    original_img_url: "https://pbs.twimg.com/media/main-cover.jpg",
+                    alt_text: "Cover banner",
+                    original_img_width: 1600,
+                    original_img_height: 900,
+                  },
+                },
+              },
+            },
+          },
+        },
+      }
+
+      const normalized = normalizeTweetResult(mainArticleTweet)!
+      expect(normalized.text).toBe("")
+      expect(normalized.links).toEqual([])
+      expect(normalized.article).toMatchObject({
+        id: "77001",
+        url: "https://x.com/i/article/77001",
+        title: "Building Local-First Readers in 2026",
+        previewText: "Why local SQLite beats cloud sync for personal reading.",
+        hasFullContent: false,
+        publishedAt: 1766000000 * 1000,
+      })
+      // Cover attached to media for list thumbnails / iOS
+      expect(normalized.media).toEqual([
+        {
+          type: "photo",
+          url: "https://pbs.twimg.com/media/main-cover.jpg",
+          width: 1600,
+          height: 900,
+          mediaKind: "photo",
+          altText: "Cover banner",
+        },
+      ])
+
+      const entry = buildThreadEntry([normalized])
+      expect(entry.title).toBe("Building Local-First Readers in 2026")
+      expect(entry.description).toBe("Why local SQLite beats cloud sync for personal reading.")
+      expect(entry.contentHtml).toContain(
+        '<article class="x-tweet x-article-tweet" data-x-tweet-id="88001" data-x-author-handle="alice_dev" data-x-article-id="77001">',
+      )
+      expect(entry.contentHtml).toContain(
+        '<section class="x-article" data-x-article-id="77001" data-x-article-state="preview">',
+      )
+      expect(entry.contentHtml).toContain("在 X 查看完整文章")
+      // Cover renders inside x-article-cover, NOT duplicated in x-tweet-media
+      expect(entry.contentHtml).toContain('<figure class="x-article-cover">')
+      expect(entry.contentHtml).not.toContain('<figure class="x-tweet-media">')
+      expect(entry.contentHtml).not.toContain("https://t.co/artMain")
+      // Quoted article renders compact preview card
+      expect(entry.contentHtml).toContain('<div class="x-quote-article" data-x-article-id="77002">')
+      expect(entry.contentHtml).toContain("Quoted Deep Dive")
+      expect(entry.contentHtml).toContain("A concise preview of the quoted article.")
+      expect(entry.media).toEqual([
+        {
+          url: "https://pbs.twimg.com/media/main-cover.jpg",
+          type: "photo",
+          width: 1600,
+          height: 900,
+        },
+      ])
+    })
+
+    it("parses ArticleByTweetId responses (including TweetWithVisibilityResults & plain_text fallback) and hydrates stub entries preserving commentary", () => {
+      const payload = {
+        data: {
+          tweet_result_by_rest_id: {
+            result: {
+              __typename: "TweetWithVisibilityResults",
+              tweet: {
+                __typename: "Tweet",
+                rest_id: "99001",
+                core: { user_results: { result: alice } },
+                article: {
+                  article_results: {
+                    result: {
+                      rest_id: "55001",
+                      title: "Plain Text Fallback Article",
+                      plain_text: "First paragraph.\n\nSecond paragraph with <tags>.",
+                      cover_media_results: {
+                        result: {
+                          media_info: {
+                            __typename: "ApiImage",
+                            original_img_url: "https://pbs.twimg.com/media/fallback-cover.jpg",
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      }
+
+      const detail = parseArticleByTweetIdResponse(payload, "99001")
+      expect(detail).not.toBeNull()
+      expect(detail!.tweetId).toBe("99001")
+      expect(detail!.article.hasFullContent).toBe(true)
+      expect(detail!.article.contentHtml).toBe(
+        "<p>First paragraph.</p><p>Second paragraph with &lt;tags&gt;.</p>",
+      )
+
+      expect(extractArticleFromTweet({ rest_id: "1" })).toBeNull()
+      expect(
+        parseArticleByTweetIdResponse({
+          data: { tweet_result_by_rest_id: { result: { __typename: "Tweet", rest_id: "1" } } },
+        }),
+      ).toBeNull()
+
+      expect(detectXArticleLinkInText("Read https://x.com/i/article/55001 now")).toEqual({
+        url: "https://x.com/i/article/55001",
+        articleId: "55001",
+      })
+      expect(
+        detectXArticleLinkInText(
+          '<p><a href="https://twitter.com/alice/article/55002?s=20">link</a></p>',
+        ),
+      ).toEqual({
+        url: "https://twitter.com/alice/article/55002?s=20",
+        articleId: "55002",
+      })
+
+      // Apply hydrated article to a bare-link timeline tweet
+      const stubTweet = normalizeTweetResult(
+        makeTweet({
+          id: "99001",
+          user: alice,
+          fullText: "Read this: https://t.co/stubArt",
+          urls: [
+            {
+              url: "https://t.co/stubArt",
+              expanded_url: "https://x.com/i/article/55001",
+              display_url: "x.com/i/article/55001",
+            },
+          ],
+        }),
+      )!
+      const upgraded = applyHydratedArticleToTweet(stubTweet, detail!.article)
+      expect(upgraded.text).toBe("Read this:")
+      expect(upgraded.links).toEqual([])
+      expect(upgraded.article?.hasFullContent).toBe(true)
+      expect(upgraded.media).toHaveLength(1)
+      expect(buildThreadEntry([upgraded]).title).toBe("Plain Text Fallback Article")
+
+      // Hydrating existing SQLite HTML preserves real commentary, strips bare /i/article/ link
+      const withCommentary = renderHydratedEntryArticleHtml({
+        tweetId: "99001",
+        article: detail!.article,
+        authorHandle: "alice_dev",
+        existingContent:
+          '<article class="x-tweet" data-x-tweet-id="99001" data-x-author-handle="alice_dev"><div class="x-tweet-body"><p>Worth reading: <a href="https://x.com/i/article/55001">x.com/i/article/55001</a></p></div></article>',
+      })
+      expect(withCommentary).toContain('<div class="x-tweet-body"><p>Worth reading:</p></div>')
+      expect(withCommentary).toContain('data-x-article-state="full"')
+      expect(withCommentary).not.toContain('href="https://x.com/i/article/55001"')
+
+      const bareOnly = renderHydratedEntryArticleHtml({
+        tweetId: "99001",
+        article: detail!.article,
+        authorHandle: "alice_dev",
+        existingContent:
+          '<article class="x-tweet" data-x-tweet-id="99001" data-x-author-handle="alice_dev"><div class="x-tweet-body"><p><a href="https://x.com/i/article/55001">x.com/i/article/55001</a></p></div></article>',
+      })
+      expect(bareOnly).not.toContain("x-tweet-body")
+      expect(bareOnly).toContain(
+        '<section class="x-article" data-x-article-id="55001" data-x-article-state="full">',
+      )
+    })
   })
 })

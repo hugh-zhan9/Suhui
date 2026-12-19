@@ -12,11 +12,21 @@ import { DBManager } from "~/manager/db"
 
 import type { XClient } from "./client"
 import { createXClient, xClient } from "./client"
+import {
+  applyHydratedArticleToTweet,
+  buildArticleDescription,
+  detectXArticleLinkInText,
+  mergeSelfThreads,
+  renderHydratedEntryArticleHtml,
+} from "./parser"
 import type { XSessionStore } from "./session"
 import { xSessionStore } from "./session"
 import type {
   XAccountStatus,
+  XArticleData,
+  XArticleHydrateResult,
   XListSummary,
+  XNormalizedTweet,
   XPollTrigger,
   XSourceDescriptor,
   XThreadEntry,
@@ -26,6 +36,7 @@ import type {
   XUserProfile,
 } from "./types"
 import {
+  toEntryMediaModel,
   XAuthExpiredError,
   XClientError,
   XNotConnectedError,
@@ -46,6 +57,11 @@ export const X_REPLIES_CACHE_TTL_MS = 5 * 60 * 1000
 
 /** Minimum cooldown between manual single-account unfollow actions. */
 export const X_MIN_UNFOLLOW_INTERVAL_MS = 3_000
+
+/** Maximum X Articles auto-hydrated per timeline sync to keep request volume bounded. */
+export const MAX_AUTO_HYDRATE_ARTICLES_PER_SYNC = 5
+
+const AUTO_HYDRATE_ARTICLES_CONCURRENCY = 2
 
 const X_TWEET_GUID_PATTERN = /^x:tweet:(\d{1,32})$/i
 
@@ -122,18 +138,32 @@ export type XFetchEntryRepliesOptions = {
   cacheTtlMs?: number
 }
 
+export type XFetchEntryArticleOptions = {
+  forceRefresh?: boolean
+}
+
 export type XApplicationServiceDeps = {
   client?: XClient
   sessionStore?: XSessionStore
   now?: () => number
   repliesCacheTtlMs?: number
   minUnfollowIntervalMs?: number
-  entryService?: Pick<typeof EntryService, "getEntryMany">
+  entryService?: Pick<typeof EntryService, "getEntryMany" | "patch">
   replyService?: Pick<
     typeof XReplyService,
     "getByEntryId" | "getLatestFetchedAt" | "replaceForEntry"
   >
   runTrackedOperation?: <T>(task: () => Promise<T>) => Promise<T>
+}
+
+function tweetNeedsArticleHydration(tweet: XNormalizedTweet): boolean {
+  if (tweet.article) {
+    return !tweet.article.hasFullContent
+  }
+  if (tweet.links.some((link) => detectXArticleLinkInText(link.expandedUrl) !== null)) {
+    return true
+  }
+  return detectXArticleLinkInText(tweet.text) !== null
 }
 
 function toSafeAccountStatus(raw: XAccountStatus): XServiceAccountStatus {
@@ -306,7 +336,7 @@ export class XApplicationService {
   private readonly minUnfollowIntervalMs: number
   private lastUnfollowAt: number | null = null
   private unfollowInFlight = false
-  private readonly entryService: Pick<typeof EntryService, "getEntryMany">
+  private readonly entryService: Pick<typeof EntryService, "getEntryMany" | "patch">
   private readonly replyService: Pick<
     typeof XReplyService,
     "getByEntryId" | "getLatestFetchedAt" | "replaceForEntry"
@@ -453,6 +483,60 @@ export class XApplicationService {
     return this.fetchSourceEntries(canonicalUrl, options)
   }
 
+  private async hydrateTimelineArticlesFailSoft(
+    rawTweets: XNormalizedTweet[],
+  ): Promise<XNormalizedTweet[] | null> {
+    if (rawTweets.length === 0 || typeof this.client.fetchArticleByTweetId !== "function") {
+      return null
+    }
+
+    const candidates: XNormalizedTweet[] = []
+    const seenTweetIds = new Set<string>()
+    for (const tweet of rawTweets) {
+      if (seenTweetIds.has(tweet.id)) continue
+      if (!tweetNeedsArticleHydration(tweet)) continue
+      seenTweetIds.add(tweet.id)
+      candidates.push(tweet)
+      if (candidates.length >= MAX_AUTO_HYDRATE_ARTICLES_PER_SYNC) break
+    }
+    if (candidates.length === 0) return null
+
+    const hydratedByTweetId = new Map<string, XArticleData>()
+    let cursor = 0
+    let stopHydrating = false
+    const workerCount = Math.min(AUTO_HYDRATE_ARTICLES_CONCURRENCY, candidates.length)
+
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (!stopHydrating && cursor < candidates.length) {
+          const candidate = candidates[cursor++]!
+          try {
+            const detail = await this.client.fetchArticleByTweetId(candidate.id)
+            if (detail?.article) {
+              hydratedByTweetId.set(candidate.id, detail.article)
+            }
+          } catch (error) {
+            if (
+              error instanceof XRateLimitedError ||
+              error instanceof XAuthExpiredError ||
+              error instanceof XVerificationRequiredError
+            ) {
+              stopHydrating = true
+            }
+            // Strictly fail-soft: keep preview card so timeline sync never fails.
+          }
+        }
+      }),
+    )
+
+    if (hydratedByTweetId.size === 0) return null
+
+    return rawTweets.map((tweet) => {
+      const hydrated = hydratedByTweetId.get(tweet.id)
+      return hydrated ? applyHydratedArticleToTweet(tweet, hydrated) : tweet
+    })
+  }
+
   private async fetchDescriptorEntries(
     descriptor: XSourceDescriptor,
     options: XFetchSourceEntriesOptions,
@@ -465,19 +549,22 @@ export class XApplicationService {
       cursor: options.cursor,
     })
 
+    const hydratedRawTweets = await this.hydrateTimelineArticlesFailSoft(page.rawTweets)
+    const threadEntries = hydratedRawTweets ? mergeSelfThreads(hydratedRawTweets) : page.entries
+
     const feedId = options.feedId ?? descriptor.canonicalUrl
     const insertedAt = page.fetchedAt || this.now()
     const seenGuids = new Set<string>()
     const entries: XMappedFeedEntry[] = []
 
-    for (const thread of page.entries) {
+    for (const thread of threadEntries) {
       const mapped = mapThreadEntryToEntry(thread, { feedId, insertedAt })
       if (seenGuids.has(mapped.guid)) continue
       seenGuids.add(mapped.guid)
       entries.push(mapped)
     }
 
-    const feed = buildXFeedMetadata(descriptor, page.entries, this.getAccountStatus(), userProfile)
+    const feed = buildXFeedMetadata(descriptor, threadEntries, this.getAccountStatus(), userProfile)
 
     return {
       descriptor,
@@ -486,6 +573,92 @@ export class XApplicationService {
       cursors: page.cursors,
       filteredPromotedCount: page.filteredPromotedCount,
       fetchedAt: page.fetchedAt,
+    }
+  }
+
+  async fetchEntryArticle(
+    entryId: string,
+    options: XFetchEntryArticleOptions = {},
+  ): Promise<XArticleHydrateResult> {
+    const normalizedEntryId = entryId.trim()
+    if (!normalizedEntryId) {
+      throw new Error("entryId is required")
+    }
+
+    const [entry] = await this.entryService.getEntryMany([normalizedEntryId])
+    if (!entry) {
+      throw new Error(`Entry not found: ${normalizedEntryId}`)
+    }
+
+    const tweetId = extractTweetIdFromEntry(entry)
+    if (!tweetId) {
+      throw new XClientError(
+        "X_INVALID_SOURCE",
+        `条目 ${normalizedEntryId} 不是有效的 X 推文，无法加载长文`,
+      )
+    }
+
+    const existingContent = entry.content ?? ""
+    if (!options.forceRefresh && /data-x-article-state=(["'])full\1/i.test(existingContent)) {
+      const idMatch = /data-x-article-id=(["'])([^"']+)\1/i.exec(existingContent)
+      return {
+        entryId: normalizedEntryId,
+        articleId: idMatch?.[2] ?? null,
+        articleState: "full",
+        title: entry.title ?? "",
+        description: entry.description ?? null,
+        content: existingContent,
+        media: Array.isArray(entry.media) ? entry.media : null,
+      }
+    }
+
+    const detail = await this.client.fetchArticleByTweetId(tweetId)
+    if (!detail?.article) {
+      throw new XClientError("X_ARTICLE_NOT_FOUND", "未找到该推文对应的 X 长文内容")
+    }
+
+    const { article } = detail
+    const parsedEntryUrl = parseXTweetUrl(entry.url)
+    const authorHandle =
+      detail.author?.handle || detail.tweet?.author.handle || parsedEntryUrl?.handle || null
+    const title =
+      article.title.trim() ||
+      entry.title?.trim() ||
+      detail.tweet?.text.split("\n")[0]?.trim() ||
+      `@${authorHandle || "x"}`
+    const description =
+      buildArticleDescription(article, entry.description ?? "") || entry.description || null
+    const content = renderHydratedEntryArticleHtml({
+      tweetId,
+      article,
+      authorHandle,
+      fallbackUrl: entry.url,
+      existingContent,
+      hydratedTweet: detail.tweet,
+    })
+
+    const existingMedia = Array.isArray(entry.media) && entry.media.length > 0 ? entry.media : null
+    const media: MediaModel[] | null =
+      existingMedia ?? (article.coverImage ? [toEntryMediaModel(article.coverImage)] : null)
+
+    await this.runTrackedOperation(() =>
+      this.entryService.patch({
+        id: normalizedEntryId,
+        title,
+        description,
+        content,
+        media,
+      }),
+    )
+
+    return {
+      entryId: normalizedEntryId,
+      articleId: article.id || null,
+      articleState: article.hasFullContent ? "full" : "preview",
+      title,
+      description,
+      content,
+      media,
     }
   }
 

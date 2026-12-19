@@ -5,6 +5,7 @@ import { IpcMethod, IpcService } from "electron-ipc-decorator"
 
 import { xClient } from "~/application/x/client"
 import type {
+  XFetchEntryArticleOptions,
   XFetchEntryRepliesOptions,
   XFetchSourceEntriesOptions,
   XPreviewSourceResult,
@@ -13,7 +14,12 @@ import type {
 } from "~/application/x/service"
 import { xApplicationService } from "~/application/x/service"
 import { xSessionStore } from "~/application/x/session"
-import type { XListSummary, XUnfollowResult, XUnfollowUserInput } from "~/application/x/types"
+import type {
+  XArticleHydrateResult,
+  XListSummary,
+  XUnfollowResult,
+  XUnfollowUserInput,
+} from "~/application/x/types"
 import { DBManager } from "~/manager/db"
 import { openXLoginWindow } from "~/window/x-login"
 
@@ -111,6 +117,16 @@ export class XIpcService extends IpcService {
   ): Promise<SharedXReplyItem[]> {
     await DBManager.waitUntilUsable()
     return xApplicationService.fetchEntryReplies(entryId, options)
+  }
+
+  @IpcMethod()
+  async fetchEntryArticle(
+    _context: IpcContext,
+    entryId: string,
+    options?: XFetchEntryArticleOptions,
+  ): Promise<XArticleHydrateResult> {
+    await DBManager.waitUntilUsable()
+    return xApplicationService.fetchEntryArticle(entryId, options)
   }
 
   @IpcMethod()

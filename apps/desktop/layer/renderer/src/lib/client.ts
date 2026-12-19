@@ -28,6 +28,8 @@ import type {
   RuntimeVocabListPageResult,
   RuntimeVocabLookupResult,
   RuntimeXAccountStatus,
+  RuntimeXArticleHydrateResult,
+  RuntimeXFetchEntryArticleOptions,
   RuntimeXFetchEntryRepliesOptions,
   RuntimeXFetchSourceEntriesOptions,
   RuntimeXListSummary,
@@ -135,6 +137,10 @@ export type XIpc = {
     entryId: string,
     options?: RuntimeXFetchEntryRepliesOptions,
   ) => Promise<XReplyItem[]>
+  fetchEntryArticle: (
+    entryId: string,
+    options?: RuntimeXFetchEntryArticleOptions,
+  ) => Promise<RuntimeXArticleHydrateResult>
   unfollowUser: (input: RuntimeXUnfollowUserInput) => Promise<RuntimeXUnfollowResult>
 }
 

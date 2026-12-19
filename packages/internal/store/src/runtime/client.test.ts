@@ -258,6 +258,17 @@ describe("runtimeClient", () => {
         return { status: "authenticated", account: { connected: true, state: "connected" } }
       }
       if (channel === "x.fetchEntryReplies") return [{ id: "r1" }]
+      if (channel === "x.fetchEntryArticle") {
+        return {
+          entryId: "e1",
+          articleId: "art1",
+          articleState: "full",
+          title: "Article Title",
+          description: "Excerpt",
+          content: '<article class="x-tweet x-article-tweet"></article>',
+          media: null,
+        }
+      }
       if (channel === "x.unfollowUser") {
         return {
           ok: true,
@@ -280,6 +291,13 @@ describe("runtimeClient", () => {
     await runtimeClient.x.getAccountStatus()
     await runtimeClient.x.openLoginWindow({ clearExistingCookies: true })
     await runtimeClient.x.fetchEntryReplies("e1", { forceRefresh: true })
+    await expect(
+      runtimeClient.x.fetchEntryArticle("e1", { forceRefresh: true }),
+    ).resolves.toMatchObject({
+      entryId: "e1",
+      articleId: "art1",
+      articleState: "full",
+    })
     await expect(runtimeClient.x.unfollowUser({ screenName: "karpathy" })).resolves.toEqual({
       ok: true,
       userId: "44196397",
@@ -295,6 +313,7 @@ describe("runtimeClient", () => {
     expect(invoke).toHaveBeenCalledWith("x.getAccountStatus")
     expect(invoke).toHaveBeenCalledWith("x.openLoginWindow", { clearExistingCookies: true })
     expect(invoke).toHaveBeenCalledWith("x.fetchEntryReplies", "e1", { forceRefresh: true })
+    expect(invoke).toHaveBeenCalledWith("x.fetchEntryArticle", "e1", { forceRefresh: true })
     expect(invoke).toHaveBeenCalledWith("x.unfollowUser", { screenName: "karpathy" })
   })
 
@@ -332,6 +351,19 @@ describe("runtimeClient", () => {
       }
       if (url === "/api/x/entries/e-1/replies" && init?.method === "POST") {
         return jsonResponse({ data: [{ id: "r1" }] })
+      }
+      if (url === "/api/x/entries/e-1/article" && init?.method === "POST") {
+        return jsonResponse({
+          data: {
+            entryId: "e-1",
+            articleId: "art-1",
+            articleState: "full",
+            title: "Remote X Article",
+            description: "Excerpt",
+            content: '<article class="x-tweet x-article-tweet"></article>',
+            media: null,
+          },
+        })
       }
       if (url === "/api/x/unfollow" && init?.method === "POST") {
         return jsonResponse({
@@ -377,6 +409,14 @@ describe("runtimeClient", () => {
     await expect(runtimeClient.x.openLoginWindow()).rejects.toThrow("only available on Desktop")
     await runtimeClient.x.getAccountStatus()
     await runtimeClient.x.fetchEntryReplies("e-1", { forceRefresh: true })
+    await expect(
+      runtimeClient.x.fetchEntryArticle("e-1", { forceRefresh: true }),
+    ).resolves.toMatchObject({
+      entryId: "e-1",
+      articleId: "art-1",
+      articleState: "full",
+      title: "Remote X Article",
+    })
     await expect(runtimeClient.x.unfollowUser({ screenName: "karpathy" })).resolves.toEqual({
       ok: true,
       userId: "44196397",
@@ -398,6 +438,13 @@ describe("runtimeClient", () => {
       expect.objectContaining({
         method: "POST",
         body: JSON.stringify({ force: true, forceRefresh: true }),
+      }),
+    )
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/x/entries/e-1/article",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ forceRefresh: true }),
       }),
     )
     expect(fetchMock).toHaveBeenCalledWith(

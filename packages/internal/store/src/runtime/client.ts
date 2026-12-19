@@ -30,6 +30,8 @@ import type {
   RuntimeVocabListPageResult,
   RuntimeVocabLookupResult,
   RuntimeXAccountStatus,
+  RuntimeXArticleHydrateResult,
+  RuntimeXFetchEntryArticleOptions,
   RuntimeXFetchEntryRepliesOptions,
   RuntimeXFetchSourceEntriesOptions,
   RuntimeXListSummary,
@@ -1510,6 +1512,31 @@ export const runtimeClient = {
         return data ?? []
       }
       return (await requireIpc().invoke("x.fetchEntryReplies", entryId, options)) as XReplyItem[]
+    },
+
+    async fetchEntryArticle(
+      entryId: string,
+      options?: RuntimeXFetchEntryArticleOptions,
+    ): Promise<RuntimeXArticleHydrateResult> {
+      if (getRuntimeEnv().isRemote) {
+        const body: Record<string, unknown> = {}
+        if (options?.forceRefresh !== undefined) {
+          body.forceRefresh = options.forceRefresh
+        }
+        const { data } = await apiJsonRequest<{ data: RuntimeXArticleHydrateResult }>(
+          `/api/x/entries/${encodeURIComponent(entryId)}/article`,
+          {
+            method: "POST",
+            ...(Object.keys(body).length > 0 ? { body: JSON.stringify(body) } : {}),
+          },
+        )
+        return data
+      }
+      return (await requireIpc().invoke(
+        "x.fetchEntryArticle",
+        entryId,
+        options,
+      )) as RuntimeXArticleHydrateResult
     },
 
     async unfollowUser(input: RuntimeXUnfollowUserInput): Promise<RuntimeXUnfollowResult> {

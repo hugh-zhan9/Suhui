@@ -152,6 +152,38 @@ export type XEngagementMetrics = {
   viewCount?: number
 }
 
+export type XArticleData = {
+  id: string
+  url: string
+  title: string
+  previewText: string
+  plainText: string
+  contentHtml: string
+  hasFullContent: boolean
+  coverImage: XMediaItem | null
+  media: XMediaItem[]
+  publishedAt: number
+}
+
+export type XArticleState = "full" | "preview"
+
+export type XArticleTweetDetail = {
+  tweetId: string
+  article: XArticleData
+  author: XUserProfile | null
+  tweet: XNormalizedTweet | null
+}
+
+export type XArticleHydrateResult = {
+  entryId: string
+  articleId: string | null
+  articleState: XArticleState
+  title: string
+  description: string | null
+  content: string
+  media: XEntryMediaModel[] | null
+}
+
 export type XQuotedTweet = {
   id: string
   url: string
@@ -161,6 +193,7 @@ export type XQuotedTweet = {
   publishedAt: number
   media: XMediaItem[]
   card?: XLinkCard | null
+  article?: XArticleData | null
 }
 
 export type XNormalizedTweet = {
@@ -181,6 +214,7 @@ export type XNormalizedTweet = {
   hashtags: string[]
   mentions: string[]
   card: XLinkCard | null
+  article?: XArticleData | null
   quotedTweet: XQuotedTweet | null
   retweetedBy: XUserProfile | null
   retweetedTweetId: string | null
@@ -209,6 +243,7 @@ export type XThreadEntry = {
   retweetedBy: XUserProfile | null
   quotedTweet: XQuotedTweet | null
   card: XLinkCard | null
+  article?: XArticleData | null
   metrics: XEngagementMetrics
   parts: XNormalizedTweet[]
 }
@@ -275,6 +310,7 @@ export type XClientErrorCode =
   | "X_READ_ONLY_VIOLATION"
   | "X_POLL_THROTTLED"
   | "X_INVALID_SOURCE"
+  | "X_ARTICLE_NOT_FOUND"
   | "X_HTTP_ERROR"
   | "X_PARSE_ERROR"
 

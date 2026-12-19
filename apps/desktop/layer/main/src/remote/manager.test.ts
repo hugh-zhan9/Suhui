@@ -296,6 +296,7 @@ import {
 } from "~/application/vocab/ai-explain"
 import {
   XAuthExpiredError,
+  XClientError,
   XPollThrottledError,
   XRateLimitedError,
   XVerificationRequiredError,
@@ -3146,6 +3147,15 @@ describe("Phase 2B remote routes", () => {
     ])
     const getXCachedReplies = vi.fn().mockResolvedValue([sampleReply])
     const fetchXEntryReplies = vi.fn().mockResolvedValue([sampleReply])
+    const fetchXEntryArticle = vi.fn().mockResolvedValue({
+      entryId: "e-1",
+      articleId: "art-1",
+      articleState: "full" as const,
+      title: "Hydrated X Article",
+      description: "Excerpt",
+      content: '<article class="x-tweet x-article-tweet"></article>',
+      media: [{ url: "https://pbs.twimg.com/media/cover.jpg", type: "photo" as const }],
+    })
     const unfollowXUser = vi.fn().mockResolvedValue({
       ok: true,
       userId: "44196397",
@@ -3178,6 +3188,7 @@ describe("Phase 2B remote routes", () => {
       listXLists,
       getXCachedReplies,
       fetchXEntryReplies,
+      fetchXEntryArticle,
       unfollowXUser,
     })
 
@@ -3342,6 +3353,22 @@ describe("Phase 2B remote routes", () => {
     expect(fetchRepliesRes.status).toBe(200)
     expect(fetchXEntryReplies).toHaveBeenCalledWith("e-1", { forceRefresh: true })
 
+    const fetchArticleRes = await fetch(`${baseUrl}/api/x/entries/e-1/article`, {
+      method: "POST",
+      body: JSON.stringify({ forceRefresh: true }),
+    })
+    expect(fetchArticleRes.status).toBe(200)
+    expect(fetchArticleRes.headers.get("cache-control")).toBe("no-store")
+    expect(await fetchArticleRes.json()).toMatchObject({
+      data: {
+        entryId: "e-1",
+        articleId: "art-1",
+        articleState: "full",
+        title: "Hydrated X Article",
+      },
+    })
+    expect(fetchXEntryArticle).toHaveBeenCalledWith("e-1", { forceRefresh: true })
+
     const unfollowRes = await fetch(`${baseUrl}/api/x/unfollow`, {
       method: "POST",
       body: JSON.stringify({ screenName: "karpathy" }),
@@ -3398,6 +3425,7 @@ describe("Phase 2B remote routes", () => {
     const listXLists = vi.fn()
     const getXCachedReplies = vi.fn()
     const fetchXEntryReplies = vi.fn()
+    const fetchXEntryArticle = vi.fn()
     const unfollowXUser = vi.fn()
     const downloadDictionaryPack = vi.fn().mockResolvedValue({ lang: "en", installed: true })
     const removeDictionaryPack = vi.fn().mockReturnValue(true)
@@ -3411,6 +3439,7 @@ describe("Phase 2B remote routes", () => {
       listXLists,
       getXCachedReplies,
       fetchXEntryReplies,
+      fetchXEntryArticle,
       unfollowXUser,
       downloadDictionaryPack,
       removeDictionaryPack,
@@ -3430,6 +3459,7 @@ describe("Phase 2B remote routes", () => {
       ["GET", "/api/x/lists", undefined, "REMOTE_AUTH_REQUIRED_FOR_X"],
       ["GET", "/api/x/entries/e1/replies", undefined, "REMOTE_AUTH_REQUIRED_FOR_X"],
       ["POST", "/api/x/entries/e1/replies", { force: true }, "REMOTE_AUTH_REQUIRED_FOR_X"],
+      ["POST", "/api/x/entries/e1/article", { forceRefresh: true }, "REMOTE_AUTH_REQUIRED_FOR_X"],
       ["POST", "/api/x/unfollow", { screenName: "karpathy" }, "REMOTE_AUTH_REQUIRED_FOR_X"],
       [
         "POST",
@@ -3472,6 +3502,7 @@ describe("Phase 2B remote routes", () => {
     expect(listXLists).not.toHaveBeenCalled()
     expect(getXCachedReplies).not.toHaveBeenCalled()
     expect(fetchXEntryReplies).not.toHaveBeenCalled()
+    expect(fetchXEntryArticle).not.toHaveBeenCalled()
     expect(unfollowXUser).not.toHaveBeenCalled()
     expect(downloadDictionaryPack).not.toHaveBeenCalled()
     expect(removeDictionaryPack).not.toHaveBeenCalled()
@@ -3526,6 +3557,11 @@ describe("Phase 2B remote routes", () => {
           new XRateLimitedError("限流", { retryAfterMs: 60_000, resetAt: 1_700_000_000 }),
         ),
       fetchXEntryReplies: vi.fn().mockRejectedValue(new Error("Entry not found: missing-id")),
+      fetchXEntryArticle: vi
+        .fn()
+        .mockRejectedValueOnce(
+          new XClientError("X_ARTICLE_NOT_FOUND", "未找到该推文对应的 X 长文内容"),
+        ),
       unfollowXUser: vi
         .fn()
         .mockRejectedValueOnce(
@@ -3551,6 +3587,14 @@ describe("Phase 2B remote routes", () => {
       (await fetch(`${baseUrl}/api/x/session`, { method: "PUT", body: JSON.stringify({}) })).status,
     ).toBe(400)
     expect((await fetch(`${baseUrl}/api/x/entries/e1/replies?orderBy=bad`)).status).toBe(400)
+    expect(
+      (
+        await fetch(`${baseUrl}/api/x/entries/e1/article`, {
+          method: "POST",
+          body: JSON.stringify({ forceRefresh: "yes" }),
+        })
+      ).status,
+    ).toBe(400)
     expect(
       (await fetch(`${baseUrl}/api/x/unfollow`, { method: "POST", body: JSON.stringify({}) }))
         .status,
@@ -3612,6 +3656,14 @@ describe("Phase 2B remote routes", () => {
     })
     expect(missingEntry.status).toBe(404)
     expect(await missingEntry.json()).toMatchObject({ error: { code: "ENTRY_NOT_FOUND" } })
+
+    const missingArticle = await fetch(`${baseUrl}/api/x/entries/e-no-article/article`, {
+      method: "POST",
+    })
+    expect(missingArticle.status).toBe(404)
+    expect(await missingArticle.json()).toMatchObject({
+      error: { code: "X_ARTICLE_NOT_FOUND" },
+    })
 
     const throttledUnfollow = await fetch(`${baseUrl}/api/x/unfollow`, {
       method: "POST",

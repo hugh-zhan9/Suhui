@@ -509,7 +509,8 @@ describe("X read-only GraphQL client", () => {
       }
       if (url.endsWith("detail-query.js")) {
         return new Response(
-          `params:{id:\`LIVE_TWEET_DETAIL_1\`,metadata:{},name:\`TweetDetail\`,operationKind:\`query\`,text:null}`,
+          `params:{id:\`LIVE_TWEET_DETAIL_1\`,metadata:{},name:\`TweetDetail\`,operationKind:\`query\`,text:null}
+           params:{id:\`LIVE_ARTICLE_BY_TWEET_1\`,metadata:{},name:\`ArticleByTweetId\`,operationKind:\`query\`,text:null}`,
         )
       }
       if (url.includes("/LIVE_BOOKMARKS_1/BookmarkTimeline")) {
@@ -541,6 +542,7 @@ describe("X read-only GraphQL client", () => {
       ListLatestTweetsTimeline: "LIVE_LIST_TL_1",
       ListsManagementPageTimeline: "LIVE_LISTS_MGMT_1",
       TweetDetail: "LIVE_TWEET_DETAIL_1",
+      ArticleByTweetId: "LIVE_ARTICLE_BY_TWEET_1",
     })
     // Must never download startup-vendor-*.js.
     expect(fetchMock.mock.calls.some(([u]) => u.includes("startup-vendor"))).toBe(false)
@@ -1041,6 +1043,121 @@ describe("X read-only GraphQL client", () => {
       expect(err.statusCode).toBe(404)
       expect(err.message).not.toContain("secret_auth_token_value")
       expect(err.message).not.toContain("secret_ct0_token_value")
+    })
+  })
+
+  describe("read-only ArticleByTweetId", () => {
+    it("fetches full X Article via read-only GET without features or providedVariables and discovers rotated queryId on 404", async () => {
+      expect(ALLOWED_READ_ONLY_OPERATIONS).toContain("ArticleByTweetId")
+      expect(isReadOnlyXOperation("ArticleByTweetId")).toBe(true)
+
+      const calls: Array<{ url: string; method?: string }> = []
+      const fetchMock = vi.fn<XFetch>(async (url, init) => {
+        calls.push({ url, method: init.method })
+        if (url.includes("/cdlQRFp3jA0rkHZOQqZM7Q/ArticleByTweetId")) {
+          const parsed = new URL(url)
+          expect(parsed.searchParams.has("features")).toBe(false)
+          expect(parsed.searchParams.has("fieldToggles")).toBe(false)
+          expect(JSON.parse(parsed.searchParams.get("variables") ?? "{}")).toEqual({
+            restId: "190000000001",
+          })
+          return jsonResponse({
+            data: {
+              tweet_result_by_rest_id: {
+                result: {
+                  __typename: "Tweet",
+                  rest_id: "190000000001",
+                  core: {
+                    user_results: {
+                      result: {
+                        __typename: "User",
+                        rest_id: "u_art",
+                        core: { screen_name: "writer", name: "Article Writer" },
+                      },
+                    },
+                  },
+                  article: {
+                    article_results: {
+                      result: {
+                        rest_id: "art_99",
+                        title: "Read-Only X Article",
+                        preview_text: "Preview text",
+                        content_state: {
+                          blocks: [{ key: "b1", text: "Full article body", type: "unstyled" }],
+                          entity_map: [],
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          })
+        }
+        return new Response("Not Found", { status: 404 })
+      })
+
+      const { client } = setupConnectedClient(fetchMock)
+      const detail = await client.fetchArticleByTweetId("https://x.com/writer/status/190000000001")
+      expect(calls).toHaveLength(1)
+      expect(calls[0]!.method).toBe("GET")
+      expect(detail).not.toBeNull()
+      expect(detail!.tweetId).toBe("190000000001")
+      expect(detail!.article).toMatchObject({
+        id: "art_99",
+        title: "Read-Only X Article",
+        hasFullContent: true,
+        contentHtml: "<p>Full article body</p>",
+      })
+
+      // Invalid tweet ID rejects with zero extra network calls.
+      await expect(client.fetchArticleByTweetId("not-a-tweet")).rejects.toThrow(XClientError)
+      expect(calls).toHaveLength(1)
+    })
+
+    it("returns null when tweet has no article and auto-discovers ArticleByTweetId on 404", async () => {
+      const fetchMock = vi.fn<XFetch>(async (url) => {
+        if (url === "https://x.com/") {
+          return new Response(
+            `<link rel="modulepreload" href="https://abs.twimg.com/x-web/x-web/entry-client-abc.js" />`,
+          )
+        }
+        if (url.endsWith("entry-client-abc.js")) {
+          return new Response(`import "./assets/startup-dynamic-xyz.js";`)
+        }
+        if (url.endsWith("startup-dynamic-xyz.js")) {
+          return new Response(
+            `function rArt(){a=()=>W(()=>import(\`./article-chunk.js\`));b=g(\`/$username/article/$id/\`)({})})))()}`,
+          )
+        }
+        if (url.endsWith("article-chunk.js")) {
+          return new Response(
+            `params:{id:\`ROTATED_ARTICLE_QID_9\`,metadata:{},name:\`ArticleByTweetId\`,operationKind:\`query\`,text:null}`,
+          )
+        }
+        if (url.includes("/ROTATED_ARTICLE_QID_9/ArticleByTweetId")) {
+          return jsonResponse({
+            data: {
+              tweet_result_by_rest_id: {
+                result: {
+                  __typename: "Tweet",
+                  rest_id: "190000000002",
+                  legacy: { full_text: "plain" },
+                },
+              },
+            },
+          })
+        }
+        return new Response("Not Found", { status: 404 })
+      })
+
+      const { client } = setupConnectedClient(fetchMock, {
+        queryIds: { ArticleByTweetId: "STALE_ARTICLE_QID" },
+      })
+
+      const result = await client.fetchArticleByTweetId("190000000002")
+      expect(result).toBeNull()
+      expect(client.getQueryId("ArticleByTweetId")).toBe("ROTATED_ARTICLE_QID_9")
     })
   })
 })

@@ -224,6 +224,29 @@ export interface RuntimeXFetchEntryRepliesOptions {
   cacheTtlMs?: number
 }
 
+export interface RuntimeXFetchEntryArticleOptions {
+  forceRefresh?: boolean
+}
+
+export interface RuntimeXArticleMediaModel {
+  url: string
+  type: "photo" | "video"
+  preview_image_url?: string
+  width?: number
+  height?: number
+  blurhash?: string
+}
+
+export interface RuntimeXArticleHydrateResult {
+  entryId: string
+  articleId: string | null
+  articleState: "full" | "preview"
+  title: string
+  description: string | null
+  content: string
+  media: RuntimeXArticleMediaModel[] | null
+}
+
 export interface RuntimeXUnfollowUserInput {
   userId?: string
   screenName?: string
