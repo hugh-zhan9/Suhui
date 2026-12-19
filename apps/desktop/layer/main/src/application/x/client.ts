@@ -567,7 +567,7 @@ export class XClient {
       CHALLENGE_URL_PATTERN.test(responseUrl) ||
       xErrorCodes.some((code) => VERIFICATION_X_CODES.has(code)) ||
       CHALLENGE_BODY_PATTERN.test(xErrorSummary) ||
-      (status >= 400 && CHALLENGE_BODY_PATTERN.test(bodyText))
+      ((status >= 400 || parsedBody === null) && CHALLENGE_BODY_PATTERN.test(bodyText))
 
     if (isChallenge) {
       const msg = "X 账号触发安全验证或风控拦截，已暂停自动刷新，请前往 X 官网完成验证后重新登录"
@@ -617,6 +617,17 @@ export class XClient {
       statusCode: status,
       xErrorCodes,
     })
+  }
+
+  private isNonJsonChallengeOrLogin(response: Response, bodyText: string): boolean {
+    const cfMitigated = response.headers.get("cf-mitigated")?.toLowerCase() ?? ""
+    const responseUrl = response.url ?? ""
+    return (
+      cfMitigated.includes("challenge") ||
+      CHALLENGE_URL_PATTERN.test(responseUrl) ||
+      LOGIN_URL_PATTERN.test(responseUrl) ||
+      CHALLENGE_BODY_PATTERN.test(bodyText)
+    )
   }
 
   /**
@@ -739,7 +750,7 @@ export class XClient {
     }
 
     if (parsedBody === null) {
-      if (CHALLENGE_BODY_PATTERN.test(bodyText) || LOGIN_URL_PATTERN.test(response.url ?? "")) {
+      if (this.isNonJsonChallengeOrLogin(response, bodyText)) {
         this.classifyAndPauseOnErrorResponse(response, bodyText, null, credentials)
       }
       throw new XClientError("X_PARSE_ERROR", "X 返回了非 JSON 响应")
@@ -930,6 +941,13 @@ export class XClient {
 
     if (!response.ok) {
       this.classifyAndPauseOnErrorResponse(response, bodyText, parsedBody, credentials)
+    }
+
+    if (parsedBody === null) {
+      if (this.isNonJsonChallengeOrLogin(response, bodyText)) {
+        this.classifyAndPauseOnErrorResponse(response, bodyText, null, credentials)
+      }
+      throw new XClientError("X_PARSE_ERROR", "X 返回了非 JSON 响应")
     }
 
     const screenName =

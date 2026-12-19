@@ -379,6 +379,40 @@ describe("X read-only GraphQL client", () => {
     )
     await expect(client.fetchBookmarks()).rejects.toThrow(XVerificationRequiredError)
     expect(sessionStore.getStatus().status).toBe("verification_required")
+
+    // HTTP 200 HTML challenge page (no cf-mitigated header or challenge URL) must also classify & pause.
+    sessionStore.saveSession({ authToken: "new_tok_2", ct0: "new_ct0_2" })
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        "<html><head><title>Just a moment...</title></head><body>cf-challenge</body></html>",
+        {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        },
+      ),
+    )
+    await expect(client.fetchFollowingTimeline()).rejects.toThrow(XVerificationRequiredError)
+    expect(sessionStore.getStatus().status).toBe("verification_required")
+    const callsAfter200TimelineChallenge = fetchMock.mock.calls.length
+    await expect(client.fetchBookmarks()).rejects.toThrow(XVerificationRequiredError)
+    expect(fetchMock).toHaveBeenCalledTimes(callsAfter200TimelineChallenge)
+
+    // HTTP 200 HTML challenge page on fetchCurrentUserProfile must also classify & pause.
+    sessionStore.saveSession({ authToken: "new_tok_3", ct0: "new_ct0_3" })
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        "<html><head><title>Just a moment...</title></head><body>Checking browser</body></html>",
+        {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        },
+      ),
+    )
+    await expect(client.fetchCurrentUserProfile()).rejects.toThrow(XVerificationRequiredError)
+    expect(sessionStore.getStatus().status).toBe("verification_required")
+    const callsAfterProfileChallenge = fetchMock.mock.calls.length
+    await expect(client.fetchCurrentUserProfile()).rejects.toThrow(XVerificationRequiredError)
+    expect(fetchMock).toHaveBeenCalledTimes(callsAfterProfileChallenge)
   })
 
   it("classifies HTTP 429 into XRateLimitedError with retry-after metadata and pauses until reset", async () => {
