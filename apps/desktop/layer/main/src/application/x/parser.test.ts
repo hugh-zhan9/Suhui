@@ -1149,4 +1149,213 @@ describe("X GraphQL response parser", () => {
       likeCount: 15,
     })
   })
+
+  it("handles unaliased TimelineTimelineItem.content (tweets, promoted filtering, cursors, TimelineAddToModule, and lists) and entity-shifted media_entities2 indices", () => {
+    const rawEntityText = "R&amp;D &lt;v2&gt; photo https://t.co/entity123"
+    const tcoStart = rawEntityText.indexOf("https://t.co/entity123")
+    const tcoEnd = rawEntityText.length
+
+    const tweetWithEntityMedia = {
+      __typename: "Tweet",
+      rest_id: "91001",
+      core: {
+        user_results: { result: alice },
+      },
+      details: {
+        created_at_ms: 1797456000000,
+        full_text: rawEntityText,
+        lang: "en",
+      },
+      counts: { favorite_count: 42, reply_count: 3, retweet_count: 5, quote_count: 1 },
+      media_entities2: [
+        {
+          type: "photo",
+          indices: [tcoStart, tcoEnd],
+          media_url_https: "https://pbs.twimg.com/media/rd-photo.jpg",
+          original_info: { width: 800, height: 600 },
+        },
+      ],
+    }
+
+    const moduleReplyTweet = {
+      __typename: "Tweet",
+      rest_id: "91002",
+      core: {
+        user_results: { result: bob },
+      },
+      details: {
+        created_at_ms: 1797456060000,
+        full_text: "Follow-up inside unaliased module item",
+        lang: "en",
+      },
+      counts: { favorite_count: 7, reply_count: 0, retweet_count: 1, quote_count: 0 },
+    }
+
+    const promotedTweet = {
+      __typename: "Tweet",
+      rest_id: "91999",
+      core: {
+        user_results: { result: promoUser },
+      },
+      details: {
+        created_at_ms: 1797456100000,
+        full_text: "Ad under unaliased content.content",
+      },
+    }
+
+    const unaliasedTimelinePayload = {
+      data: {
+        home: {
+          home_timeline_urt: {
+            instructions: [
+              {
+                __typename: "TimelineAddEntries",
+                entries: [
+                  {
+                    entry_id: "tweet-91001",
+                    content: {
+                      __typename: "TimelineTimelineItem",
+                      content: {
+                        __typename: "TimelineTweet",
+                        tweet_results: { result: tweetWithEntityMedia },
+                      },
+                    },
+                  },
+                  {
+                    entry_id: "tweet-91999",
+                    content: {
+                      __typename: "TimelineTimelineItem",
+                      content: {
+                        __typename: "TimelineTweet",
+                        promoted_metadata: { impression_id: "imp_unaliased_1" },
+                        tweet_results: { result: promotedTweet },
+                      },
+                    },
+                  },
+                  {
+                    entry_id: "cursor-bottom-unaliased",
+                    content: {
+                      __typename: "TimelineTimelineItem",
+                      content: {
+                        __typename: "TimelineTimelineCursor",
+                        cursor_type: "Bottom",
+                        value: "UNALIASED_BOTTOM_CURSOR",
+                      },
+                    },
+                  },
+                ],
+              },
+              {
+                __typename: "TimelineAddToModule",
+                module_items: [
+                  {
+                    entry_id: "mod-item-91002",
+                    item: {
+                      __typename: "TimelineTimelineItem",
+                      content: {
+                        __typename: "TimelineTweet",
+                        tweet_results: { result: moduleReplyTweet },
+                      },
+                    },
+                  },
+                  {
+                    entry_id: "mod-item-91998",
+                    item: {
+                      __typename: "TimelineTimelineItem",
+                      content: {
+                        __typename: "TimelineTweet",
+                        promoted_metadata: { impression_id: "imp_unaliased_mod" },
+                        tweet_results: { result: promotedTweet },
+                      },
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+    }
+
+    const page = parseTimelineResponse(unaliasedTimelinePayload, 1_760_000_000_000)
+    expect(page.filteredPromotedCount).toBe(2)
+    expect(page.cursors.bottom).toBe("UNALIASED_BOTTOM_CURSOR")
+    expect(page.entries.map((entry) => entry.id)).toEqual(["91001", "91002"])
+    expect(page.rawTweets[0]!.text).toBe("R&D <v2> photo")
+    expect(page.rawTweets[0]!.text).not.toContain("t.co/entity123")
+    expect(page.rawTweets[0]!.lang).toBe("en")
+    expect(page.entries[0]!.media).toEqual([
+      {
+        type: "photo",
+        url: "https://pbs.twimg.com/media/rd-photo.jpg",
+        width: 800,
+        height: 600,
+      },
+    ])
+
+    const unaliasedLists = parseUserListsResponse({
+      data: {
+        viewer_v2: {
+          list_management_timeline: {
+            timeline: {
+              instructions: [
+                {
+                  __typename: "TimelineAddEntries",
+                  entries: [
+                    {
+                      entry_id: "list-direct-1",
+                      content: {
+                        __typename: "TimelineTimelineItem",
+                        content: {
+                          __typename: "TimelineTwitterList",
+                          list: {
+                            rest_id: "111222333",
+                            name: "Direct List",
+                            accessibility: "Public",
+                            members_context: "12 members",
+                            followers_context: "3 followers",
+                          },
+                        },
+                      },
+                    },
+                    {
+                      entry_id: "list-module-unaliased",
+                      content: {
+                        __typename: "TimelineTimelineModule",
+                        items: [
+                          {
+                            entry_id: "list-mod-item-2",
+                            item: {
+                              __typename: "TimelineTimelineItem",
+                              content: {
+                                __typename: "TimelineTwitterList",
+                                list: {
+                                  rest_id: "444555666",
+                                  name: "Module List",
+                                  accessibility: "Private",
+                                  members_context: "80 members",
+                                  followers_context: "20 followers",
+                                },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      },
+    })
+
+    expect(unaliasedLists.map((l) => ({ id: l.id, name: l.name, isPrivate: l.isPrivate }))).toEqual(
+      [
+        { id: "111222333", name: "Direct List", isPrivate: false },
+        { id: "444555666", name: "Module List", isPrivate: true },
+      ],
+    )
+  })
 })

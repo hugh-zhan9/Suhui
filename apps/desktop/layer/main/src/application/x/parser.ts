@@ -92,11 +92,17 @@ function isPromotedEntryId(entryId: string | null): boolean {
   )
 }
 
+function getTimelineItemContent(container: UnknownRecord | null): UnknownRecord | null {
+  if (!container) return null
+  return asRecord(container.itemContent) ?? asRecord(container.content)
+}
+
 function isPromotedContent(content: UnknownRecord | null, entryId: string | null): boolean {
   if (isPromotedEntryId(entryId)) return true
   if (!content) return false
 
-  const itemContent = asRecord(content.itemContent) ?? asRecord(asRecord(content.item)?.itemContent)
+  const itemContent =
+    getTimelineItemContent(content) ?? getTimelineItemContent(asRecord(content.item))
   if (itemContent) {
     if (itemContent.promotedMetadata || itemContent.promoted_metadata) return true
     const displayType = (
@@ -224,7 +230,8 @@ function pickBestVideoVariantUrl(videoInfo: UnknownRecord | null): string | null
 function extractMediaFromTweet(
   target: UnknownRecord,
   legacy: UnknownRecord | null,
-  rawText: string,
+  rawFullText: string,
+  fallbackText = "",
 ): {
   media: XMediaItem[]
   mediaShortUrls: Set<string>
@@ -239,7 +246,13 @@ function extractMediaFromTweet(
   const items =
     relayMedia.length > 0 ? relayMedia : extendedMedia.length > 0 ? extendedMedia : basicMedia
 
-  const rawCodePoints = rawText ? Array.from(rawText) : []
+  // Slice `indices` against raw `details.full_text` / `legacy.full_text` first so HTML entities
+  // (`&amp;`, `&lt;`, `&gt;`) decoded in `workingText` never shift code-point offsets off the `t.co` URL.
+  const indexTextCandidates: string[][] = []
+  if (rawFullText) indexTextCandidates.push(Array.from(rawFullText))
+  if (fallbackText && fallbackText !== rawFullText) {
+    indexTextCandidates.push(Array.from(fallbackText))
+  }
 
   for (const rawItem of [...relayMedia, ...extendedMedia, ...basicMedia]) {
     const item = asRecord(rawItem)
@@ -250,19 +263,17 @@ function extractMediaFromTweet(
     }
     // Live x-web `media_entities2` omits `url` and provides code-point `indices` into `details.full_text`.
     const indices = asArray(item?.indices)
-    if (indices.length === 2 && rawCodePoints.length > 0) {
+    if (indices.length === 2 && indexTextCandidates.length > 0) {
       const start = asNumber(indices[0])
       const end = asNumber(indices[1])
-      if (
-        start !== null &&
-        end !== null &&
-        start >= 0 &&
-        end > start &&
-        end <= rawCodePoints.length
-      ) {
-        const slice = rawCodePoints.slice(start, end).join("").trim()
-        if (/^https?:\/\/t\.co\/\w+/i.test(slice)) {
-          mediaShortUrls.add(slice)
+      if (start !== null && end !== null && start >= 0 && end > start) {
+        for (const codePoints of indexTextCandidates) {
+          if (end > codePoints.length) continue
+          const slice = codePoints.slice(start, end).join("").trim()
+          if (/^https?:\/\/t\.co\/\w+/i.test(slice)) {
+            mediaShortUrls.add(slice)
+            break
+          }
         }
       }
     }
@@ -759,7 +770,7 @@ export function normalizeTweetResult(raw: unknown, depth = 0): XNormalizedTweet 
   const legacyFullText = decodeLegacyTweetEntities(rawFullText)
   let workingText = isLongTweet ? noteTweetText! : legacyFullText
 
-  const { media, mediaShortUrls } = extractMediaFromTweet(target, legacy, workingText)
+  const { media, mediaShortUrls } = extractMediaFromTweet(target, legacy, rawFullText, workingText)
   const quotedRaw =
     asRecord(target.quoted_tweet_results)?.result ?? asRecord(target.quoted_status_result)?.result
   const quotedTweet = quotedRaw ? parseQuotedTweet(quotedRaw, depth) : null
@@ -852,7 +863,7 @@ export function normalizeTweetResult(raw: unknown, depth = 0): XNormalizedTweet 
       quotedTweet?.text || card?.title || (media.length > 0 ? `Media from @${author.handle}` : ""),
     ),
     publishedAt,
-    lang: asString(legacy?.lang) ?? null,
+    lang: asString(details?.lang) ?? asString(legacy?.lang) ?? null,
     isLongTweet,
     media,
     links: visibleLinks,
@@ -1115,7 +1126,7 @@ function extractCursorFromContent(
 ): boolean {
   if (!content) return false
   const entryType = asString(content.entryType) ?? asString(content.__typename)
-  const itemContent = asRecord(content.itemContent)
+  const itemContent = getTimelineItemContent(content)
   const itemType = asString(itemContent?.itemType) ?? asString(itemContent?.__typename)
 
   const cursorSource =
@@ -1163,7 +1174,7 @@ function extractTweetsFromEntry(
   let promotedCount = 0
 
   // Single tweet item
-  const itemContent = asRecord(content?.itemContent)
+  const itemContent = getTimelineItemContent(content)
   const directTweetResult = asRecord(itemContent?.tweet_results)?.result
   if (directTweetResult) {
     const normalized = normalizeTweetResult(directTweetResult)
@@ -1178,7 +1189,7 @@ function extractTweetsFromEntry(
     if (!modItem) continue
     const modEntryId = asString(modItem.entryId) ?? asString(modItem.entry_id)
     const innerItem = asRecord(modItem.item)
-    const modContent = asRecord(innerItem?.itemContent)
+    const modContent = getTimelineItemContent(innerItem)
 
     if (extractCursorFromContent(modContent, cursors)) continue
     if (isPromotedContent(modItem, modEntryId) || isPromotedContent(innerItem, modEntryId)) {
@@ -1245,7 +1256,7 @@ export function parseTimelineResponse(payload: unknown, fetchedAt = Date.now()):
           filteredPromotedCount += 1
           continue
         }
-        const tweetResult = asRecord(asRecord(innerItem?.itemContent)?.tweet_results)?.result
+        const tweetResult = asRecord(getTimelineItemContent(innerItem)?.tweet_results)?.result
         const normalized = tweetResult ? normalizeTweetResult(tweetResult) : null
         if (normalized) rawTweets.push(normalized)
       }
@@ -1492,12 +1503,12 @@ export function parseUserListsResponse(payload: unknown): XListSummary[] {
       const content = asRecord(entry?.content)
       if (!content) continue
 
-      const directList = asRecord(content.itemContent)?.list
+      const directList = getTimelineItemContent(content)?.list
       if (directList) pushList(directList)
 
       for (const rawModItem of asArray(content.items)) {
         const modItem = asRecord(rawModItem)
-        const modList = asRecord(asRecord(modItem?.item)?.itemContent)?.list
+        const modList = getTimelineItemContent(asRecord(modItem?.item))?.list
         if (modList) pushList(modList)
       }
     }
