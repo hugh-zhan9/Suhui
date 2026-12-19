@@ -5,6 +5,7 @@ import { getRuntimeEnv } from "@suhui/store/remote"
 import { useFolderFeedsByFeedId, useIsSubscribed } from "@suhui/store/subscription/hooks"
 import { unreadSyncService } from "@suhui/store/unread/store"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react"
+import { useShallow } from "zustand/react/shallow"
 
 import { useStartupReadinessSelector } from "~/atoms/app"
 import { useGeneralSettingKey } from "~/atoms/settings/general"
@@ -22,6 +23,8 @@ import {
   getPendingActiveEntryId,
   normalizeFeedIdForActiveSubscription,
   setPendingActiveEntryId,
+  shouldFilterUnreadEntries,
+  shouldIncludeEntryInUnreadOnly,
 } from "./query-selection"
 
 export { buildEntriesByViewQueryProps, getEntriesByViewQueryIdentity } from "./entries-query-props"
@@ -146,24 +149,81 @@ export const useEntriesByView = ({ onReset }: { onReset?: () => void }) => {
     routeScopeReady,
     startupSessionId,
   ])
+  const isCollection = Boolean(route.isCollection)
+  const isUnreadOnly = Boolean(unreadOnly)
+  const shouldFilterUnread = shouldFilterUnreadEntries({
+    isCollection,
+    unreadOnly: isUnreadOnly,
+  })
+  const currentActiveEntryId = route.isPendingEntry ? undefined : activeEntryId
+
   const activeEntryLoaded = useEntryStore((state) =>
-    activeEntryId ? Boolean(state.data[activeEntryId]) : false,
+    currentActiveEntryId ? Boolean(state.data[currentActiveEntryId]) : false,
   )
-  const entryIds = useMemo(
+  const candidateEntryIds = useMemo(
     () =>
       includeActiveEntryInQueryPageOrder({
         pageIds: query.entriesIds,
-        activeEntryId,
+        activeEntryId: currentActiveEntryId,
         activeEntryLoaded,
       }),
-    [activeEntryId, activeEntryLoaded, query.entriesIds],
+    [activeEntryLoaded, currentActiveEntryId, query.entriesIds],
+  )
+  const entryIds = useEntryStore(
+    useShallow((state) => {
+      if (!shouldFilterUnread || candidateEntryIds.length === 0) return candidateEntryIds
+
+      const currentPendingActiveEntryId = getPendingActiveEntryId()
+      return candidateEntryIds.filter((entryId) =>
+        shouldIncludeEntryInUnreadOnly({
+          isCollection,
+          unreadOnly: isUnreadOnly,
+          read: Boolean(state.data[entryId]?.read),
+          entryId,
+          activeEntryId: currentActiveEntryId,
+          pendingActiveEntryId: currentPendingActiveEntryId,
+        }),
+      )
+    }),
   )
 
   const pendingActiveEntryId = getPendingActiveEntryId()
   useEffect(() => {
-    if (!activeEntryId || pendingActiveEntryId !== activeEntryId) return
+    if (!currentActiveEntryId || pendingActiveEntryId !== currentActiveEntryId) return
     setPendingActiveEntryId(null)
-  }, [activeEntryId, pendingActiveEntryId])
+  }, [currentActiveEntryId, pendingActiveEntryId])
+
+  const { fetchNextPage: fetchNextQueryPage } = query
+  const pageCount = query.data?.pages?.length ?? 0
+  const autoFetchEmptyPageRef = useRef<{
+    queryIdentity: string
+    pageCount: number
+  } | null>(null)
+  const shouldAutoFetchNextPage =
+    queryEnabled &&
+    shouldFilterUnread &&
+    query.isSuccess &&
+    !query.isError &&
+    query.entriesIds.length > 0 &&
+    entryIds.length === 0 &&
+    Boolean(query.hasNextPage) &&
+    !query.isFetching &&
+    !query.isFetchingNextPage
+
+  useLayoutEffect(() => {
+    if (autoFetchEmptyPageRef.current?.queryIdentity !== queryIdentity) {
+      autoFetchEmptyPageRef.current = null
+    }
+    if (entryIds.length > 0) {
+      autoFetchEmptyPageRef.current = null
+      return
+    }
+    if (!shouldAutoFetchNextPage) return
+    if (autoFetchEmptyPageRef.current !== null) return
+
+    autoFetchEmptyPageRef.current = { queryIdentity, pageCount }
+    void fetchNextQueryPage()
+  }, [entryIds.length, fetchNextQueryPage, pageCount, queryIdentity, shouldAutoFetchNextPage])
 
   const isFetchingFirstPage = query.isFetching && !query.isFetchingNextPage
   const preserveScrollRef = useRef(false)

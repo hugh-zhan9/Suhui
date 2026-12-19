@@ -1,5 +1,6 @@
 import { FeedViewType } from "@suhui/constants"
-import { entrySyncServices } from "@suhui/store/entry/store"
+import { entryActions, entrySyncServices, useEntryStore } from "@suhui/store/entry/store"
+import type { EntryModel } from "@suhui/store/entry/types"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { act, createElement, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
@@ -16,10 +17,13 @@ import {
   getStartupMetricsForTests,
 } from "~/initialize/startup-metrics"
 
+import { setPendingActiveEntryId } from "./query-selection"
+
 const testState = vi.hoisted(() => ({
   route: null as any,
   isRemote: false,
   unreadOnly: false,
+  groupByDate: false,
   query: {
     data: undefined as any,
     dataUpdatedAt: 0,
@@ -68,9 +72,11 @@ vi.mock("~/atoms/settings/general", () => ({
   useGeneralSettingKey: (key: string) =>
     key === "unreadOnly"
       ? testState.unreadOnly
-      : key === "hidePrivateSubscriptionsInTimeline"
-        ? false
-        : undefined,
+      : key === "groupByDate"
+        ? testState.groupByDate
+        : key === "hidePrivateSubscriptionsInTimeline"
+          ? false
+          : undefined,
 }))
 vi.mock("~/hooks/biz/useRouteParams", () => ({
   useRouteParams: () => testState.route,
@@ -512,5 +518,326 @@ describe("useEntriesByView startup readiness", () => {
     await render(createElement(DetailHarness, { entryId: "outside-startup-window" }))
 
     expect(fetchDetail).toHaveBeenCalledWith("outside-startup-window", undefined)
+  })
+})
+
+const createEntry = (id: string, overrides: Partial<EntryModel> = {}): EntryModel =>
+  ({
+    id,
+    feedId: "feed-1",
+    title: `Entry ${id}`,
+    url: `https://example.com/${id}`,
+    guid: id,
+    read: false,
+    insertedAt: Date.UTC(2026, 6, 15, 10, 0, 0),
+    publishedAt: Date.UTC(2026, 6, 15, 10, 0, 0),
+    readabilityUpdatedAt: null,
+    recordKind: "summary",
+    ...overrides,
+  }) as EntryModel
+
+const seedEntries = (entries: EntryModel[]) => {
+  entryActions.upsertSummaries(entries)
+}
+
+describe("useEntriesByView reactive unread filtering", () => {
+  let container: HTMLDivElement
+  let root: Root
+  let queryClient: QueryClient
+  let latestResult: ReturnType<typeof entriesByView.useEntriesByView> | undefined
+  let renderCount = 0
+
+  const Harness = () => {
+    renderCount += 1
+    latestResult = entriesByView.useEntriesByView({})
+    return null
+  }
+
+  const render = async () => {
+    await act(async () => {
+      root.render(
+        createElement(QueryClientProvider, { client: queryClient }, createElement(Harness)),
+      )
+    })
+  }
+
+  beforeEach(() => {
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true
+    window.removeEventListener = vi.fn()
+    resetStartupReadinessForTests()
+    beginStartupSession("unread-filter-test")
+    markRouteScopeReady()
+    useEntryStore.setState(useEntryStore.getInitialState(), true)
+    setPendingActiveEntryId(null)
+    testState.route = route()
+    testState.isRemote = false
+    testState.unreadOnly = true
+    testState.groupByDate = false
+    testState.query = {
+      data: {
+        pages: [
+          {
+            data: [{ id: "e1" }, { id: "e2" }, { id: "e3" }],
+            page: { hasMore: false, nextCursor: null, limit: 20 },
+          },
+        ],
+      },
+      dataUpdatedAt: 1,
+      entriesIds: ["e1", "e2", "e3"],
+      error: null,
+      fetchNextPage: vi.fn(async () => {}),
+      hasNextPage: false,
+      isError: false,
+      isFetching: false,
+      isFetchingNextPage: false,
+      isLoading: false,
+      isRefetching: false,
+      isSuccess: true,
+      queryKey: ["entries", { read: false }],
+      refetch: vi.fn(async () => {}),
+    }
+    testState.queryProps.length = 0
+    testState.requests.length = 0
+    latestResult = undefined
+    renderCount = 0
+    queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    container = document.createElement("div")
+    document.body.append(container)
+    root = createRoot(container)
+  })
+
+  afterEach(async () => {
+    await act(async () => root.unmount())
+    setPendingActiveEntryId(null)
+    useEntryStore.setState(useEntryStore.getInitialState(), true)
+    queryClient.clear()
+    container.remove()
+    vi.restoreAllMocks()
+  })
+
+  it("hides read entries immediately when unreadOnly is enabled and updates groupedCounts", async () => {
+    testState.groupByDate = true
+    seedEntries([
+      createEntry("e1", { publishedAt: Date.UTC(2026, 6, 15, 12, 0, 0) }),
+      createEntry("e2", { publishedAt: Date.UTC(2026, 6, 15, 11, 0, 0) }),
+      createEntry("e3", { publishedAt: Date.UTC(2026, 6, 14, 10, 0, 0) }),
+    ])
+
+    await render()
+    expect(latestResult?.entriesIds).toEqual(["e1", "e2", "e3"])
+    expect(latestResult?.groupedCounts).toEqual([2, 1])
+
+    await act(async () => {
+      entryActions.markEntryReadStatusInSession({ entryIds: ["e2"], read: true })
+    })
+
+    expect(latestResult?.entriesIds).toEqual(["e1", "e3"])
+    expect(latestResult?.groupedCounts).toEqual([1, 1])
+  })
+
+  it("keeps activeEntryId visible while reading it, then hides it when selection moves or closes", async () => {
+    seedEntries([createEntry("e1"), createEntry("e2"), createEntry("e3")])
+    testState.route = route({ entryId: "e1" })
+
+    await render()
+    expect(latestResult?.entriesIds).toEqual(["e1", "e2", "e3"])
+
+    await act(async () => {
+      entryActions.markEntryReadStatusInSession({ entryIds: ["e1"], read: true })
+    })
+    expect(latestResult?.entriesIds).toEqual(["e1", "e2", "e3"])
+
+    testState.route = route({ entryId: "e2" })
+    await render()
+    expect(latestResult?.entriesIds).toEqual(["e2", "e3"])
+
+    await act(async () => {
+      entryActions.markEntryReadStatusInSession({ entryIds: ["e2"], read: true })
+    })
+    expect(latestResult?.entriesIds).toEqual(["e2", "e3"])
+
+    testState.route = route({ entryId: "pending", isPendingEntry: true })
+    await render()
+    expect(latestResult?.entriesIds).toEqual(["e3"])
+  })
+
+  it("keeps pendingActiveEntryId visible during transition until activeEntryId catches up", async () => {
+    seedEntries([createEntry("e1", { read: true }), createEntry("e2"), createEntry("e3")])
+    testState.route = route({ entryId: "e1" })
+
+    await render()
+    expect(latestResult?.entriesIds).toEqual(["e1", "e2", "e3"])
+
+    setPendingActiveEntryId("e2")
+    await act(async () => {
+      entryActions.markEntryReadStatusInSession({ entryIds: ["e2"], read: true })
+    })
+    expect(latestResult?.entriesIds).toEqual(["e1", "e2", "e3"])
+
+    testState.route = route({ entryId: "e2" })
+    await render()
+    expect(latestResult?.entriesIds).toEqual(["e2", "e3"])
+
+    testState.route = route({ entryId: "e3" })
+    await render()
+    expect(latestResult?.entriesIds).toEqual(["e3"])
+  })
+
+  it("does not hide read entries when unreadOnly is false or on collection pages", async () => {
+    seedEntries([
+      createEntry("e1", { read: true }),
+      createEntry("e2", { read: false }),
+      createEntry("e3", { read: true }),
+    ])
+
+    testState.unreadOnly = false
+    await render()
+    expect(latestResult?.entriesIds).toEqual(["e1", "e2", "e3"])
+
+    testState.unreadOnly = true
+    testState.route = route({ isCollection: true })
+    await render()
+    expect(latestResult?.entriesIds).toEqual(["e1", "e2", "e3"])
+  })
+
+  it("re-shows an entry in its original order if marked back to unread", async () => {
+    seedEntries([createEntry("e1"), createEntry("e2"), createEntry("e3")])
+    await render()
+
+    await act(async () => {
+      entryActions.markEntryReadStatusInSession({ entryIds: ["e2"], read: true })
+    })
+    expect(latestResult?.entriesIds).toEqual(["e1", "e3"])
+
+    await act(async () => {
+      entryActions.markEntryReadStatusInSession({ entryIds: ["e2"], read: false })
+    })
+    expect(latestResult?.entriesIds).toEqual(["e1", "e2", "e3"])
+  })
+
+  it("does not re-render on unrelated store updates when visible entry IDs are unchanged", async () => {
+    seedEntries([createEntry("e1"), createEntry("e2"), createEntry("e3")])
+    await render()
+    const rendersAfterInitial = renderCount
+
+    await act(async () => {
+      entryActions.upsertDetails([
+        createEntry("e1", { content: "<p>Full article body</p>", recordKind: "detail" }),
+      ])
+      entryActions.upsertSummaries([
+        createEntry("unrelated-entry", { feedId: "feed-2", read: true }),
+      ])
+    })
+
+    expect(renderCount).toBe(rendersAfterInitial)
+    expect(latestResult?.entriesIds).toEqual(["e1", "e2", "e3"])
+  })
+
+  it("loads the next page once when page 1 becomes all read and guards against infinite loops", async () => {
+    seedEntries([createEntry("e1"), createEntry("e2")])
+    testState.query = {
+      ...testState.query,
+      data: {
+        pages: [
+          {
+            data: [{ id: "e1" }, { id: "e2" }],
+            page: { hasMore: true, nextCursor: "c2", limit: 20 },
+          },
+        ],
+      },
+      entriesIds: ["e1", "e2"],
+      hasNextPage: true,
+    }
+
+    await render()
+    expect(testState.query.fetchNextPage).not.toHaveBeenCalled()
+
+    await act(async () => {
+      entryActions.markEntryReadStatusInSession({ entryIds: ["e1"], read: true })
+    })
+    expect(latestResult?.entriesIds).toEqual(["e2"])
+    expect(testState.query.fetchNextPage).not.toHaveBeenCalled()
+
+    await act(async () => {
+      entryActions.markEntryReadStatusInSession({ entryIds: ["e2"], read: true })
+    })
+    expect(latestResult?.entriesIds).toEqual([])
+    expect(testState.query.fetchNextPage).toHaveBeenCalledTimes(1)
+
+    // Even if page 2 returns already-read items with hasNextPage still true, do not loop
+    seedEntries([createEntry("e3", { read: true })])
+    testState.query = {
+      ...testState.query,
+      data: {
+        pages: [
+          {
+            data: [{ id: "e1" }, { id: "e2" }],
+            page: { hasMore: true, nextCursor: "c2", limit: 20 },
+          },
+          { data: [{ id: "e3" }], page: { hasMore: true, nextCursor: "c3", limit: 20 } },
+        ],
+      },
+      entriesIds: ["e1", "e2", "e3"],
+      hasNextPage: true,
+    }
+    await render()
+    expect(latestResult?.entriesIds).toEqual([])
+    expect(testState.query.fetchNextPage).toHaveBeenCalledTimes(1)
+
+    // Once visible unread items arrive, the guard resets so emptying the new page can load again
+    seedEntries([createEntry("e4", { read: false })])
+    testState.query = {
+      ...testState.query,
+      data: {
+        pages: [
+          {
+            data: [{ id: "e1" }, { id: "e2" }],
+            page: { hasMore: true, nextCursor: "c2", limit: 20 },
+          },
+          {
+            data: [{ id: "e3" }, { id: "e4" }],
+            page: { hasMore: true, nextCursor: "c3", limit: 20 },
+          },
+        ],
+      },
+      entriesIds: ["e1", "e2", "e3", "e4"],
+      hasNextPage: true,
+    }
+    await render()
+    expect(latestResult?.entriesIds).toEqual(["e4"])
+    expect(testState.query.fetchNextPage).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      entryActions.markEntryReadStatusInSession({ entryIds: ["e4"], read: true })
+    })
+    expect(latestResult?.entriesIds).toEqual([])
+    expect(testState.query.fetchNextPage).toHaveBeenCalledTimes(2)
+  })
+
+  it("does not trigger next-page fetch while the last read entry is still active, then fetches once closed", async () => {
+    seedEntries([createEntry("e1")])
+    testState.route = route({ entryId: "e1" })
+    testState.query = {
+      ...testState.query,
+      data: {
+        pages: [{ data: [{ id: "e1" }], page: { hasMore: true, nextCursor: "c2", limit: 20 } }],
+      },
+      entriesIds: ["e1"],
+      hasNextPage: true,
+    }
+
+    await render()
+    await act(async () => {
+      entryActions.markEntryReadStatusInSession({ entryIds: ["e1"], read: true })
+    })
+    expect(latestResult?.entriesIds).toEqual(["e1"])
+    expect(testState.query.fetchNextPage).not.toHaveBeenCalled()
+
+    testState.route = route({ entryId: "pending", isPendingEntry: true })
+    await render()
+    expect(latestResult?.entriesIds).toEqual([])
+    expect(testState.query.fetchNextPage).toHaveBeenCalledTimes(1)
   })
 })

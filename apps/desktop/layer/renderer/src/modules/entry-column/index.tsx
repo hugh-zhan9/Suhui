@@ -204,6 +204,7 @@ function EntryColumnContent() {
     >
       {entriesIds.length === 0 &&
         !state.isLoading &&
+        !state.isFetchingNextPage &&
         !state.error &&
         (!feed || feed?.type === "feed") && <AddFeedHelper />}
 
@@ -215,7 +216,7 @@ function EntryColumnContent() {
       <EntryColumnWrapper onScroll={handleCombinedScroll} key={`${routeFeedId}-${view}`}>
         <PersistentEntryListBody
           entriesIds={entriesIds}
-          isLoading={state.isLoading}
+          isLoading={state.isLoading || state.isFetchingNextPage}
           loadingFallback={<EntryItemSkeleton view={view} />}
           emptyFallback={<EntryEmptyList allRead />}
         >
