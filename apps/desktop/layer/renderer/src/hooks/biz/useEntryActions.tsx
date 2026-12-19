@@ -1,6 +1,5 @@
 import { isMobile } from "@suhui/components/hooks/useMobile.js"
 import { FeedViewType, getView } from "@suhui/constants"
-import { IN_ELECTRON } from "@suhui/shared/constants"
 import { useIsEntryStarred } from "@suhui/store/collection/hooks"
 import { isOnboardingEntryUrl } from "@suhui/store/constants/onboarding"
 import { getEntry } from "@suhui/store/entry/getter"
@@ -246,7 +245,6 @@ const entrySelector = (state: EntryModel) => {
   const { summary, translation, readability } = state.settings || {}
 
   const media = state.media || []
-  const attachments = state.attachments || []
   const images = media.filter((a) => a.type === "photo")
   const imagesLength = images.length
 
@@ -262,7 +260,6 @@ const entrySelector = (state: EntryModel) => {
     hasContent,
     doesContentContainsHTMLTags,
     imagesLength,
-    hasBitTorrent: attachments.some((a) => a.mime_type === "application/x-bittorrent"),
   }
 }
 export const HIDE_ACTIONS_IN_ENTRY_CONTEXT_MENU: FollowCommandId[] = [
@@ -319,52 +316,6 @@ export const useEntryActions = ({ entryId, view }: { entryId: string; view: Feed
     if (!hasEntry) return []
 
     const configs: EntryActionItem[] = [
-      new EntryActionMenuItem({
-        id: COMMAND_ID.integration.saveToEagle,
-        onClick: runCmdFn(COMMAND_ID.integration.saveToEagle, [{ entryId }]),
-        entryId,
-      }),
-      new EntryActionMenuItem({
-        id: COMMAND_ID.integration.saveToReadwise,
-        onClick: runCmdFn(COMMAND_ID.integration.saveToReadwise, [{ entryId }]),
-        entryId,
-      }),
-      new EntryActionMenuItem({
-        id: COMMAND_ID.integration.saveToInstapaper,
-        onClick: runCmdFn(COMMAND_ID.integration.saveToInstapaper, [{ entryId }]),
-        entryId,
-      }),
-      new EntryActionMenuItem({
-        id: COMMAND_ID.integration.saveToObsidian,
-        onClick: runCmdFn(COMMAND_ID.integration.saveToObsidian, [{ entryId }]),
-        entryId,
-      }),
-      new EntryActionMenuItem({
-        id: COMMAND_ID.integration.saveToOutline,
-        onClick: runCmdFn(COMMAND_ID.integration.saveToOutline, [{ entryId }]),
-        entryId,
-      }),
-      new EntryActionMenuItem({
-        id: COMMAND_ID.integration.saveToReadeck,
-        onClick: runCmdFn(COMMAND_ID.integration.saveToReadeck, [{ entryId }]),
-        entryId,
-      }),
-      new EntryActionMenuItem({
-        id: COMMAND_ID.integration.saveToCubox,
-        onClick: runCmdFn(COMMAND_ID.integration.saveToCubox, [{ entryId }]),
-        entryId,
-      }),
-      new EntryActionMenuItem({
-        id: COMMAND_ID.integration.saveToZotero,
-        onClick: runCmdFn(COMMAND_ID.integration.saveToZotero, [{ entryId }]),
-        entryId,
-      }),
-      new EntryActionMenuItem({
-        id: COMMAND_ID.integration.saveToQBittorrent,
-        onClick: runCmdFn(COMMAND_ID.integration.saveToQBittorrent, [{ entryId }]),
-        hide: !IN_ELECTRON || !entry.hasBitTorrent,
-        entryId,
-      }),
       new EntryActionMenuItem({
         id: COMMAND_ID.entry.star,
         onClick: runCmdFn(COMMAND_ID.entry.star, [{ entryId, view }]),
@@ -503,7 +454,6 @@ export const useEntryActions = ({ entryId, view }: { entryId: string; view: Feed
     hasEntry,
     runCmdFn,
     entryId,
-    entry?.hasBitTorrent,
     entry?.url,
     entry?.imagesLength,
     entry?.publishedAt,

@@ -59,9 +59,7 @@ export const persistConfig: OmitKeyof<PersistQueryClientOptions, "queryClient"> 
       if (!query.meta?.persist) return false
       const queryIsReadyForPersistence = query.state.status === "success"
       if (queryIsReadyForPersistence) {
-        return (
-          !((query.state?.data as any)?.pages?.length > 1) && query.queryKey?.[0] !== "check-eagle"
-        )
+        return !((query.state?.data as any)?.pages?.length > 1)
       } else {
         return false
       }

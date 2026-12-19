@@ -113,49 +113,6 @@ export const defaultUISettings: UISettings = {
 }
 
 export const defaultIntegrationSettings: IntegrationSettings = {
-  // eagle
-  enableEagle: false,
-
-  // readwise
-  enableReadwise: false,
-  readwiseToken: "",
-
-  // instapaper
-  enableInstapaper: false,
-  instapaperUsername: "",
-  instapaperPassword: "",
-
-  // obsidian
-  enableObsidian: false,
-  obsidianVaultPath: "",
-
-  // outline
-  enableOutline: false,
-  outlineEndpoint: "",
-  outlineToken: "",
-  outlineCollection: "",
-
-  // readeck
-  enableReadeck: false,
-  readeckEndpoint: "",
-  readeckToken: "",
-
-  // cubox
-  enableCubox: false,
-  cuboxToken: "",
-  enableCuboxAutoMemo: false,
-
-  // zotero
-  enableZotero: false,
-  zoteroUserID: "",
-  zoteroToken: "",
-
-  // qbittorrent
-  enableQBittorrent: false,
-  qbittorrentHost: "",
-  qbittorrentUsername: "",
-  qbittorrentPassword: "",
-
   saveSummaryAsDescription: false,
 
   // custom actions

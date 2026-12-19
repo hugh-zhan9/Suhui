@@ -117,49 +117,6 @@ export interface UISettings {
 }
 
 export interface IntegrationSettings {
-  // eagle
-  enableEagle: boolean
-
-  // readwise
-  enableReadwise: boolean
-  readwiseToken: string
-
-  // instapaper
-  enableInstapaper: boolean
-  instapaperUsername: string
-  instapaperPassword: string
-
-  // obsidian
-  enableObsidian: boolean
-  obsidianVaultPath: string
-
-  // outline
-  enableOutline: boolean
-  outlineEndpoint: string
-  outlineToken: string
-  outlineCollection: string
-
-  // readeck
-  enableReadeck: boolean
-  readeckEndpoint: string
-  readeckToken: string
-
-  // cubox
-  enableCubox: boolean
-  cuboxToken: string
-  enableCuboxAutoMemo: boolean
-
-  //zotero
-  enableZotero: boolean
-  zoteroUserID: string
-  zoteroToken: string
-
-  // qbittorrent
-  enableQBittorrent: boolean
-  qbittorrentHost: string
-  qbittorrentUsername: string
-  qbittorrentPassword: string
-
   saveSummaryAsDescription: boolean
 
   // custom actions

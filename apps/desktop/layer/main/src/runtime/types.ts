@@ -47,7 +47,6 @@ export type RuntimeStoreData = {
   feedReadability?: Record<string, boolean>
   minimizeToTray?: boolean | null
   proxy?: string | null
-  qbittorrentSID?: string | null
   remoteAuthSessions?: Array<{
     id: string
     tokenHash: string

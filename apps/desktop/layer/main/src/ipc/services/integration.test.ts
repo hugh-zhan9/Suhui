@@ -1,10 +1,6 @@
-import fsp from "node:fs/promises"
-import os from "node:os"
-
 import { dialog, shell } from "electron"
 import type { IpcContext } from "electron-ipc-decorator"
-import path from "pathe"
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import { IntegrationService } from "./integration"
 
@@ -40,13 +36,6 @@ vi.mock("~/lib/i18n", () => ({
   t: (key: string) => key,
 }))
 
-vi.mock("~/lib/store", () => ({
-  store: {
-    get: vi.fn(),
-    set: vi.fn(),
-  },
-}))
-
 vi.mock("~/logger", () => ({
   logger: {
     debug: vi.fn(),
@@ -59,78 +48,6 @@ vi.mock("~/logger", () => ({
 const context = {} as IpcContext
 
 describe("IntegrationService", () => {
-  let vaultPath: string | undefined
-
-  afterEach(async () => {
-    if (!vaultPath) return
-
-    await fsp.rm(vaultPath, { force: true, recursive: true })
-    vaultPath = undefined
-  })
-
-  it("saves a title containing a path separator as one flat markdown file", async () => {
-    vaultPath = await fsp.mkdtemp(path.join(os.tmpdir(), "suhui-obsidian-"))
-    const service = new IntegrationService()
-
-    await expect(
-      service.saveToObsidian(context, {
-        url: "https://example.com",
-        title: "Ratio 1/6 scale figure",
-        content: "content",
-        author: "Suhui",
-        publishedAt: "2026-05-14T04:20:44.405Z",
-        vaultPath,
-      }),
-    ).resolves.toEqual({ success: true })
-
-    // The file name is sanitized first, then truncated to 20 characters.
-    await expect(fsp.readdir(vaultPath)).resolves.toEqual(["Ratio 1_6 scale figu.md"])
-    await expect(fsp.stat(path.join(vaultPath, "Ratio 1"))).rejects.toThrow()
-  })
-
-  it('replaces the colon in titles like "Q: ..." instead of keeping a drive-like prefix', async () => {
-    vaultPath = await fsp.mkdtemp(path.join(os.tmpdir(), "suhui-obsidian-colon-"))
-    const service = new IntegrationService()
-
-    await expect(
-      service.saveToObsidian(context, {
-        url: "https://example.com",
-        title: "Q: Why does this fail?",
-        content: "content",
-        author: "Suhui",
-        publishedAt: "2026-05-14T04:20:44.405Z",
-        vaultPath,
-      }),
-    ).resolves.toEqual({ success: true })
-
-    await expect(fsp.readdir(vaultPath)).resolves.toEqual(["Q_ Why does this fai.md"])
-  })
-
-  // Entry titles come straight from untrusted feeds, and the file name is fed to
-  // `path.join`, so separators must never survive sanitization.
-  it("keeps a traversal-shaped title inside the vault", async () => {
-    const parent = await fsp.mkdtemp(path.join(os.tmpdir(), "suhui-obsidian-parent-"))
-    vaultPath = path.join(parent, "vault")
-    await fsp.mkdir(vaultPath)
-    const service = new IntegrationService()
-
-    await expect(
-      service.saveToObsidian(context, {
-        url: "https://example.com",
-        title: "../../escape",
-        content: "content",
-        author: "Suhui",
-        publishedAt: "2026-05-14T04:20:44.405Z",
-        vaultPath,
-      }),
-    ).resolves.toEqual({ success: true })
-
-    await expect(fsp.readdir(vaultPath)).resolves.toEqual([".._.._escape.md"])
-    await expect(fsp.readdir(parent)).resolves.toEqual(["vault"])
-
-    vaultPath = parent
-  })
-
   describe("openURLScheme", () => {
     const openExternalMock = vi.mocked(shell.openExternal)
     const showMessageBoxMock = vi.mocked(dialog.showMessageBox)

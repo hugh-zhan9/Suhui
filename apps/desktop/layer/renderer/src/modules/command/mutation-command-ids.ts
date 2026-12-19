@@ -6,15 +6,6 @@ const MUTATION_COMMAND_IDS = new Set<FollowCommandId>([
   COMMAND_ID.entry.read,
   COMMAND_ID.entry.delete,
   COMMAND_ID.entry.readability,
-  COMMAND_ID.integration.saveToEagle,
-  COMMAND_ID.integration.saveToReadwise,
-  COMMAND_ID.integration.saveToInstapaper,
-  COMMAND_ID.integration.saveToObsidian,
-  COMMAND_ID.integration.saveToOutline,
-  COMMAND_ID.integration.saveToReadeck,
-  COMMAND_ID.integration.saveToCubox,
-  COMMAND_ID.integration.saveToZotero,
-  COMMAND_ID.integration.saveToQBittorrent,
   COMMAND_ID.integration.custom,
 ])
 

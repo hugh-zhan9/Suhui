@@ -36,7 +36,6 @@ const bootLogPath = join(app.getPath("logs"), "boot.log")
 const buildSafeHeaders = createBuildSafeHeaders(env.VITE_WEB_URL, [
   env.VITE_OPENPANEL_API_URL || "",
   env.VITE_API_URL,
-  "https://readwise.io",
 ])
 const localFeedRefreshIntervalMs = 30 * 60 * 1000
 let localFeedRefreshRunning: Promise<void> | null = null

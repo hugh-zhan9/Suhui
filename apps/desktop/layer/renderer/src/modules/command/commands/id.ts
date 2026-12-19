@@ -14,16 +14,6 @@ export const COMMAND_ID = {
     share: "entry:share",
   },
   integration: {
-    saveToEagle: "integration:save-to-eagle",
-    saveToReadwise: "integration:save-to-readwise",
-    saveToInstapaper: "integration:save-to-instapaper",
-    saveToObsidian: "integration:save-to-obsidian",
-    saveToOutline: "integration:save-to-outline",
-    saveToReadeck: "integration:save-to-readeck",
-    saveToCubox: "integration:save-to-cubox",
-    saveToZotero: "integration:save-to-zotero",
-    saveToQBittorrent: "integration:save-to-qbittorrent",
-
     custom: "integration:custom",
   },
   list: {
