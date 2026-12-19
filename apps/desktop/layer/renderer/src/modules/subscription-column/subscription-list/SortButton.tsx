@@ -9,7 +9,13 @@ import { useOnClickOutside } from "usehooks-ts"
 
 import { IconOpacityTransition } from "~/components/ux/transition/icon"
 
-import { getFeedListSort, setFeedListSortBy, setFeedListSortOrder, useFeedListSort } from "../atom"
+import {
+  getFeedListSort,
+  setFeedListSortBy,
+  setFeedListSortOrder,
+  toggleFeedListSortBy,
+  useFeedListSort,
+} from "../atom"
 
 const SORT_LIST = [
   { icon: tw`i-mgc-numbers-90-sort-ascending-cute-re`, by: "count", order: "asc" },
@@ -45,7 +51,7 @@ export const SortButton = () => {
             setOpen(true)
             return
           }
-          setFeedListSortBy(by === "count" ? "alphabetical" : "count")
+          toggleFeedListSortBy()
         }}
         className="center"
       >

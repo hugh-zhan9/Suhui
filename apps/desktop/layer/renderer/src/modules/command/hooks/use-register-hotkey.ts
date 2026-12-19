@@ -22,6 +22,32 @@ const SPECIAL_KEYS_MAPPINGS = {
   "?": "Shift+Slash",
 }
 
+// Elements the browser itself acts on with Space or Enter: it presses them or types into them
+const KEY_HANDLING_ELEMENTS =
+  "button, input, select, summary, textarea, [contenteditable]:not([contenteditable='false'])"
+// A link follows Enter only. Space does nothing to it, so the app's Space shortcut keeps working
+// while a link has the focus, such as a timeline entry that was just clicked.
+const ENTER_HANDLING_ELEMENTS = "a[href]"
+
+// Key presses a shortcut of this module ran a command for
+const commandEvents = new WeakSet<Event>()
+
+/**
+ * Space or Enter on a focused control or field belongs to it. A single-key shortcut on those keys
+ * would otherwise press the wrong thing, such as toggling the audio player instead of opening the
+ * focused menu button. Controls built from other elements, such as menu items, count once they
+ * handled the key themselves.
+ */
+export const isKeyForFocusedControl = (event: KeyboardEvent) => {
+  if (event.key !== " " && event.key !== "Enter") return false
+  if (event.metaKey || event.ctrlKey || event.altKey) return false
+  if (event.defaultPrevented && !commandEvents.has(event)) return true
+  const { target } = event
+  if (!(target instanceof Element)) return false
+  if (target.matches(KEY_HANDLING_ELEMENTS)) return true
+  return event.key === "Enter" && target.matches(ENTER_HANDLING_ELEMENTS)
+}
+
 export const useCommandHotkey = <T extends FollowCommandId>({
   shortcut,
   commandId,
@@ -54,10 +80,14 @@ export const useCommandHotkey = <T extends FollowCommandId>({
       keyMap[nextKey] = (event) => {
         const { target } = event
 
-        if (!options?.forceInputElement && checkIsEditableElement(target as HTMLElement)) {
+        if (
+          !options?.forceInputElement &&
+          (checkIsEditableElement(target as HTMLElement) || isKeyForFocusedControl(event))
+        ) {
           return
         }
 
+        commandEvents.add(event)
         event.preventDefault()
         event.stopPropagation()
 

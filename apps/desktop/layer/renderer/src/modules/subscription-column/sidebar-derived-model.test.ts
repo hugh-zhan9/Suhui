@@ -69,7 +69,7 @@ describe("deriveSidebarModel", () => {
     expect(asc[1]?.subscriptionIds).toEqual(["feed-a", "feed-b"])
   })
 
-  it("preserves alphabetical direction and promotes onboarding only in alphabetical mode", () => {
+  it("sorts alphabetical A to Z for ascending and promotes onboarding only in alphabetical mode", () => {
     const base: SidebarDerivedInput = {
       subscriptionIds: ["charlie", "onboarding", "alpha"],
       categoryBySubscriptionId: { charlie: "feeds", onboarding: "feeds", alpha: "feeds" },
@@ -81,25 +81,24 @@ describe("deriveSidebarModel", () => {
       unreadBySubscriptionId: { alpha: 3, charlie: 2, onboarding: 1 },
       collapsedCategories: new Set(),
       sortMode: "alphabetical",
-      sortDirection: "desc",
+      sortDirection: "asc",
     }
 
     expect(deriveSidebarModel(base)[0]?.subscriptionIds).toEqual(["onboarding", "alpha", "charlie"])
-    expect(deriveSidebarModel({ ...base, sortDirection: "asc" })[0]?.subscriptionIds).toEqual([
+    expect(deriveSidebarModel({ ...base, sortDirection: "desc" })[0]?.subscriptionIds).toEqual([
       "onboarding",
       "charlie",
       "alpha",
     ])
-    expect(deriveSidebarModel({ ...base, sortMode: "unread" })[0]?.subscriptionIds).toEqual([
-      "alpha",
-      "charlie",
-      "onboarding",
-    ])
+    expect(
+      deriveSidebarModel({ ...base, sortMode: "unread", sortDirection: "desc" })[0]
+        ?.subscriptionIds,
+    ).toEqual(["alpha", "charlie", "onboarding"])
   })
 
   it.each([
-    ["desc", ["alpha", "charlie", "bravo"]],
-    ["asc", ["bravo", "charlie", "alpha"]],
+    ["asc", ["alpha", "charlie", "bravo"]],
+    ["desc", ["bravo", "charlie", "alpha"]],
   ] as const)(
     "preserves alphabetical %s category tie behavior for duplicate display titles",
     (sortDirection, expected) => {
@@ -128,8 +127,8 @@ describe("deriveSidebarModel", () => {
   )
 
   it.each([
-    ["desc", ["alpha", "charlie", "bravo"]],
-    ["asc", ["bravo", "charlie", "alpha"]],
+    ["asc", ["alpha", "charlie", "bravo"]],
+    ["desc", ["bravo", "charlie", "alpha"]],
   ] as const)(
     "preserves alphabetical %s feed tie behavior for duplicate display titles",
     (sortDirection, expected) => {

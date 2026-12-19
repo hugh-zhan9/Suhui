@@ -88,6 +88,24 @@ describe("IntegrationService", () => {
     await expect(fsp.stat(path.join(vaultPath, "Ratio 1"))).rejects.toThrow()
   })
 
+  it('replaces the colon in titles like "Q: ..." instead of keeping a drive-like prefix', async () => {
+    vaultPath = await fsp.mkdtemp(path.join(os.tmpdir(), "suhui-obsidian-colon-"))
+    const service = new IntegrationService()
+
+    await expect(
+      service.saveToObsidian(context, {
+        url: "https://example.com",
+        title: "Q: Why does this fail?",
+        content: "content",
+        author: "Suhui",
+        publishedAt: "2026-05-14T04:20:44.405Z",
+        vaultPath,
+      }),
+    ).resolves.toEqual({ success: true })
+
+    await expect(fsp.readdir(vaultPath)).resolves.toEqual(["Q_ Why does this fai.md"])
+  })
+
   // Entry titles come straight from untrusted feeds, and the file name is fed to
   // `path.join`, so separators must never survive sanitization.
   it("keeps a traversal-shaped title inside the vault", async () => {

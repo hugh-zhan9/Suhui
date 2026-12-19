@@ -72,7 +72,8 @@ const orderIds = (ids: string[], input: SidebarDerivedInput) => {
 
   const orderPartition = (partition: string[]) => {
     partition.sort(compareAlphabetically)
-    return input.sortDirection === "desc" ? partition : partition.reverse()
+    // sortByAlphabet orders A to Z, which is ascending
+    return input.sortDirection === "desc" ? partition.reverse() : partition
   }
   return [...orderPartition(onboarding), ...orderPartition(regular)]
 }
@@ -112,7 +113,8 @@ export const createSidebarModelDeriver = () => {
       const regular = categories.filter((category) => !category.onboarding)
       const orderPartition = (partition: WorkingCategory[]) => {
         partition.sort((left, right) => sortByAlphabet(categoryTitle(left), categoryTitle(right)))
-        return input.sortDirection === "desc" ? partition : partition.reverse()
+        // sortByAlphabet orders A to Z, which is ascending
+        return input.sortDirection === "desc" ? partition.reverse() : partition
       }
       categories.splice(
         0,

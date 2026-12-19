@@ -9,9 +9,9 @@ import { tracker } from "@suhui/tracker"
 
 import { getActionLanguage } from "~/atoms/settings/general"
 import { getIntegrationSettings } from "~/atoms/settings/integration"
-import { parseHtml } from "~/lib/parse-html"
 import { toast } from "~/lib/toast"
 
+import { convertHtmlToIntegrationMarkdown } from "./entry-content-markdown"
 import { getFetchAdapter } from "./fetch-adapter"
 import { URLSchemeHandler } from "./url-scheme-handler"
 
@@ -38,21 +38,7 @@ export class CustomIntegrationManager {
    * Get entry content as markdown
    */
   private static async getEntryContentAsMarkdown(entry: EntryModel): Promise<string> {
-    const content = entry.content || ""
-    if (!content) return ""
-
-    try {
-      const [toMarkdown, toMdast, gfmTableToMarkdown] = await Promise.all([
-        import("mdast-util-to-markdown").then((m) => m.toMarkdown),
-        import("hast-util-to-mdast").then((m) => m.toMdast),
-        import("mdast-util-gfm-table").then((m) => m.gfmTableToMarkdown),
-      ])
-      return toMarkdown(toMdast(parseHtml(content).hastTree), {
-        extensions: [gfmTableToMarkdown()],
-      })
-    } catch {
-      return content
-    }
+    return convertHtmlToIntegrationMarkdown(entry.content || "")
   }
 
   /**
@@ -119,8 +105,6 @@ export class CustomIntegrationManager {
       jsonEscape?: boolean
     } = {},
   ): string {
-    let result = template
-
     // Define placeholder mapping
     const placeholders: Record<string, string> = {
       "[title]": context.title,
@@ -133,9 +117,14 @@ export class CustomIntegrationManager {
       "[description]": context.description,
     }
 
-    // Replace each placeholder
-    Object.entries(placeholders).forEach(([placeholder, value]) => {
-      let processedValue = value
+    // Replace all placeholders in one pass, so that a placeholder-like text in a value is kept.
+    // The replacer function also keeps `$` in a value from being read as a replacement pattern.
+    return template.replaceAll(/\[[a-z_]+\]/g, (placeholder) => {
+      let processedValue = placeholders[placeholder]
+
+      if (processedValue === undefined) {
+        return placeholder
+      }
 
       if (options.urlEncode) {
         processedValue = encodeURIComponent(processedValue)
@@ -155,10 +144,8 @@ export class CustomIntegrationManager {
         processedValue = JSON.stringify(processedValue).slice(1, -1)
       }
 
-      result = result.replaceAll(placeholder, processedValue)
+      return processedValue
     })
-
-    return result
   }
 
   /**

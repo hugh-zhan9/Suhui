@@ -24,9 +24,9 @@ import { getActionLanguage } from "~/atoms/settings/general"
 import { getIntegrationSettings, useIntegrationSettingKey } from "~/atoms/settings/integration"
 import { useRouteParams } from "~/hooks/biz/useRouteParams"
 import { ipcServices } from "~/lib/client"
-import { parseHtml } from "~/lib/parse-html"
 import { toast } from "~/lib/toast"
 import { CustomIntegrationManager } from "~/modules/integration/custom-integration-manager"
+import { convertHtmlToIntegrationMarkdown } from "~/modules/integration/entry-content-markdown"
 
 import { useRegisterCommandEffect } from "../hooks/use-register-command"
 import { defineFollowCommand } from "../registry/command"
@@ -256,14 +256,7 @@ const useRegisterInstapaperCommands = () => {
 const getEntryContentAsMarkdown = async (entry: EntryModel) => {
   const isReadabilityReady = getReadabilityStatus()[entry.id] === ReadabilityStatus.SUCCESS
   const content = (isReadabilityReady ? entry.readabilityContent || "" : entry.content) || ""
-  const [toMarkdown, toMdast, gfmTableToMarkdown] = await Promise.all([
-    import("mdast-util-to-markdown").then((m) => m.toMarkdown),
-    import("hast-util-to-mdast").then((m) => m.toMdast),
-    import("mdast-util-gfm-table").then((m) => m.gfmTableToMarkdown),
-  ])
-  return toMarkdown(toMdast(parseHtml(content).hastTree), {
-    extensions: [gfmTableToMarkdown()],
-  })
+  return convertHtmlToIntegrationMarkdown(content)
 }
 
 const useRegisterObsidianCommands = () => {

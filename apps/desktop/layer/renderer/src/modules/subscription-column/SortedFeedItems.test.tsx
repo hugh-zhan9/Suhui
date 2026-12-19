@@ -87,9 +87,9 @@ describe("SortedFeedItems", () => {
   })
 
   it.each([
-    ["desc", ["feed-a", "feed-b", "feed-c"]],
-    ["asc", ["feed-c", "feed-b", "feed-a"]],
-  ] as const)("keeps the current alphabetical %s direction", (order, expected) => {
+    ["asc", ["feed-a", "feed-b", "feed-c"]],
+    ["desc", ["feed-c", "feed-b", "feed-a"]],
+  ] as const)("sorts alphabetical %s as A to Z for ascending", (order, expected) => {
     const ids = ["feed-c", "feed-a", "feed-b"]
     useFeedListSortSelectorMock.mockImplementation((selector: (state: any) => unknown) =>
       selector({ by: "alphabetical", order }),
@@ -111,8 +111,8 @@ describe("SortedFeedItems", () => {
   })
 
   it.each([
-    ["desc", ["feed-a", "feed-c", "feed-b"]],
-    ["asc", ["feed-b", "feed-c", "feed-a"]],
+    ["asc", ["feed-a", "feed-c", "feed-b"]],
+    ["desc", ["feed-b", "feed-c", "feed-a"]],
   ] as const)("keeps duplicate feed-title tie behavior in %s order", (order, expected) => {
     const ids = ["feed-a", "feed-b", "feed-c"]
     useFeedListSortSelectorMock.mockImplementation((selector: (state: any) => unknown) =>
