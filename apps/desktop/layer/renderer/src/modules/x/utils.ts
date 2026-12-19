@@ -1,6 +1,7 @@
 import type { XAccountConnectionState } from "@suhui/shared/x"
 import { isXSourceUrl } from "@suhui/shared/x"
 import type { RuntimeXAccountStatus } from "@suhui/store/runtime"
+import { runtimeClient } from "@suhui/store/runtime"
 
 export const X_ACCOUNT_UPDATED_EVENT = "suhui:x-account-updated"
 
@@ -283,4 +284,246 @@ export function formatCompactCount(count: number): string {
 export function getErrorMessage(error: unknown): string {
   if (error instanceof Error) return error.message
   return String(error)
+}
+
+export type XArticleContentState = "full" | "preview" | "stub"
+
+export interface XArticleHydrateMedia {
+  url: string
+  type: "photo" | "video"
+  preview_image_url?: string
+  width?: number
+  height?: number
+  blurhash?: string
+}
+
+export interface XArticleHydrateResult {
+  entryId: string
+  articleId: string | null
+  articleState: "full" | "preview"
+  title: string
+  description: string | null
+  content: string
+  media: XArticleHydrateMedia[] | null
+}
+
+export interface FetchXEntryArticleOptions {
+  forceRefresh?: boolean
+}
+
+type RuntimeXArticleClient = {
+  fetchEntryArticle?: (
+    entryId: string,
+    options?: FetchXEntryArticleOptions,
+  ) => Promise<XArticleHydrateResult>
+}
+
+const X_ARTICLE_SECTION_RE = /<section\b[^>]+\bclass=["'][^"']*\bx-article\b[^"']*["']/i
+const X_ARTICLE_TWEET_RE = /<article\b[^>]+\bclass=["'][^"']*\bx-article-tweet\b[^"']*["']/i
+const X_ARTICLE_DATA_ID_ATTR_RE = /<[^>]+\bdata-x-article-id\s*=/i
+const X_ARTICLE_DATA_ID_VALUE_RE = /<[^>]+\bdata-x-article-id=["'](\d{1,32})["']/i
+const X_ARTICLE_STATE_FULL_RE = /<[^>]+\bdata-x-article-state=["']full["']/i
+const X_ARTICLE_STATE_PREVIEW_RE = /<[^>]+\bdata-x-article-state=["']preview["']/i
+const X_ARTICLE_URL_RE =
+  /https?:\/\/(?:www\.|mobile\.|m\.)?(?:x|twitter)\.com\/i\/article\/(\d{1,32})\b/i
+const X_ARTICLE_DISPLAY_LINK_RE =
+  /(?:https?:\/\/)?(?:www\.|mobile\.|m\.)?(?:x|twitter)\.com\/i\/article\/[^\s<"'()]+/gi
+const X_ARTICLE_EXACT_DISPLAY_LINK_RE =
+  /^(?:https?:\/\/)?(?:www\.|mobile\.|m\.)?(?:x|twitter)\.com\/i\/article\/\S*$/i
+const X_ARTICLE_STUB_MAX_EXTRA_CHARS = 15
+
+const xArticleAutoAttemptedEntryIds = new Set<string>()
+const xArticleInFlightRequests = new Map<string, Promise<XArticleHydrateResult>>()
+
+export function hasAutoAttemptedXArticle(entryId: string): boolean {
+  return xArticleAutoAttemptedEntryIds.has(entryId)
+}
+
+export function markXArticleAutoAttempted(entryId: string): void {
+  xArticleAutoAttemptedEntryIds.add(entryId)
+}
+
+export function getInFlightXArticleRequest(
+  entryId: string,
+): Promise<XArticleHydrateResult> | undefined {
+  return xArticleInFlightRequests.get(entryId)
+}
+
+export function setInFlightXArticleRequest(
+  entryId: string,
+  request: Promise<XArticleHydrateResult>,
+): void {
+  xArticleInFlightRequests.set(entryId, request)
+}
+
+export function deleteInFlightXArticleRequest(
+  entryId: string,
+  request: Promise<XArticleHydrateResult>,
+): void {
+  if (xArticleInFlightRequests.get(entryId) === request) {
+    xArticleInFlightRequests.delete(entryId)
+  }
+}
+
+/** Test-only helper to clear session-scoped X Article hydration state between test cases. */
+export function __resetXArticleAutoHydrateForTest(): void {
+  xArticleAutoAttemptedEntryIds.clear()
+  xArticleInFlightRequests.clear()
+}
+
+export function isXArticleContent(content?: string | null): boolean {
+  if (!content) return false
+  return (
+    X_ARTICLE_SECTION_RE.test(content) ||
+    X_ARTICLE_TWEET_RE.test(content) ||
+    X_ARTICLE_DATA_ID_ATTR_RE.test(content)
+  )
+}
+
+export function extractXArticleUrl(input: {
+  content?: string | null
+  title?: string | null
+}): string | null {
+  if (input.content) {
+    const urlMatch = X_ARTICLE_URL_RE.exec(input.content)
+    if (urlMatch?.[1]) {
+      return `https://x.com/i/article/${urlMatch[1]}`
+    }
+    const idMatch = X_ARTICLE_DATA_ID_VALUE_RE.exec(input.content)
+    if (idMatch?.[1]) {
+      return `https://x.com/i/article/${idMatch[1]}`
+    }
+  }
+  if (input.title) {
+    const titleMatch = X_ARTICLE_URL_RE.exec(input.title)
+    if (titleMatch?.[1]) {
+      return `https://x.com/i/article/${titleMatch[1]}`
+    }
+  }
+  return null
+}
+
+function stripArticleDisplayLinks(text: string): string {
+  return text.replaceAll(X_ARTICLE_DISPLAY_LINK_RE, " ").replaceAll(/\s+/g, " ").trim()
+}
+
+function isBareXArticleStub(content?: string | null, title?: string | null): boolean {
+  const hasTitleArticleUrl = Boolean(title && X_ARTICLE_URL_RE.test(title))
+  const trimmedContent = content?.trim() ?? ""
+
+  if (!trimmedContent) {
+    if (!hasTitleArticleUrl) return false
+    return stripArticleDisplayLinks(title ?? "").length <= X_ARTICLE_STUB_MAX_EXTRA_CHARS
+  }
+
+  if (typeof DOMParser !== "undefined") {
+    const doc = new DOMParser().parseFromString(trimmedContent, "text/html")
+    for (const node of doc.body.querySelectorAll("script, style, noscript, .x-retweet-banner")) {
+      node.remove()
+    }
+
+    const quoteNodes = Array.from(doc.body.querySelectorAll(".x-quote-tweet"))
+    let hasOuterArticleUrl = false
+    for (const anchor of doc.body.querySelectorAll("a[href]")) {
+      const href = anchor.getAttribute("href") ?? ""
+      if (!X_ARTICLE_URL_RE.test(href)) continue
+      if (!quoteNodes.some((quote) => quote.contains(anchor))) {
+        hasOuterArticleUrl = true
+        break
+      }
+    }
+    if (!hasOuterArticleUrl) {
+      const clone = doc.body.cloneNode(true) as HTMLElement
+      for (const quote of clone.querySelectorAll(".x-quote-tweet")) {
+        quote.remove()
+      }
+      hasOuterArticleUrl = X_ARTICLE_URL_RE.test(clone.textContent ?? "")
+    }
+
+    if (!hasOuterArticleUrl && (!hasTitleArticleUrl || quoteNodes.length > 0)) {
+      return false
+    }
+
+    for (const anchor of doc.body.querySelectorAll("a")) {
+      if (quoteNodes.some((quote) => quote.contains(anchor))) continue
+      const href = anchor.getAttribute("href") ?? ""
+      const text = (anchor.textContent ?? "").trim()
+      if (X_ARTICLE_URL_RE.test(href) || X_ARTICLE_EXACT_DISPLAY_LINK_RE.test(text)) {
+        anchor.remove()
+      }
+    }
+
+    const remaining = stripArticleDisplayLinks(doc.body.textContent ?? "")
+    return remaining.length <= X_ARTICLE_STUB_MAX_EXTRA_CHARS
+  }
+
+  // Regex fallback when DOMParser is unavailable
+  const hasQuote = /<blockquote\b[^>]+\bclass=["'][^"']*\bx-quote-tweet\b[^"']*["']/i.test(
+    trimmedContent,
+  )
+  const withoutQuote = trimmedContent.replaceAll(
+    /<blockquote\b[^>]+\bclass=["'][^"']*\bx-quote-tweet\b[^"']*["'][^>]*>[\s\S]*?<\/blockquote>/gi,
+    " ",
+  )
+  const hasOuterArticleUrl = X_ARTICLE_URL_RE.test(withoutQuote)
+  if (!hasOuterArticleUrl && (!hasTitleArticleUrl || hasQuote)) {
+    return false
+  }
+
+  const withoutRetweetAndArticleAnchors = trimmedContent
+    .replaceAll(/<(script|style|noscript)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
+    .replaceAll(
+      /<div\b[^>]+\bclass=["'][^"']*\bx-retweet-banner\b[^"']*["'][^>]*>[\s\S]*?<\/div>/gi,
+      " ",
+    )
+    .replaceAll(/<a\b[^>]+\bhref=["'][^"']*\/i\/article\/\d[^"']*["'][^>]*>[\s\S]*?<\/a>/gi, " ")
+    .replaceAll(/<[^>]+>/g, " ")
+
+  const remaining = stripArticleDisplayLinks(withoutRetweetAndArticleAnchors)
+  return remaining.length <= X_ARTICLE_STUB_MAX_EXTRA_CHARS
+}
+
+export function getXArticleContentState(
+  content?: string | null,
+  title?: string | null,
+): XArticleContentState | null {
+  if (content) {
+    if (X_ARTICLE_STATE_FULL_RE.test(content)) return "full"
+    if (X_ARTICLE_STATE_PREVIEW_RE.test(content)) return "preview"
+    if (isXArticleContent(content)) return null
+  }
+  return isBareXArticleStub(content, title) ? "stub" : null
+}
+
+export function needsXArticleHydration(input: {
+  content?: string | null
+  title?: string | null
+}): boolean {
+  const state = getXArticleContentState(input.content, input.title)
+  return state === "stub" || state === "preview"
+}
+
+export function sanitizeXArticleErrorMessage(raw: string): string {
+  const cleaned = raw
+    .replaceAll(/\b(auth_token|ct0|cookie|authorization)\s*[:=]\s*[^\s;,]+/gi, "$1=[redacted]")
+    .replaceAll(/\bBearer\s+[\w.~+/=-]+/gi, "Bearer [redacted]")
+    .replaceAll(/\s+/g, " ")
+    .trim()
+  if (!cleaned) return "请求失败，请稍后重试"
+  return cleaned.length > 240 ? `${cleaned.slice(0, 237)}...` : cleaned
+}
+
+export async function fetchXEntryArticle(
+  entryId: string,
+  options?: FetchXEntryArticleOptions,
+): Promise<XArticleHydrateResult> {
+  const xClient = (runtimeClient as { x?: RuntimeXArticleClient }).x
+  const fetcher =
+    typeof xClient?.fetchEntryArticle === "function" ? xClient.fetchEntryArticle : null
+  if (!fetcher) {
+    throw new Error("当前版本暂不支持自动加载 X 长文，请稍后重试或在 X 中阅读")
+  }
+  return options === undefined
+    ? fetcher.call(xClient, entryId)
+    : fetcher.call(xClient, entryId, options)
 }

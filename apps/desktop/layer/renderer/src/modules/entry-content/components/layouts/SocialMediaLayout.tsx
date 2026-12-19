@@ -24,8 +24,14 @@ import { toast } from "~/lib/toast"
 import { extractSurroundingSentence } from "~/lib/vocab-echo"
 import { EntryVocabEchoLayer } from "~/modules/vocab/EntryVocabEchoLayer"
 import { VocabLookupPopover } from "~/modules/vocab/VocabLookupPopover"
-import { isXEntry, resolveXExternalUrl } from "~/modules/x/utils"
+import {
+  getXArticleContentState,
+  isXArticleContent,
+  isXEntry,
+  resolveXExternalUrl,
+} from "~/modules/x/utils"
 import { XAccountBanner } from "~/modules/x/XAccountBanner"
+import { XArticleStatusBar } from "~/modules/x/XArticleStatusBar"
 import type { XReplyVocabLookupRequest } from "~/modules/x/XRepliesSection"
 import { XRepliesSection } from "~/modules/x/XRepliesSection"
 import { XUnfollowButton } from "~/modules/x/XUnfollowButton"
@@ -93,6 +99,8 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
     guid: state.guid,
     author: state.author,
     authorUrl: state.authorUrl,
+    content: state.content,
+    title: state.title,
   }))
   const feed = useFeedById(entry?.feedId)
 
@@ -165,17 +173,20 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
 
   if (!entry || !feed) return null
 
-  const disableInlineMedia = shouldDisableInlineMediaInSocialLayout({
-    noMedia: !!noMedia,
-    mediaCount: entry?.media?.length ?? 0,
-  })
-
   const xEntry = isXEntry({
     url: entry.url,
     guid: entry.guid,
     feedUrl: feed.url,
   })
   const xExternalUrl = xEntry ? resolveXExternalUrl(entry) : null
+  const isArticle = xEntry && isXArticleContent(entry.content)
+  const articleState = xEntry ? getXArticleContentState(entry.content, entry.title) : null
+
+  const disableInlineMedia = shouldDisableInlineMediaInSocialLayout({
+    noMedia: !!noMedia,
+    mediaCount: entry?.media?.length ?? 0,
+    isXArticle: isArticle,
+  })
 
   return (
     <div className={cn(readableContentMaxWidthClassName, "mx-auto space-y-5 pb-20 pt-12")}>
@@ -209,6 +220,15 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
         )}
       </div>
 
+      {xEntry && (
+        <XArticleStatusBar
+          entryId={entryId}
+          content={entry.content}
+          title={entry.title}
+          externalUrl={xExternalUrl}
+        />
+      )}
+
       {/* Main content wrapped in ShadowDOM with selection toolbar & highlight painting */}
       <WrappedElementProvider boundingDetection>
         <div className="max-w-full cursor-auto">
@@ -221,12 +241,16 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
             >
               {!!customCSS && <MemoedDangerousHTMLStyle>{customCSS}</MemoedDangerousHTMLStyle>}
 
-              <article>
+              <article data-x-article-state={articleState ?? undefined}>
                 <ContentBody
                   entryId={entryId}
                   translation={translation}
                   compact={compact}
-                  className="text-base leading-relaxed"
+                  className={cn(
+                    "text-base leading-relaxed",
+                    isArticle && "x-article-prose",
+                    articleState === "preview" && "x-article-prose-preview",
+                  )}
                   noMedia={disableInlineMedia}
                 />
               </article>
@@ -295,8 +319,9 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
         </div>
       </WrappedElementProvider>
 
-      {/* Media gallery */}
-      {entry.media &&
+      {/* Media gallery (skipped for X Articles where cover & inline figures render in-place) */}
+      {!isArticle &&
+        entry.media &&
         entry.media.length > 0 &&
         !noMedia &&
         entry.media.map((m) => (

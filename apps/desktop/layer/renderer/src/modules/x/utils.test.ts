@@ -1,16 +1,23 @@
+import { runtimeClient } from "@suhui/store/runtime"
 import { describe, expect, it, vi } from "vitest"
 
 import {
   buildXProfileUrl,
   buildXReplyPermalink,
+  extractXArticleUrl,
   extractXAuthorHandle,
+  fetchXEntryArticle,
   formatCompactCount,
   formatXRateLimitReset,
+  getXArticleContentState,
   getXConnectionState,
   htmlToPlainText,
   isXAccountWarningState,
+  isXArticleContent,
   isXEntry,
+  needsXArticleHydration,
   resolveXExternalUrl,
+  sanitizeXArticleErrorMessage,
 } from "./utils"
 
 describe("modules/x/utils", () => {
@@ -171,5 +178,137 @@ describe("modules/x/utils", () => {
     expect(extractXAuthorHandle({ author: "alice@example.com" })).toBeNull()
     expect(extractXAuthorHandle({ author: "Just Display Name" })).toBeNull()
     expect(extractXAuthorHandle({ url: "https://example.com/karpathy/status/123" })).toBeNull()
+  })
+
+  it("identifies rendered X Article HTML reliably without false positives on regular tweets or literal text", () => {
+    expect(
+      isXArticleContent(
+        '<article class="x-tweet x-article-tweet" data-x-tweet-id="1" data-x-article-id="2134"><section class="x-article" data-x-article-id="2134" data-x-article-state="full"><h1>Title</h1></section></article>',
+      ),
+    ).toBe(true)
+    expect(isXArticleContent('<section class="x-article"><p>Preview</p></section>')).toBe(true)
+    expect(isXArticleContent('<div data-x-article-id="2134266264524890112"></div>')).toBe(true)
+    expect(
+      isXArticleContent('<article class="x-tweet x-article-tweet"><p>Body</p></article>'),
+    ).toBe(true)
+
+    expect(
+      isXArticleContent(
+        '<article class="x-tweet"><div class="x-tweet-body"><p><a href="https://x.com/i/article/2134266264524890112">x.com/i/article/2134…</a></p></div></article>',
+      ),
+    ).toBe(false)
+    expect(isXArticleContent("<p>Discussing data-x-article-id=123 in plain text</p>")).toBe(false)
+    expect(isXArticleContent(null)).toBe(false)
+    expect(isXArticleContent()).toBe(false)
+  })
+
+  it("classifies X Article content states (full, preview, stub, null) and protects commentary/quote tweets", () => {
+    const fullHtml =
+      '<article class="x-tweet x-article-tweet" data-x-article-id="100"><section class="x-article" data-x-article-id="100" data-x-article-state="full"><h1 class="x-article-title">Deep Dive</h1><div class="x-article-body"><p>See also https://x.com/i/article/999</p></div></section></article>'
+    const previewHtml =
+      '<article class="x-tweet x-article-tweet" data-x-article-id="100"><section class="x-article" data-x-article-id="100" data-x-article-state="preview"><p>Preview snippet</p></section></article>'
+    const legacyStubHtml =
+      '<article class="x-tweet" data-x-tweet-id="9001" data-x-author-handle="blackanger"><div class="x-tweet-body"><p><a href="https://x.com/i/article/2134266264524890112" target="_blank" rel="noopener noreferrer">x.com/i/article/2134…</a></p></div></article>'
+    const retweetedStubHtml =
+      '<article class="x-tweet"><div class="x-retweet-banner" data-x-retweeted-by="alice">Retweeted by Alice (@alice)</div><div class="x-tweet-body"><p><a href="https://mobile.x.com/i/article/2134266264524890112">x.com/i/article/2134…</a></p></div></article>'
+    const shortLeadInStubHtml =
+      '<article class="x-tweet"><div class="x-tweet-body"><p>新文章：<a href="https://twitter.com/i/article/2134266264524890112">x.com/i/article/2134…</a></p></div></article>'
+    const commentaryTweetHtml =
+      '<article class="x-tweet"><div class="x-tweet-body"><p>Really thoughtful essay on database internals and storage engines, worth reading end to end: <a href="https://x.com/i/article/2134266264524890112">x.com/i/article/2134…</a></p></div></article>'
+    const quoteArticleTweetHtml =
+      '<article class="x-tweet"><div class="x-tweet-body"><p>Recommended</p></div><blockquote class="x-quote-tweet" data-x-quote-id="222"><header class="x-quote-header"><strong>Bob</strong> <a href="https://x.com/bob/status/222">@bob</a></header><div class="x-quote-body"><p><a href="https://x.com/i/article/2134266264524890112">x.com/i/article/2134…</a></p></div></blockquote></article>'
+
+    expect(getXArticleContentState(fullHtml)).toBe("full")
+    expect(needsXArticleHydration({ content: fullHtml })).toBe(false)
+
+    expect(getXArticleContentState(previewHtml)).toBe("preview")
+    expect(needsXArticleHydration({ content: previewHtml })).toBe(true)
+
+    expect(getXArticleContentState(legacyStubHtml)).toBe("stub")
+    expect(
+      getXArticleContentState(legacyStubHtml, "https://x.com/i/article/2134266264524890112"),
+    ).toBe("stub")
+    expect(
+      needsXArticleHydration({
+        content: legacyStubHtml,
+        title: "https://x.com/i/article/2134266264524890112",
+      }),
+    ).toBe(true)
+
+    expect(getXArticleContentState(retweetedStubHtml)).toBe("stub")
+    expect(getXArticleContentState(shortLeadInStubHtml)).toBe("stub")
+    expect(getXArticleContentState(null, "https://x.com/i/article/2134266264524890112")).toBe(
+      "stub",
+    )
+
+    // Long commentary linking someone else's X Article is NOT treated as an auto-hydrate stub
+    expect(getXArticleContentState(commentaryTweetHtml)).toBeNull()
+    expect(needsXArticleHydration({ content: commentaryTweetHtml })).toBe(false)
+
+    // Quote tweet referencing an article is NOT treated as a stub of the outer tweet
+    expect(getXArticleContentState(quoteArticleTweetHtml)).toBeNull()
+    expect(needsXArticleHydration({ content: quoteArticleTweetHtml })).toBe(false)
+
+    // Regular tweet without any article link
+    expect(getXArticleContentState("<article class='x-tweet'><p>Hello</p></article>")).toBeNull()
+  })
+
+  it("extracts canonical X Article URLs and sanitizes secret-bearing error messages", () => {
+    expect(
+      extractXArticleUrl({
+        content: '<a href="https://m.twitter.com/i/article/2134266264524890112">link</a>',
+      }),
+    ).toBe("https://x.com/i/article/2134266264524890112")
+    expect(
+      extractXArticleUrl({
+        content: '<section class="x-article" data-x-article-id="2134266264524890112"></section>',
+      }),
+    ).toBe("https://x.com/i/article/2134266264524890112")
+    expect(
+      extractXArticleUrl({
+        content: null,
+        title: "https://x.com/i/article/2134266264524890112",
+      }),
+    ).toBe("https://x.com/i/article/2134266264524890112")
+    expect(extractXArticleUrl({ content: "<p>Hello</p>", title: "Hello" })).toBeNull()
+
+    expect(
+      sanitizeXArticleErrorMessage(
+        "Request failed with auth_token=supersecret123; ct0=csrftoken456; Bearer tok_abc.def",
+      ),
+    ).toBe("Request failed with auth_token=[redacted]; ct0=[redacted]; Bearer [redacted]")
+    expect(sanitizeXArticleErrorMessage("   ")).toBe("请求失败，请稍后重试")
+  })
+
+  it("forwards fetchXEntryArticle through runtimeClient.x adapter and throws cleanly if unavailable", async () => {
+    const xBag = runtimeClient.x as Record<string, unknown>
+    const previous = xBag.fetchEntryArticle
+    try {
+      delete xBag.fetchEntryArticle
+      await expect(fetchXEntryArticle("entry-1")).rejects.toThrow("暂不支持自动加载 X 长文")
+
+      const mockResult = {
+        entryId: "entry-1",
+        articleId: "2134266264524890112",
+        articleState: "full" as const,
+        title: "Full Article",
+        description: "Summary",
+        content: '<section class="x-article" data-x-article-state="full"><h1>Full</h1></section>',
+        media: null,
+      }
+      const spy = vi.fn().mockResolvedValue(mockResult)
+      xBag.fetchEntryArticle = spy
+
+      await expect(fetchXEntryArticle("entry-1", { forceRefresh: true })).resolves.toEqual(
+        mockResult,
+      )
+      expect(spy).toHaveBeenCalledWith("entry-1", { forceRefresh: true })
+    } finally {
+      if (previous === undefined) {
+        delete xBag.fetchEntryArticle
+      } else {
+        xBag.fetchEntryArticle = previous
+      }
+    }
   })
 })

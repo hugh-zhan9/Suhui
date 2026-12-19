@@ -19,6 +19,8 @@ let mockEntry: {
   guid?: string | null
   author?: string | null
   authorUrl?: string | null
+  content?: string | null
+  title?: string | null
 } | null = null
 
 let mockFeed: { id: string; url: string; title?: string } | null = null
@@ -40,7 +42,9 @@ const vocabLookupPopoverSpy = vi.fn()
 const toolbarSpy = vi.fn()
 const repliesSpy = vi.fn()
 const accountBannerSpy = vi.fn()
+const articleStatusBarSpy = vi.fn()
 const unfollowButtonSpy = vi.fn()
+const contentBodySpy = vi.fn()
 const mediaSpy = vi.fn()
 const videoPlayerSpy = vi.fn()
 const createHighlightSpy = vi.fn()
@@ -180,13 +184,18 @@ vi.mock("./shared/AuthorHeader", () => ({
 }))
 
 vi.mock("./shared/ContentBody", () => ({
-  ContentBody: ({ entryId }: { entryId: string }) => (
-    <div
-      data-testid="content-body"
-      data-entry-id={entryId}
-      dangerouslySetInnerHTML={{ __html: mockTweetHtml }}
-    />
-  ),
+  ContentBody: (props: any) => {
+    contentBodySpy(props)
+    return (
+      <div
+        data-testid="content-body"
+        data-entry-id={props.entryId}
+        data-no-media={String(!!props.noMedia)}
+        className={props.className}
+        dangerouslySetInnerHTML={{ __html: mockTweetHtml }}
+      />
+    )
+  },
 }))
 
 vi.mock("~/modules/x/XRepliesSection", () => ({
@@ -200,6 +209,19 @@ vi.mock("~/modules/x/XAccountBanner", () => ({
   XAccountBanner: (props: any) => {
     accountBannerSpy(props)
     return <div data-testid="x-account-banner-mock" />
+  },
+}))
+
+vi.mock("~/modules/x/XArticleStatusBar", () => ({
+  XArticleStatusBar: (props: any) => {
+    articleStatusBarSpy(props)
+    return (
+      <div
+        data-testid="x-article-status-bar-mock"
+        data-entry-id={props.entryId}
+        data-external-url={props.externalUrl ?? ""}
+      />
+    )
   },
 }))
 
@@ -553,6 +575,7 @@ describe("SocialMediaLayout", () => {
     )
 
     unfollowButtonSpy.mockClear()
+    articleStatusBarSpy.mockClear()
     mockFeed = {
       id: "feed-masto-1",
       url: "https://mastodon.social/@user.rss",
@@ -569,5 +592,88 @@ describe("SocialMediaLayout", () => {
     await act(async () => root.render(<SocialMediaLayout entryId="entry-masto-1" />))
     expect(container.querySelector('[data-testid="x-unfollow-button-mock"]')).toBeNull()
     expect(unfollowButtonSpy).not.toHaveBeenCalled()
+    expect(container.querySelector('[data-testid="x-article-status-bar-mock"]')).toBeNull()
+    expect(articleStatusBarSpy).not.toHaveBeenCalled()
+  })
+
+  it("preserves inline media and skips duplicate bottom gallery for X Articles while mounting XArticleStatusBar", async () => {
+    const articleHtml =
+      '<article class="x-tweet x-article-tweet" data-x-tweet-id="1800000010" data-x-article-id="2134266264524890112"><section class="x-article" data-x-article-id="2134266264524890112" data-x-article-state="full"><figure class="x-article-cover"><img src="https://pbs.twimg.com/media/cover.jpg" /></figure><h1 class="x-article-title">Deep Systems Notes</h1><div class="x-article-body"><p>Paragraph 1</p><figure class="x-article-media"><img src="https://pbs.twimg.com/media/diagram.jpg" /></figure></div></section></article>'
+    mockTweetHtml = articleHtml
+    mockEntry = {
+      feedId: "feed-x-1",
+      url: "https://x.com/blackanger/status/1800000010",
+      guid: "x:tweet:1800000010",
+      author: "Blackanger (@blackanger)",
+      authorUrl: "https://x.com/blackanger",
+      title: "Deep Systems Notes",
+      content: articleHtml,
+      media: [
+        { url: "https://pbs.twimg.com/media/cover.jpg", type: "photo" },
+        { url: "https://pbs.twimg.com/media/diagram.jpg", type: "photo" },
+      ],
+    }
+
+    await act(async () => root.render(<SocialMediaLayout entryId="entry-x-article-1" />))
+
+    // Inline media MUST stay enabled for X Articles so cover & figures render in-place
+    expect(contentBodySpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        entryId: "entry-x-article-1",
+        noMedia: false,
+        className: expect.stringContaining("x-article-prose"),
+      }),
+    )
+
+    // Bottom gallery MUST be skipped to avoid duplicating cover & inline images
+    expect(container.querySelector('[data-testid="tweet-media"]')).toBeNull()
+    expect(container.querySelector('[data-testid="tweet-video-player"]')).toBeNull()
+    expect(mediaSpy).not.toHaveBeenCalled()
+    expect(videoPlayerSpy).not.toHaveBeenCalled()
+
+    // XArticleStatusBar is mounted with entry context
+    expect(articleStatusBarSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        entryId: "entry-x-article-1",
+        content: articleHtml,
+        title: "Deep Systems Notes",
+        externalUrl: "https://x.com/blackanger/status/1800000010",
+      }),
+    )
+
+    // Explicit noMedia prop still disables inline media even for X Articles
+    await act(async () => root.render(<SocialMediaLayout entryId="entry-x-article-1" noMedia />))
+    expect(contentBodySpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        entryId: "entry-x-article-1",
+        noMedia: true,
+      }),
+    )
+    expect(container.querySelector('[data-testid="tweet-media"]')).toBeNull()
+  })
+
+  it("keeps standard photo tweet inline-media suppression and bottom gallery unchanged", async () => {
+    const regularTweetHtml =
+      '<article class="x-tweet" data-x-tweet-id="1800000011"><div class="x-tweet-body"><p>Photo update</p><figure class="x-tweet-media"><img src="https://pbs.twimg.com/media/photo1.jpg" /></figure></div></article>'
+    mockTweetHtml = regularTweetHtml
+    mockEntry = {
+      feedId: "feed-x-1",
+      url: "https://x.com/karpathy/status/1800000011",
+      guid: "x:tweet:1800000011",
+      content: regularTweetHtml,
+      title: "Photo update",
+      media: [{ url: "https://pbs.twimg.com/media/photo1.jpg", type: "photo" }],
+    }
+
+    await act(async () => root.render(<SocialMediaLayout entryId="entry-x-photo-1" />))
+
+    expect(contentBodySpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        entryId: "entry-x-photo-1",
+        noMedia: true,
+      }),
+    )
+    expect(container.querySelector('[data-testid="tweet-media"]')).not.toBeNull()
+    expect(mediaSpy).toHaveBeenCalledTimes(1)
   })
 })

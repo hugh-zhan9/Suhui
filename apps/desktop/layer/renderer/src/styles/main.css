@@ -3,6 +3,83 @@
 @import "./scrollbar.css";
 @import "./cursor.css";
 
+/* X Article editorial presentation (loaded into ShadowDOM via injectHostStyles) */
+.x-article {
+  display: block;
+}
+
+.x-article-media,
+.x-article-prose figure {
+  margin-block: 1.5rem;
+  text-align: center;
+}
+
+.x-article-media img,
+.x-article-prose figure img {
+  margin-inline: auto;
+  border-radius: 0.75rem;
+}
+
+.x-article-media figcaption,
+.x-article-prose figure figcaption {
+  @apply text-text-secondary;
+  margin-top: 0.625rem;
+  text-align: center;
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+.x-article-cover,
+.x-article-prose > section > figure:first-child {
+  margin-top: 0;
+  margin-bottom: 1.5rem;
+}
+
+.x-article-prose > section > figure:first-child > span {
+  margin-block: 0;
+}
+
+.x-article-cover img,
+.x-article-prose > section > figure:first-child img {
+  border-radius: 0.75rem;
+  width: 100%;
+  max-height: 28rem;
+  object-fit: cover;
+}
+
+.x-article-title,
+.x-article-prose > section > h1 {
+  margin-top: 0.25rem;
+  margin-bottom: 1.25rem;
+  font-size: 1.75rem;
+  line-height: 1.28;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+
+.x-article-preview,
+.x-article-prose-preview > section {
+  @apply border border-border bg-fill-quaternary/60;
+  border-radius: 0.75rem;
+  padding: 1.125rem 1.25rem;
+}
+
+.x-article-tweet-embed,
+.x-link-card,
+.x-quote-tweet {
+  @apply border border-border bg-fill-quaternary/50;
+  margin-block: 1.25rem;
+  border-radius: 0.75rem;
+  padding: 0.875rem 1rem;
+  font-style: normal;
+}
+
+.x-article-prose blockquote {
+  @apply border-border;
+  font-style: normal;
+}
+
 @media print {
   html,
   body,
