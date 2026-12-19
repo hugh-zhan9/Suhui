@@ -424,6 +424,133 @@ public struct SuhuiAPIClient: Sendable {
         return response.items
     }
 
+    // MARK: - Vocabulary API
+
+    public func listVocab(
+        lang: String? = nil,
+        status: VocabStatus? = nil,
+        sourceType: VocabSourceFilter? = nil,
+        query: String? = nil,
+        limit: Int? = nil,
+        offset: Int? = nil,
+        includeDeleted: Bool? = nil
+    ) async throws -> VocabListResult {
+        try await data("GET", "/api/vocab", query: [
+            ("lang", lang),
+            ("status", status?.rawValue),
+            ("sourceType", sourceType?.rawValue),
+            ("query", query),
+            ("limit", limit.map(String.init)),
+            ("offset", offset.map(String.init)),
+            ("includeDeleted", includeDeleted.map(String.init)),
+        ])
+    }
+
+    @discardableResult
+    public func upsertVocab(_ input: VocabUpsertInput) async throws -> VocabItem {
+        let encoded = try JSONEncoder().encode(input)
+        let response: Envelope<VocabItemOrWrapped> = try await request("POST", "/api/vocab", encodedBody: encoded)
+        return response.data.item
+    }
+
+    @discardableResult
+    public func updateVocab(id: String, patch: VocabUpdateInput) async throws -> VocabItem {
+        let encoded = try JSONEncoder().encode(patch)
+        let response: Envelope<VocabItem> = try await request(
+            "PATCH", "/api/vocab/\(pathSegment(id))", encodedBody: encoded
+        )
+        return response.data
+    }
+
+    public func deleteVocab(id: String) async throws {
+        let _: Acknowledgment = try await request("DELETE", "/api/vocab/\(pathSegment(id))")
+    }
+
+    @discardableResult
+    public func attachVocabContext(
+        vocabId: String,
+        input: VocabContextAttachInput
+    ) async throws -> VocabContext {
+        let encoded = try JSONEncoder().encode(input)
+        let response: Envelope<VocabContext> = try await request(
+            "POST", "/api/vocab/\(pathSegment(vocabId))/contexts", encodedBody: encoded
+        )
+        return response.data
+    }
+
+    @discardableResult
+    public func reviewVocab(
+        id: String,
+        rating: VocabReviewRating,
+        reviewedAt: Int64? = nil
+    ) async throws -> VocabItem {
+        let wrapped: VocabItemOrWrapped = try await data("POST", "/api/vocab/\(pathSegment(id))/review", body: [
+            "rating": rating.rawValue,
+            "now": reviewedAt,
+        ])
+        return wrapped.item
+    }
+
+    public func explainVocabInContext(_ input: AiContextExplanationInput) async throws -> AiContextExplanation {
+        let encoded = try JSONEncoder().encode(input)
+        let response: Envelope<AiContextExplanation> = try await request(
+            "POST", "/api/vocab/ai-explain", encodedBody: encoded, timeoutInterval: 120
+        )
+        return response.data
+    }
+
+    // MARK: - X Client API
+
+    public func getXStatus() async throws -> XAccountStatus {
+        try await data("GET", "/api/x/status")
+    }
+
+    @discardableResult
+    public func setXSession(_ input: XSessionInput) async throws -> XAccountStatus {
+        let encoded = try JSONEncoder().encode(input)
+        let response: Envelope<XAccountStatus> = try await request("PUT", "/api/x/session", encodedBody: encoded)
+        return response.data
+    }
+
+    @discardableResult
+    public func setXSession(
+        authToken: String,
+        ct0: String,
+        userHandle: String? = nil,
+        userName: String? = nil,
+        userAvatar: String? = nil
+    ) async throws -> XAccountStatus {
+        try await setXSession(XSessionInput(
+            authToken: authToken,
+            ct0: ct0,
+            userHandle: userHandle,
+            userName: userName,
+            userAvatar: userAvatar
+        ))
+    }
+
+    public func deleteXSession() async throws {
+        let _: Acknowledgment = try await request("DELETE", "/api/x/session")
+    }
+
+    public func listXLists() async throws -> [XListSummary] {
+        try await data("GET", "/api/x/lists", timeoutInterval: 30)
+    }
+
+    @discardableResult
+    public func fetchXEntryReplies(entryId: String, force: Bool? = nil) async throws -> [XReplyItem] {
+        let body: [String: Any?]? = force.map { ["force": $0, "forceRefresh": $0] }
+        return try await data(
+            "POST", "/api/x/entries/\(pathSegment(entryId))/replies", body: body, timeoutInterval: 60
+        )
+    }
+
+    public func getXEntryReplies(entryId: String, orderBy: String? = nil) async throws -> [XReplyItem] {
+        try await data(
+            "GET", "/api/x/entries/\(pathSegment(entryId))/replies", query: [("orderBy", orderBy)]
+        )
+    }
+
     private func data<Value: Decodable>(
         _ method: String, _ path: String, query: [(String, String?)] = [], body: [String: Any?]? = nil,
         timeoutInterval: TimeInterval = 15
@@ -521,6 +648,20 @@ private struct ReadabilityResponse: Decodable { let content: String? }
 private struct TranslationResponse: Decodable { let translatedText: String }
 private struct ReadStatesResponse: Decodable { let states: [String: RemoteReadState] }
 private struct BatchContentResponse: Decodable { let items: [RemoteBatchContentItem] }
+private struct VocabItemOrWrapped: Decodable {
+    let item: VocabItem
+
+    private enum CodingKeys: String, CodingKey { case item }
+
+    init(from decoder: Decoder) throws {
+        if let container = try? decoder.container(keyedBy: CodingKeys.self),
+           let wrapped = try container.decodeIfPresent(VocabItem.self, forKey: .item) {
+            item = wrapped
+        } else {
+            item = try VocabItem(from: decoder)
+        }
+    }
+}
 
 private struct ErrorEnvelope: Decodable {
     let error: Payload

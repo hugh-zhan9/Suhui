@@ -29,8 +29,13 @@ public actor SyncEngine {
 
     private func replayPendingOps() async throws -> Bool {
         var didRequest = false
-        let pending = try await store.loadPendingOps()
-        for op in pending where !op.hasConflict {
+        var processedIDs = Set<String>()
+        while true {
+            let pending = try await store.loadPendingOps()
+            guard let op = pending.first(where: { !$0.hasConflict && !processedIDs.contains($0.id) }) else {
+                break
+            }
+            processedIDs.insert(op.id)
             try Task.checkCancellation()
             do {
                 try await replay(op)
@@ -139,6 +144,20 @@ public actor SyncEngine {
         case let .relocateHighlights(entryId):
             let highlights = try await api.relocateHighlights(entryId: entryId)
             try await store.applyRelocatedHighlights(highlights)
+        case let .upsertVocab(input):
+            let item = try await api.upsertVocab(input)
+            return try await store.finishVocabOp(op, item: item)
+        case let .updateVocab(id, patch):
+            let item = try await api.updateVocab(id: id, patch: patch)
+            return try await store.finishVocabOp(op, item: item)
+        case let .reviewVocab(id, rating, reviewedAt):
+            let item = try await api.reviewVocab(id: id, rating: rating, reviewedAt: reviewedAt)
+            return try await store.finishVocabOp(op, item: item)
+        case let .deleteVocab(id):
+            try await api.deleteVocab(id: id)
+        case let .attachVocabContext(input):
+            let context = try await api.attachVocabContext(vocabId: input.vocabId, input: input)
+            return try await store.finishVocabContextOp(op, context: context)
         }
         try await store.removePendingOp(id: op.id)
     }

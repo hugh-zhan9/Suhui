@@ -468,6 +468,8 @@ public struct GeneratedEntryTranslation: Codable, Sendable, Equatable {
     }
 }
 
+public typealias SyncDeltaResponse = RemoteSyncDelta
+
 public struct RemoteSyncDelta: Codable, Sendable, Equatable {
     public let serverTime: Int64
     public let subscriptions: [SubscriptionItem]
@@ -479,6 +481,8 @@ public struct RemoteSyncDelta: Codable, Sendable, Equatable {
     public let hasMoreEntries: Bool
     public let nextEntryCursor: String?
     public let annotations: EntryAnnotations
+    public let vocabItems: [VocabItem]?
+    public let vocabContexts: [VocabContext]?
 
     public init(
         serverTime: Int64,
@@ -490,7 +494,9 @@ public struct RemoteSyncDelta: Codable, Sendable, Equatable {
         entries: [EntrySummary],
         hasMoreEntries: Bool,
         nextEntryCursor: String? = nil,
-        annotations: EntryAnnotations
+        annotations: EntryAnnotations,
+        vocabItems: [VocabItem]? = nil,
+        vocabContexts: [VocabContext]? = nil
     ) {
         self.serverTime = serverTime
         self.subscriptions = subscriptions
@@ -502,6 +508,57 @@ public struct RemoteSyncDelta: Codable, Sendable, Equatable {
         self.hasMoreEntries = hasMoreEntries
         self.nextEntryCursor = nextEntryCursor
         self.annotations = annotations
+        self.vocabItems = vocabItems
+        self.vocabContexts = vocabContexts
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case serverTime, subscriptions, feeds, unread, collections, readingQueue
+        case entries, hasMoreEntries, nextEntryCursor, annotations
+        case vocabItems, vocabContexts
+    }
+
+    private enum NestedVocabKeys: String, CodingKey {
+        case vocab
+    }
+
+    private struct NestedVocabPayload: Decodable {
+        let items: [VocabItem]?
+        let contexts: [VocabContext]?
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let nested = try decoder.container(keyedBy: NestedVocabKeys.self)
+        serverTime = try values.decode(Int64.self, forKey: .serverTime)
+        subscriptions = try values.decode([SubscriptionItem].self, forKey: .subscriptions)
+        feeds = try values.decode([FeedItem].self, forKey: .feeds)
+        unread = try values.decode([UnreadCountItem].self, forKey: .unread)
+        collections = try values.decode([CollectionItem].self, forKey: .collections)
+        readingQueue = try values.decode([ReadingQueueItem].self, forKey: .readingQueue)
+        entries = try values.decode([EntrySummary].self, forKey: .entries)
+        hasMoreEntries = try values.decode(Bool.self, forKey: .hasMoreEntries)
+        nextEntryCursor = try values.decodeIfPresent(String.self, forKey: .nextEntryCursor)
+        annotations = try values.decode(EntryAnnotations.self, forKey: .annotations)
+        let nestedVocab = try nested.decodeIfPresent(NestedVocabPayload.self, forKey: .vocab)
+        vocabItems = try values.decodeIfPresent([VocabItem].self, forKey: .vocabItems) ?? nestedVocab?.items
+        vocabContexts = try values.decodeIfPresent([VocabContext].self, forKey: .vocabContexts) ?? nestedVocab?.contexts
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(serverTime, forKey: .serverTime)
+        try values.encode(subscriptions, forKey: .subscriptions)
+        try values.encode(feeds, forKey: .feeds)
+        try values.encode(unread, forKey: .unread)
+        try values.encode(collections, forKey: .collections)
+        try values.encode(readingQueue, forKey: .readingQueue)
+        try values.encode(entries, forKey: .entries)
+        try values.encode(hasMoreEntries, forKey: .hasMoreEntries)
+        try values.encodeIfPresent(nextEntryCursor, forKey: .nextEntryCursor)
+        try values.encode(annotations, forKey: .annotations)
+        try values.encodeIfPresent(vocabItems, forKey: .vocabItems)
+        try values.encodeIfPresent(vocabContexts, forKey: .vocabContexts)
     }
 }
 
@@ -602,6 +659,11 @@ public struct PendingOutboxOp: Codable, Sendable, Equatable {
         )
         case deleteHighlight(id: String)
         case relocateHighlights(entryId: String)
+        case upsertVocab(VocabUpsertInput)
+        case updateVocab(id: String, patch: VocabUpdateInput)
+        case reviewVocab(id: String, rating: VocabReviewRating, reviewedAt: Int64)
+        case deleteVocab(id: String)
+        case attachVocabContext(VocabContextAttachInput)
 
         public var kind: String {
             switch self {
@@ -616,6 +678,11 @@ public struct PendingOutboxOp: Codable, Sendable, Equatable {
             case .createHighlight: "createHighlight"
             case .deleteHighlight: "deleteHighlight"
             case .relocateHighlights: "relocateHighlights"
+            case .upsertVocab: "upsertVocab"
+            case .updateVocab: "updateVocab"
+            case .reviewVocab: "reviewVocab"
+            case .deleteVocab: "deleteVocab"
+            case .attachVocabContext: "attachVocabContext"
             }
         }
     }
@@ -646,6 +713,22 @@ public struct PendingOutboxOp: Codable, Sendable, Equatable {
         switch action {
         case .createNote, .createHighlight: id
         case let .updateNote(id, _, _), let .deleteNote(id), let .deleteHighlight(id): id
+        default: nil
+        }
+    }
+
+    public var vocabID: String? {
+        switch action {
+        case let .upsertVocab(input): input.id ?? id
+        case let .updateVocab(id, _), let .reviewVocab(id, _, _), let .deleteVocab(id): id
+        case let .attachVocabContext(input): input.vocabId
+        default: nil
+        }
+    }
+
+    public var vocabContextID: String? {
+        switch action {
+        case let .attachVocabContext(input): input.id ?? id
         default: nil
         }
     }
