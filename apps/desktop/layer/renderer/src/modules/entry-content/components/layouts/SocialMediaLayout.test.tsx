@@ -17,6 +17,8 @@ let mockEntry: {
   }>
   url?: string | null
   guid?: string | null
+  author?: string | null
+  authorUrl?: string | null
 } | null = null
 
 let mockFeed: { id: string; url: string; title?: string } | null = null
@@ -38,6 +40,7 @@ const vocabLookupPopoverSpy = vi.fn()
 const toolbarSpy = vi.fn()
 const repliesSpy = vi.fn()
 const accountBannerSpy = vi.fn()
+const unfollowButtonSpy = vi.fn()
 const mediaSpy = vi.fn()
 const videoPlayerSpy = vi.fn()
 const createHighlightSpy = vi.fn()
@@ -197,6 +200,20 @@ vi.mock("~/modules/x/XAccountBanner", () => ({
   XAccountBanner: (props: any) => {
     accountBannerSpy(props)
     return <div data-testid="x-account-banner-mock" />
+  },
+}))
+
+vi.mock("~/modules/x/XUnfollowButton", () => ({
+  XUnfollowButton: (props: any) => {
+    unfollowButtonSpy(props)
+    return (
+      <div
+        data-testid="x-unfollow-button-mock"
+        data-url={props.entryUrl ?? ""}
+        data-author={props.author ?? ""}
+        data-author-url={props.authorUrl ?? ""}
+      />
+    )
   },
 }))
 
@@ -512,5 +529,45 @@ describe("SocialMediaLayout", () => {
     expect(container.querySelector('[data-testid="tweet-media"]')).toBeNull()
     expect(videoPlayerSpy).not.toHaveBeenCalled()
     expect(mediaSpy).not.toHaveBeenCalled()
+  })
+
+  it("mounts XUnfollowButton with author props for X entries and omits it for non-X social entries", async () => {
+    unfollowButtonSpy.mockClear()
+    mockEntry = {
+      feedId: "feed-x-1",
+      url: "https://x.com/karpathy/status/1800000001",
+      guid: "x:tweet:1800000001",
+      author: "Andrej Karpathy (@karpathy)",
+      authorUrl: "https://x.com/karpathy",
+    }
+
+    await act(async () => root.render(<SocialMediaLayout entryId="entry-x-1" />))
+
+    expect(container.querySelector('[data-testid="x-unfollow-button-mock"]')).not.toBeNull()
+    expect(unfollowButtonSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        entryUrl: "https://x.com/karpathy/status/1800000001",
+        author: "Andrej Karpathy (@karpathy)",
+        authorUrl: "https://x.com/karpathy",
+      }),
+    )
+
+    unfollowButtonSpy.mockClear()
+    mockFeed = {
+      id: "feed-masto-1",
+      url: "https://mastodon.social/@user.rss",
+      title: "Mastodon User",
+    }
+    mockEntry = {
+      feedId: "feed-masto-1",
+      url: "https://mastodon.social/@user/12345",
+      guid: "masto:12345",
+      author: "Mastodon User",
+      authorUrl: "https://mastodon.social/@user",
+    }
+
+    await act(async () => root.render(<SocialMediaLayout entryId="entry-masto-1" />))
+    expect(container.querySelector('[data-testid="x-unfollow-button-mock"]')).toBeNull()
+    expect(unfollowButtonSpy).not.toHaveBeenCalled()
   })
 })

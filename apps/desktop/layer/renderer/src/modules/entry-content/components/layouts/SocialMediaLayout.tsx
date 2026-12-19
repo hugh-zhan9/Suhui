@@ -28,6 +28,7 @@ import { isXEntry, resolveXExternalUrl } from "~/modules/x/utils"
 import { XAccountBanner } from "~/modules/x/XAccountBanner"
 import type { XReplyVocabLookupRequest } from "~/modules/x/XRepliesSection"
 import { XRepliesSection } from "~/modules/x/XRepliesSection"
+import { XUnfollowButton } from "~/modules/x/XUnfollowButton"
 import { WrappedElementProvider } from "~/providers/wrapped-element-provider"
 
 import { refreshEntryAnnotations, useEntryAnnotations } from "../../hooks/useEntryAnnotations"
@@ -90,6 +91,8 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
     media: state.media,
     url: state.url,
     guid: state.guid,
+    author: state.author,
+    authorUrl: state.authorUrl,
   }))
   const feed = useFeedById(entry?.feedId)
 
@@ -178,22 +181,31 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
     <div className={cn(readableContentMaxWidthClassName, "mx-auto space-y-5 pb-20 pt-12")}>
       {xEntry && <XAccountBanner />}
 
-      {/* Author header + read-only external X link */}
+      {/* Author header + X actions (manual confirmed unfollow & external X link) */}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <AuthorHeader entryId={entryId} className="min-w-0 flex-1" />
 
-        {xEntry && xExternalUrl && (
-          <a
-            href={xExternalUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            data-testid="open-in-x-link"
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-border bg-background px-3 py-1.5 text-xs font-medium text-text-secondary transition-colors hover:border-border/80 hover:bg-fill-tertiary hover:text-text"
-          >
-            <i className="i-mgc-social-x-cute-re size-3.5" />
-            <span>在 X 中打开</span>
-            <i className="i-mgc-external-link-cute-re size-3 text-text-tertiary" />
-          </a>
+        {xEntry && (
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <XUnfollowButton
+              entryUrl={entry.url}
+              author={entry.author}
+              authorUrl={entry.authorUrl}
+            />
+            {xExternalUrl && (
+              <a
+                href={xExternalUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="open-in-x-link"
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-border bg-background px-3 py-1.5 text-xs font-medium text-text-secondary transition-colors hover:border-border/80 hover:bg-fill-tertiary hover:text-text"
+              >
+                <i className="i-mgc-social-x-cute-re size-3.5" />
+                <span>在 X 中打开</span>
+                <i className="i-mgc-external-link-cute-re size-3 text-text-tertiary" />
+              </a>
+            )}
+          </div>
         )}
       </div>
 
