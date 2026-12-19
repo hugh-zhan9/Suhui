@@ -207,11 +207,11 @@ export const EntryTitle = ({
   ) : (
     <div className={cn("group relative block min-w-0", containerClassName)}>
       <div className="flex flex-col gap-3">
-        <div className="flex items-start justify-between gap-2">
+        <div>
           <LinkTarget
             {...linkProps}
             className={cn(
-              "inline-block cursor-link select-text break-words text-[1.7rem] font-bold leading-normal duration-200",
+              "inline-block max-w-full cursor-link select-text break-words text-[1.7rem] font-bold leading-normal duration-200",
               populatedFullHref
                 ? "cursor-link hover:multi-[scale-[1.01];opacity-95]"
                 : "cursor-default",
@@ -224,7 +224,60 @@ export const EntryTitle = ({
               inline={false}
             />
           </LinkTarget>
-          <div className="mt-1 flex shrink-0 items-center gap-1">
+        </div>
+
+        {/* Meta Information and detail actions */}
+        <div
+          className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 text-sm"
+          data-entry-title-meta-row=""
+        >
+          <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1.5 text-text-secondary [&>div:hover]:multi-[text-text] [&>div]:transition-colors">
+            <div
+              className="flex items-center text-xs font-medium"
+              onClick={() =>
+                navigateEntry({
+                  feedId: feed?.id,
+                })
+              }
+            >
+              <FeedIcon fallback target={feed || inbox} entry={iconEntry} size={16} />
+              {getPreferredTitle(feed || inbox, titleEntry)}
+            </div>
+
+            {entry.author && (
+              <div className="flex items-center gap-1.5">
+                <i className="i-mgc-user-3-cute-re text-base" />
+                {entry.authorUrl ? (
+                  <a
+                    href={entry.authorUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-xs font-medium transition-colors hover:text-text"
+                  >
+                    {entry.author}
+                  </a>
+                ) : (
+                  <span className="text-xs font-medium">{entry.author}</span>
+                )}
+              </div>
+            )}
+
+            <div className="flex items-center gap-1.5">
+              <i className="i-mgc-calendar-time-add-cute-re text-base" />
+              <span className="text-xs tabular-nums">
+                <RelativeTime date={entry.publishedAt} dateFormatTemplate={dateFormat} />
+              </span>
+            </div>
+
+            {entry.estimatedMins && (
+              <div className="flex items-center gap-1.5">
+                <i className="i-mgc-time-cute-re text-base" />
+                <span className="text-xs tabular-nums">{entry.estimatedMins}</span>
+              </div>
+            )}
+          </div>
+
+          <div className="ml-auto flex shrink-0 items-center gap-1" data-entry-title-actions="">
             {IN_ELECTRON && (
               <EntryTitleTranslationActions
                 entryId={entryId}
@@ -273,55 +326,6 @@ export const EntryTitle = ({
               onClick={() => void runtimeClient.readingQueue.add(entryId)}
               id={`${entryId}/reading-queue/detail-title`}
             />
-          </div>
-        </div>
-
-        {/* Meta Information with improved layout */}
-        <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-sm">
-          <div className="flex flex-wrap items-center gap-4 text-text-secondary [&>div:hover]:multi-[text-text] [&>div]:transition-colors">
-            <div
-              className="flex items-center text-xs font-medium"
-              onClick={() =>
-                navigateEntry({
-                  feedId: feed?.id,
-                })
-              }
-            >
-              <FeedIcon fallback target={feed || inbox} entry={iconEntry} size={16} />
-              {getPreferredTitle(feed || inbox, titleEntry)}
-            </div>
-
-            {entry.author && (
-              <div className="flex items-center gap-1.5">
-                <i className="i-mgc-user-3-cute-re text-base" />
-                {entry.authorUrl ? (
-                  <a
-                    href={entry.authorUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-xs font-medium transition-colors hover:text-text"
-                  >
-                    {entry.author}
-                  </a>
-                ) : (
-                  <span className="text-xs font-medium">{entry.author}</span>
-                )}
-              </div>
-            )}
-
-            <div className="flex items-center gap-1.5">
-              <i className="i-mgc-calendar-time-add-cute-re text-base" />
-              <span className="text-xs tabular-nums">
-                <RelativeTime date={entry.publishedAt} dateFormatTemplate={dateFormat} />
-              </span>
-            </div>
-
-            {entry.estimatedMins && (
-              <div className="flex items-center gap-1.5">
-                <i className="i-mgc-time-cute-re text-base" />
-                <span className="text-xs tabular-nums">{entry.estimatedMins}</span>
-              </div>
-            )}
           </div>
         </div>
         {/* Recent Readers */}

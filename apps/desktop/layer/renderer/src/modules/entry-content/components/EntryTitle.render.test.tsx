@@ -132,10 +132,20 @@ describe("translated article title", () => {
     expect(container.textContent?.includes("Original")).toBe(mode === "bilingual")
   })
 
-  it("renders a translation toggle button in the detail title action bar", () => {
+  it("renders the action bar in the meta row below the title so the title is not squeezed", () => {
     const container = renderTitle(<EntryTitle entryId="entry-1" noRecentReader />)
     const button = container.querySelector('button[id="entry-1/translation/detail-title"]')
+    const metaRow = container.querySelector("[data-entry-title-meta-row]")
+    const actions = container.querySelector("[data-entry-title-actions]")
+    const titleLink = container.querySelector('a[href="https://example.com/article"]')
+
     expect(button).not.toBeNull()
     expect(button?.getAttribute("aria-pressed")).toBe("true")
+    expect(metaRow).not.toBeNull()
+    expect(actions).not.toBeNull()
+    expect(metaRow?.contains(actions)).toBe(true)
+    expect(metaRow?.contains(button)).toBe(true)
+    expect(titleLink).not.toBeNull()
+    expect(metaRow?.contains(titleLink)).toBe(false)
   })
 })
