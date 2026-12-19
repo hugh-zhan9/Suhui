@@ -20,6 +20,10 @@ struct MainTabView: View {
                 .tabItem { Label("稍后读", systemImage: "clock") }
             NavigationStack { AnnotationsLibraryView() }
                 .tabItem { Label("笔记与高亮", systemImage: "note.text") }
+            if state.preferences.vocabEnabled {
+                NavigationStack { VocabLibraryView() }
+                    .tabItem { Label("词句本", systemImage: "character.book.closed") }
+            }
             NavigationStack { SearchView() }
                 .tabItem { Label("搜索", systemImage: "magnifyingglass") }
         }

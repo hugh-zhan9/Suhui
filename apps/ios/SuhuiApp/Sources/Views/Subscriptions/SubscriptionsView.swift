@@ -71,6 +71,7 @@ struct SubscriptionsView: View {
     @State private var starredCount: Int?
     @State private var showingAdd = false
     @State private var showingSettings = false
+    @State private var showingXLogin = false
     @State private var editing: SubscriptionItem?
     @State private var deleting: SubscriptionItem?
     @State private var feedError: String?
@@ -103,6 +104,27 @@ struct SubscriptionsView: View {
     var body: some View {
         let p = state.preferences.palette
         List {
+            if state.hasXSubscriptions && state.xAccountStatus?.state.needsReauth == true {
+                Section {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("X 登录态已失效或需验证")
+                                .font(.subheadline.weight(.semibold))
+                            Text("已暂停自动刷新，请重新登录以恢复 X 时间线同步。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 6)
+                        Button("重新登录") { showingXLogin = true }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                    }
+                    .padding(.vertical, 2)
+                }
+                .listRowBackground(p.card)
+            }
             Section {
                 overview
             }
@@ -164,6 +186,7 @@ struct SubscriptionsView: View {
         }
         .sheet(isPresented: $showingAdd) { AddSubscriptionSheet(initialView: selectedView ?? 0) }
         .sheet(isPresented: $showingSettings) { SettingsView() }
+        .sheet(isPresented: $showingXLogin) { XLoginSheet() }
         .sheet(item: Binding(
             get: { editing.map { EditingSubscription(item: $0) } },
             set: { editing = $0?.item }

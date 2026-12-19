@@ -93,6 +93,7 @@ final class ReaderPreferences {
     var searchScope: SearchScope { didSet { save(searchScope.rawValue, "searchScope") } }
     var offlineUnreadLimit: Int { didSet { save(offlineUnreadLimit, "offlineUnreadLimit") } }
     var offlinePrefetchImages: Bool { didSet { save(offlinePrefetchImages, "offlinePrefetchImages") } }
+    var vocabEnabled: Bool { didSet { save(vocabEnabled, "vocabEnabled") } }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -113,6 +114,7 @@ final class ReaderPreferences {
         searchScope = defaults.string(forKey: "reader.searchScope").flatMap(SearchScope.init) ?? .all
         offlineUnreadLimit = defaults.object(forKey: "reader.offlineUnreadLimit") as? Int ?? 100
         offlinePrefetchImages = defaults.object(forKey: "reader.offlinePrefetchImages") as? Bool ?? true
+        vocabEnabled = defaults.object(forKey: "reader.vocabEnabled") as? Bool ?? false
     }
 
     func remember(_ term: String) {
