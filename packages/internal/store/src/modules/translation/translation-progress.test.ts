@@ -573,3 +573,224 @@ describe("progressive translation IPC", () => {
     })
   })
 })
+
+describe("selected text translation context", () => {
+  it("forwards the article context with the selected text", async () => {
+    const invoke = vi.fn().mockResolvedValue({ translatedText: "饼干" })
+    ;(window as any).electron = { ipcRenderer: { invoke, on: vi.fn() } }
+    const input = {
+      text: "cookies",
+      language: "zh-CN" as const,
+      entryId: "entry-1",
+      articleTitle: "HTTP state",
+      feedId: "feed-1",
+      category: "Tech",
+    }
+
+    await expect(translationSyncService.translateText(input)).resolves.toEqual({
+      translatedText: "饼干",
+    })
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("translation.translateText", input)
+  })
+})
+
+describe("retranslating glossary matches", () => {
+  const translation = (content: string, batchState?: Record<string, unknown>) => ({
+    entryId: "entry-match",
+    language: "zh-CN" as const,
+    title: "新标题",
+    description: "新摘要",
+    content,
+    readabilityContent: "readability",
+    ...(batchState ? { batchState } : {}),
+  })
+  const batchState = (completedBatches: number, failed = 0) => ({
+    sessionId: "session",
+    target: "content" as const,
+    completedBatches,
+    totalBatches: 2,
+    failedBatches: Array.from({ length: failed }, (_, index) => ({
+      id: `content:${index}`,
+      target: "content" as const,
+      batchIndex: index,
+      error: "timeout",
+    })),
+  })
+
+  beforeEach(() => {
+    translationActions.clearInSession()
+    translationActions.upsertManyInSession([
+      {
+        entryId: "entry-match",
+        language: "zh-CN",
+        title: "旧标题",
+        description: "旧摘要",
+        content: "旧正文",
+        readabilityContent: null,
+      },
+    ])
+  })
+
+  it("streams accepted progress for the target body and completes with the final result", async () => {
+    let listener!: (event: unknown, progress: unknown) => void
+    const dispose = vi.fn()
+    const invoke = vi.fn(async (_channel, input) => {
+      expect(translationActions.getProgress("entry-match", "zh-CN")).toMatchObject({
+        requestId: input.requestId,
+        status: "translating",
+      })
+      listener(
+        {},
+        {
+          ...input,
+          requestId: "stale",
+          completedBatches: 1,
+          totalBatches: 2,
+          translation: translation("stale"),
+        },
+      )
+      listener(
+        {},
+        {
+          requestId: input.requestId,
+          entryId: input.entryId,
+          language: input.language,
+          completedBatches: 1,
+          totalBatches: 2,
+          translation: translation("部分正文", batchState(1)),
+        },
+      )
+      expect(translationActions.getTranslation("entry-match", "zh-CN")?.content).toBe("部分正文")
+      expect(translationActions.getProgress("entry-match", "zh-CN")).toMatchObject({
+        status: "partial",
+        completedBatches: 1,
+        totalBatches: 2,
+      })
+      return {
+        translation: translation("完整正文", batchState(2)),
+        matchedBatches: 2,
+        mode: "batches",
+      }
+    })
+    ;(window as any).electron = {
+      ipcRenderer: {
+        invoke,
+        on: vi.fn((channel, callback) => {
+          expect(channel).toBe(TRANSLATION_PROGRESS_CHANNEL)
+          listener = callback
+          return dispose
+        }),
+      },
+    }
+
+    await expect(
+      translationSyncService.retranslateMatches({
+        entryId: "entry-match",
+        language: "zh-CN",
+        target: "content",
+        matchTerm: "cookie",
+        selectedParagraphText: "Set the cookie header.",
+      }),
+    ).resolves.toMatchObject({ matchedBatches: 2, mode: "batches" })
+
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("translation.retranslateMatches", {
+      entryId: "entry-match",
+      language: "zh-CN",
+      target: "content",
+      matchTerm: "cookie",
+      selectedParagraphText: "Set the cookie header.",
+      requestId: expect.any(String),
+    })
+    expect(translationActions.getTranslation("entry-match", "zh-CN")).toEqual({
+      title: "新标题",
+      description: "旧摘要",
+      content: "完整正文",
+      readabilityContent: null,
+    })
+    expect(translationActions.getProgress("entry-match", "zh-CN")).toMatchObject({
+      status: "complete",
+      completedBatches: 2,
+      totalBatches: 2,
+    })
+    expect(dispose).toHaveBeenCalledOnce()
+  })
+
+  it("marks failed batches as incomplete", async () => {
+    ;(window as any).electron = {
+      ipcRenderer: {
+        on: vi.fn(() => vi.fn()),
+        invoke: vi.fn().mockResolvedValue({
+          translation: translation("部分正文", batchState(1, 1)),
+          matchedBatches: 2,
+          mode: "batches",
+        }),
+      },
+    }
+
+    await translationSyncService.retranslateMatches({
+      entryId: "entry-match",
+      language: "zh-CN",
+      target: "content",
+      matchTerm: "cookie",
+    })
+
+    expect(translationActions.getProgress("entry-match", "zh-CN")).toMatchObject({
+      status: "incomplete",
+      completedBatches: 1,
+      totalBatches: 2,
+    })
+    expect(translationActions.getTranslation("entry-match", "zh-CN")?.content).toBe("部分正文")
+  })
+
+  it("records an error, keeps the previous body, and removes the listener", async () => {
+    const dispose = vi.fn()
+    ;(window as any).electron = {
+      ipcRenderer: {
+        on: vi.fn(() => dispose),
+        invoke: vi.fn().mockRejectedValue(new Error("provider failed")),
+      },
+    }
+
+    await expect(
+      translationSyncService.retranslateMatches({
+        entryId: "entry-match",
+        language: "zh-CN",
+        target: "content",
+        matchTerm: "cookie",
+      }),
+    ).rejects.toThrow("provider failed")
+
+    expect(translationActions.getProgress("entry-match", "zh-CN")).toMatchObject({
+      status: "error",
+      error: "provider failed",
+    })
+    expect(translationActions.getTranslation("entry-match", "zh-CN")?.content).toBe("旧正文")
+    expect(dispose).toHaveBeenCalledOnce()
+  })
+
+  it("does not apply a result after a newer request replaced its progress", async () => {
+    let resolve!: (value: unknown) => void
+    ;(window as any).electron = {
+      ipcRenderer: {
+        on: vi.fn(() => vi.fn()),
+        invoke: vi.fn(() => new Promise((done) => (resolve = done))),
+      },
+    }
+    const job = translationSyncService.retranslateMatches({
+      entryId: "entry-match",
+      language: "zh-CN",
+      target: "content",
+    })
+    translationActions.setProgress("entry-match", "zh-CN", {
+      requestId: "newer",
+      status: "translating",
+      completedBatches: 0,
+      totalBatches: 0,
+    })
+    resolve({ translation: translation("过期正文"), matchedBatches: 1, mode: "full" })
+    await job
+
+    expect(translationActions.getTranslation("entry-match", "zh-CN")?.content).toBe("旧正文")
+    expect(translationActions.getProgress("entry-match", "zh-CN")?.requestId).toBe("newer")
+  })
+})

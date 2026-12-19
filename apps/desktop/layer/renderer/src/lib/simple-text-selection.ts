@@ -25,6 +25,12 @@ export interface TextSelectionEvent {
   prefix?: string
   suffix?: string
   crossesTranslationBoundary?: boolean
+  /** The selection starts inside a bilingual translation block. */
+  isTranslation?: boolean
+  /** Whitespace-collapsed text of the block containing the selection start. */
+  paragraphText?: string
+  /** Original-language text of that block (its source paragraph for a translation). */
+  originalParagraphText?: string
   timestamp: number
   rect: SelectionRect
 }
@@ -54,10 +60,15 @@ export function addTextSelectionListener(
         if (!selection.isCollapsed) {
           const selectedText = selection.toString().trim()
           if (selectedText) {
-            const offsets = getArticleTextOffsets(shadowRoot, range)
+            const article = shadowRoot.querySelector("article")
             onTextSelect({
               selectedText,
-              ...offsets,
+              ...(article
+                ? {
+                    ...getArticleSelectionOffsets(article, range),
+                    ...getSelectionParagraphContext(article, range),
+                  }
+                : {}),
               timestamp: Date.now(),
               rect: normalizeRect(range.getBoundingClientRect()),
             })
@@ -184,10 +195,54 @@ export function getArticleSelectionOffsets(article: Element, range: Range) {
   }
 }
 
-function getArticleTextOffsets(shadowRoot: ShadowRoot, range: Range) {
-  const article = shadowRoot.querySelector("article")
-  if (!article) return {}
-  return getArticleSelectionOffsets(article, range)
+// Mirrors the leaf blocks paired by `bilingual-html.ts`.
+const PARAGRAPH_SELECTOR = "p,h1,h2,h3,h4,h5,h6,li,figcaption,td,th,dt,dd,blockquote,div"
+// `bilingual-html.ts` appends translations inside these cells instead of after them.
+const NESTED_TRANSLATION_PARENT_SELECTOR = "li,td,th"
+
+// Text of `element` without translation blocks nested inside it.
+const blockText = (element: Element) => {
+  const clone = element.cloneNode(true) as Element
+  for (const translation of clone.querySelectorAll(TRANSLATION_ELEMENT_SELECTOR)) {
+    translation.remove()
+  }
+  return (clone.textContent ?? "").replaceAll(/\s+/g, " ").trim()
+}
+
+const findOriginalParagraph = (translation: Element) => {
+  const previous = translation.previousElementSibling
+  const parent = translation.parentElement
+  if (
+    parent?.matches(NESTED_TRANSLATION_PARENT_SELECTOR) &&
+    !previous?.matches(PARAGRAPH_SELECTOR)
+  ) {
+    return parent
+  }
+  return previous
+}
+
+export function getSelectionParagraphContext(
+  article: Element,
+  range: Range,
+): Pick<TextSelectionEvent, "isTranslation" | "paragraphText" | "originalParagraphText"> {
+  const start =
+    range.startContainer.nodeType === Node.ELEMENT_NODE
+      ? (range.startContainer as Element)
+      : range.startContainer.parentElement
+  if (!start || !article.contains(start)) return {}
+  const block = start.closest(PARAGRAPH_SELECTOR)
+  const paragraph = block && article.contains(block) ? block : article
+  const translation = start.closest(TRANSLATION_ELEMENT_SELECTOR)
+  if (!translation || !article.contains(translation)) {
+    const paragraphText = blockText(paragraph)
+    return { isTranslation: false, paragraphText, originalParagraphText: paragraphText }
+  }
+  const original = findOriginalParagraph(translation)
+  return {
+    isTranslation: true,
+    paragraphText: blockText(paragraph),
+    ...(original ? { originalParagraphText: blockText(original) } : {}),
+  }
 }
 
 function normalizeRect(rect: DOMRect | DOMRectReadOnly): SelectionRect {

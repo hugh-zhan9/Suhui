@@ -67,6 +67,14 @@ public actor LocalTranslationClient {
         pattern: #"\b(?:sk|key)-[A-Za-z0-9._~+/-]{8,}\b"#,
         options: .caseInsensitive
     )
+    private static let codeSpanRegex = try! NSRegularExpression(
+        pattern: #"<code\b[^>]*>[\s\S]*?<\/code>"#,
+        options: [.caseInsensitive]
+    )
+    private static let xmlEntityRegex = try! NSRegularExpression(
+        pattern: #"&(amp|lt|gt|quot|apos);"#,
+        options: [.caseInsensitive]
+    )
 
     private let session: URLSession
     private let cooldownSeconds: TimeInterval
@@ -137,7 +145,11 @@ public actor LocalTranslationClient {
     public func translateSelection(
         text: String,
         language: TranslationLanguage,
-        config: LocalTranslationConfig
+        config: LocalTranslationConfig,
+        feedId: String? = nil,
+        category: String? = nil,
+        articleTitle: String? = nil,
+        glossaryEntries: [TranslationGlossaryEntry] = []
     ) async throws -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw LocalTranslationError.emptySelection }
@@ -148,7 +160,28 @@ public actor LocalTranslationClient {
         guard !profiles.isEmpty else {
             throw LocalTranslationError.missingConfiguration("请先在「设置 → 翻译 → 翻译服务配置」中添加并启用本机翻译模型与 API Key。")
         }
-        let outcome = try await translateTextsWithFailover(profiles: profiles, texts: [trimmed], language: language)
+        let normalizedTitle = articleTitle
+            .map { decodeHTMLEntities($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : $0 }
+        let selectedGlossary = TranslationGlossaryMatcher.selectForTexts(
+            entries: glossaryEntries,
+            texts: [trimmed],
+            language: language,
+            feedId: feedId,
+            category: category
+        )
+        let context = TranslationRequestContext(
+            articleTitle: normalizedTitle,
+            previousParagraph: nil,
+            glossary: selectedGlossary,
+            hasInlineCode: false
+        )
+        let outcome = try await translateTextsWithFailover(
+            profiles: profiles,
+            texts: [trimmed],
+            language: language,
+            context: context
+        )
         return outcome.translations.first ?? ""
     }
 
@@ -162,6 +195,10 @@ public actor LocalTranslationClient {
         existing: PersistedEntryTranslation? = nil,
         force: Bool = false,
         maxConcurrency: Int = 4,
+        feedId: String? = nil,
+        category: String? = nil,
+        articleTitle: String? = nil,
+        glossaryEntries: [TranslationGlossaryEntry] = [],
         onProgress: (@Sendable (GeneratedEntryTranslation) async -> Void)? = nil
     ) async throws -> GeneratedEntryTranslation {
         let profiles = config.activeProfiles
@@ -174,6 +211,10 @@ public actor LocalTranslationClient {
 
         let plan = HTMLTranslationPlan(html: html)
         let decodedTitle = title.map { decodeHTMLEntities($0) }?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let contextArticleTitle = articleTitle
+            .map { decodeHTMLEntities($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : $0 }
+            ?? ((decodedTitle?.isEmpty == false) ? decodedTitle : nil)
         let existingTitle = force ? nil : existing?.title
         let shouldTranslateTitle: Bool = {
             guard existingTitle == nil, let decodedTitle, !decodedTitle.isEmpty else { return false }
@@ -225,40 +266,46 @@ public actor LocalTranslationClient {
             let result: Result<[String], Error>
         }
 
-        var translatedTitle: String? = existingTitle
-        var translatedUnits: [Int: String] = [:]
-        var completedBatches = 0
-        var failures: [TranslationBatchState.Failure] = []
-        var firstError: Error?
-        var revision = 0
-        var fatalAuthStopped = false
-
-        func makeSnapshot() -> GeneratedEntryTranslation {
-            revision += 1
-            let rebuiltHTML = translatedUnits.isEmpty ? nil : plan.rebuildPartial(translatedUnits)
-            return GeneratedEntryTranslation(
-                batchState: TranslationBatchState(
-                    revision: revision,
-                    sessionId: sessionId,
-                    target: target,
-                    completedBatches: completedBatches,
-                    totalBatches: totalBatches,
-                    failedBatches: failures
-                ),
-                entryId: entryId,
-                language: language,
-                title: translatedTitle,
-                description: preservedDescription,
-                content: target == .content ? rebuiltHTML : preservedOtherContent,
-                readabilityContent: target == .readabilityContent ? rebuiltHTML : preservedOtherReadability
-            )
+        struct GroupResult: Sendable {
+            let wasCancelled: Bool
+            let completedBatches: Int
+            let firstError: (any Error)?
+            let finalSnapshot: GeneratedEntryTranslation
         }
 
         let concurrencyLimit = max(1, min(maxConcurrency, totalBatches))
-        var nextIndex = 0
-        var wasCancelled = false
+        let groupResult: GroupResult = await withTaskGroup(of: WorkOutcome.self) { group in
+            var translatedTitle: String? = existingTitle
+            var translatedUnits: [Int: String] = [:]
+            var completedBatches = 0
+            var failures: [TranslationBatchState.Failure] = []
+            var firstError: (any Error)?
+            var revision = 0
+            var fatalAuthStopped = false
+            var nextIndex = 0
+            var wasCancelled = false
 
-        await withTaskGroup(of: WorkOutcome.self) { group in
+            func makeSnapshot() -> GeneratedEntryTranslation {
+                revision += 1
+                let rebuiltHTML = translatedUnits.isEmpty ? nil : plan.rebuildPartial(translatedUnits)
+                return GeneratedEntryTranslation(
+                    batchState: TranslationBatchState(
+                        revision: revision,
+                        sessionId: sessionId,
+                        target: target,
+                        completedBatches: completedBatches,
+                        totalBatches: totalBatches,
+                        failedBatches: failures
+                    ),
+                    entryId: entryId,
+                    language: language,
+                    title: translatedTitle,
+                    description: preservedDescription,
+                    content: target == .content ? rebuiltHTML : preservedOtherContent,
+                    readabilityContent: target == .readabilityContent ? rebuiltHTML : preservedOtherReadability
+                )
+            }
+
             func scheduleNext() {
                 guard !fatalAuthStopped, !wasCancelled, !Task.isCancelled, nextIndex < items.count else { return }
                 let item = items[nextIndex]
@@ -266,14 +313,57 @@ public actor LocalTranslationClient {
                 group.addTask {
                     do {
                         let texts: [String]
+                        let context: TranslationRequestContext
+                        let validator: (@Sendable ([String]) throws -> Void)?
                         switch item {
-                        case let .title(t): texts = [t]
-                        case let .body(_, batch): texts = batch.texts
+                        case let .title(t):
+                            texts = [t]
+                            let glossary = TranslationGlossaryMatcher.selectForTexts(
+                                entries: glossaryEntries,
+                                texts: [t],
+                                language: language,
+                                feedId: feedId,
+                                category: category
+                            )
+                            context = TranslationRequestContext(
+                                articleTitle: nil,
+                                previousParagraph: nil,
+                                glossary: glossary,
+                                hasInlineCode: false
+                            )
+                            validator = nil
+                        case let .body(_, batch):
+                            texts = batch.texts
+                            let matchTexts = batch.plainText.isEmpty ? batch.texts : [batch.plainText] + batch.texts
+                            let glossary = TranslationGlossaryMatcher.selectForTexts(
+                                entries: glossaryEntries,
+                                texts: matchTexts,
+                                language: language,
+                                feedId: feedId,
+                                category: category
+                            )
+                            context = TranslationRequestContext(
+                                articleTitle: contextArticleTitle,
+                                previousParagraph: batch.previousParagraph,
+                                glossary: glossary,
+                                hasInlineCode: batch.hasInlineCode
+                            )
+                            if batch.hasInlineCode {
+                                validator = { @Sendable translated in
+                                    for (offset, unitIndex) in batch.unitIndices.enumerated() where offset < translated.count {
+                                        _ = try plan.validateTranslatedUnit(translated[offset], at: unitIndex)
+                                    }
+                                }
+                            } else {
+                                validator = nil
+                            }
                         }
                         let outcome = try await self.translateTextsWithFailover(
                             profiles: profiles,
                             texts: texts,
-                            language: language
+                            language: language,
+                            context: context,
+                            validate: validator
                         )
                         return WorkOutcome(item: item, result: .success(outcome.translations))
                     } catch {
@@ -335,16 +425,339 @@ public actor LocalTranslationClient {
                 await onProgress?(makeSnapshot())
                 scheduleNext()
             }
+
+            return GroupResult(
+                wasCancelled: wasCancelled,
+                completedBatches: completedBatches,
+                firstError: firstError,
+                finalSnapshot: makeSnapshot()
+            )
         }
 
-        if wasCancelled { throw CancellationError() }
+        if groupResult.wasCancelled { throw CancellationError() }
         try Task.checkCancellation()
 
-        if completedBatches == 0, let firstError {
+        if groupResult.completedBatches == 0, let firstError = groupResult.firstError {
             throw firstError
         }
 
-        return makeSnapshot()
+        return groupResult.finalSnapshot
+    }
+
+    public func retranslateArticleMatches(
+        entryId: String,
+        title: String?,
+        html: String,
+        existingHTML: String?,
+        target: TranslationTarget,
+        language: TranslationLanguage,
+        config: LocalTranslationConfig,
+        existing: PersistedEntryTranslation? = nil,
+        matchTerm: String? = nil,
+        selectedParagraphText: String? = nil,
+        feedId: String? = nil,
+        category: String? = nil,
+        articleTitle: String? = nil,
+        glossaryEntries: [TranslationGlossaryEntry] = [],
+        maxConcurrency: Int = 4,
+        onProgress: (@Sendable (GeneratedEntryTranslation) async -> Void)? = nil
+    ) async throws -> RetranslateEntryMatchesResult {
+        let profiles = config.activeProfiles
+        guard !profiles.isEmpty else {
+            throw LocalTranslationError.missingConfiguration("请先在「设置 → 翻译 → 翻译服务配置」中添加并启用本机翻译模型与 API Key。")
+        }
+        for profile in profiles {
+            try validateProfile(profile)
+        }
+
+        guard let existingHTML,
+              !existingHTML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let blockPlan = HTMLBlockRetranslationPlan(sourceHTML: html, existingTranslatedHTML: existingHTML) else {
+            let full = try await translateArticle(
+                entryId: entryId,
+                title: title,
+                html: html,
+                target: target,
+                language: language,
+                config: config,
+                existing: existing,
+                force: true,
+                maxConcurrency: maxConcurrency,
+                feedId: feedId,
+                category: category,
+                articleTitle: articleTitle,
+                glossaryEntries: glossaryEntries,
+                onProgress: onProgress
+            )
+            return RetranslateEntryMatchesResult(
+                translation: full,
+                matchedBatches: full.batchState?.completedBatches ?? 0,
+                mode: .full
+            )
+        }
+
+        let decodedTitle = title.map { decodeHTMLEntities($0) }?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let contextArticleTitle = articleTitle
+            .map { decodeHTMLEntities($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : $0 }
+            ?? ((decodedTitle?.isEmpty == false) ? decodedTitle : nil)
+
+        let matchedBlockIndices = blockPlan.matchingBlockIndices(
+            matchTerm: matchTerm,
+            selectedParagraphText: selectedParagraphText
+        )
+
+        let shouldRetranslateTitle: Bool = {
+            guard let decodedTitle,
+                  !decodedTitle.isEmpty,
+                  HTMLTranslationPlan.containsTranslatableCharacter(decodedTitle),
+                  let term = matchTerm?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !term.isEmpty else {
+                return false
+            }
+            return TranslationGlossaryMatcher.matchesTerm(in: decodedTitle, source: term)
+        }()
+
+        let sessionId = UUID().uuidString
+        let preservedDescription = existing?.description
+        let preservedOtherContent = target == .readabilityContent ? existing?.content : nil
+        let preservedOtherReadability = target == .content ? existing?.readabilityContent : nil
+
+        enum MatchWorkItem: Sendable {
+            case title(String)
+            case block(blockIndex: Int, block: HTMLBlockRetranslationPlan.Block, plan: HTMLTranslationPlan)
+        }
+
+        var items: [MatchWorkItem] = []
+        if shouldRetranslateTitle, let decodedTitle {
+            items.append(.title(decodedTitle))
+        }
+        for blockIndex in matchedBlockIndices {
+            let block = blockPlan.blocks[blockIndex]
+            let subPlan = HTMLTranslationPlan(html: block.sourceHTML)
+            if !subPlan.batches.isEmpty {
+                items.append(.block(blockIndex: blockIndex, block: block, plan: subPlan))
+            }
+        }
+
+        if items.isEmpty {
+            let unchanged = GeneratedEntryTranslation(
+                batchState: TranslationBatchState(
+                    revision: 1,
+                    sessionId: sessionId,
+                    target: target,
+                    completedBatches: 0,
+                    totalBatches: 0,
+                    failedBatches: []
+                ),
+                entryId: entryId,
+                language: language,
+                title: existing?.title,
+                description: preservedDescription,
+                content: target == .content ? existingHTML : preservedOtherContent,
+                readabilityContent: target == .readabilityContent ? existingHTML : preservedOtherReadability
+            )
+            return RetranslateEntryMatchesResult(translation: unchanged, matchedBatches: 0, mode: .none)
+        }
+
+        struct MatchWorkOutcome: Sendable {
+            let item: MatchWorkItem
+            let result: Result<String, Error>
+        }
+
+        struct MatchGroupResult: Sendable {
+            let wasCancelled: Bool
+            let completedCount: Int
+            let firstError: (any Error)?
+            let finalSnapshot: GeneratedEntryTranslation
+        }
+
+        let totalItems = items.count
+        let concurrencyLimit = max(1, min(maxConcurrency, totalItems))
+        let groupResult: MatchGroupResult = await withTaskGroup(of: MatchWorkOutcome.self) { group in
+            var translatedTitle = existing?.title
+            var updatedBlockHTML: [Int: String] = [:]
+            var completedCount = 0
+            var failures: [TranslationBatchState.Failure] = []
+            var firstError: (any Error)?
+            var revision = 0
+            var fatalAuthStopped = false
+            var nextIndex = 0
+            var wasCancelled = false
+
+            func makeSnapshot() -> GeneratedEntryTranslation {
+                revision += 1
+                let spliced = blockPlan.splice(updatedBlockHTML)
+                return GeneratedEntryTranslation(
+                    batchState: TranslationBatchState(
+                        revision: revision,
+                        sessionId: sessionId,
+                        target: target,
+                        completedBatches: completedCount,
+                        totalBatches: totalItems,
+                        failedBatches: failures
+                    ),
+                    entryId: entryId,
+                    language: language,
+                    title: translatedTitle,
+                    description: preservedDescription,
+                    content: target == .content ? spliced : preservedOtherContent,
+                    readabilityContent: target == .readabilityContent ? spliced : preservedOtherReadability
+                )
+            }
+
+            func scheduleNext() {
+                guard !fatalAuthStopped, !wasCancelled, !Task.isCancelled, nextIndex < items.count else { return }
+                let item = items[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    do {
+                        switch item {
+                        case let .title(t):
+                            let glossary = TranslationGlossaryMatcher.selectForTexts(
+                                entries: glossaryEntries,
+                                texts: [t],
+                                language: language,
+                                feedId: feedId,
+                                category: category
+                            )
+                            let context = TranslationRequestContext(
+                                articleTitle: nil,
+                                previousParagraph: nil,
+                                glossary: glossary,
+                                hasInlineCode: false
+                            )
+                            let outcome = try await self.translateTextsWithFailover(
+                                profiles: profiles,
+                                texts: [t],
+                                language: language,
+                                context: context
+                            )
+                            return MatchWorkOutcome(item: item, result: .success(outcome.translations.first ?? t))
+
+                        case let .block(_, block, subPlan):
+                            var translatedUnits: [Int: String] = [:]
+                            var previousForSubBatch = block.previousParagraph
+                            for batch in subPlan.batches {
+                                let matchTexts = [block.sourcePlainText] + batch.texts
+                                let glossary = TranslationGlossaryMatcher.selectForTexts(
+                                    entries: glossaryEntries,
+                                    texts: matchTexts,
+                                    language: language,
+                                    feedId: feedId,
+                                    category: category
+                                )
+                                let context = TranslationRequestContext(
+                                    articleTitle: contextArticleTitle,
+                                    previousParagraph: previousForSubBatch,
+                                    glossary: glossary,
+                                    hasInlineCode: batch.hasInlineCode
+                                )
+                                let validator: (@Sendable ([String]) throws -> Void)?
+                                if batch.hasInlineCode {
+                                    validator = { @Sendable translated in
+                                        for (offset, unitIndex) in batch.unitIndices.enumerated() where offset < translated.count {
+                                            _ = try subPlan.validateTranslatedUnit(translated[offset], at: unitIndex)
+                                        }
+                                    }
+                                } else {
+                                    validator = nil
+                                }
+                                let outcome = try await self.translateTextsWithFailover(
+                                    profiles: profiles,
+                                    texts: batch.texts,
+                                    language: language,
+                                    context: context,
+                                    validate: validator
+                                )
+                                for (offset, unitIndex) in batch.unitIndices.enumerated() where offset < outcome.translations.count {
+                                    translatedUnits[unitIndex] = outcome.translations[offset]
+                                }
+                                if !batch.plainText.isEmpty {
+                                    previousForSubBatch = HTMLTranslationPlan.capPreviousParagraph(batch.plainText)
+                                }
+                            }
+                            let rebuiltBlock = try subPlan.tryRebuildPartial(translatedUnits)
+                            return MatchWorkOutcome(item: item, result: .success(rebuiltBlock))
+                        }
+                    } catch {
+                        return MatchWorkOutcome(item: item, result: .failure(error))
+                    }
+                }
+            }
+
+            for _ in 0..<concurrencyLimit {
+                scheduleNext()
+            }
+
+            while let outcome = await group.next() {
+                if Task.isCancelled {
+                    wasCancelled = true
+                    group.cancelAll()
+                    break
+                }
+                switch outcome.result {
+                case let .success(value):
+                    completedCount += 1
+                    switch outcome.item {
+                    case .title:
+                        translatedTitle = value
+                    case let .block(blockIndex, _, _):
+                        updatedBlockHTML[blockIndex] = value
+                    }
+                case let .failure(error):
+                    if error is CancellationError {
+                        wasCancelled = true
+                        group.cancelAll()
+                        break
+                    }
+                    if firstError == nil { firstError = error }
+                    if let localErr = error as? LocalTranslationError, localErr.isFatalAuthFailure {
+                        fatalAuthStopped = true
+                    }
+                    let failureTarget: String
+                    let idx: Int
+                    switch outcome.item {
+                    case .title:
+                        failureTarget = "title"
+                        idx = 0
+                    case let .block(blockIndex, _, _):
+                        failureTarget = target.rawValue
+                        idx = blockIndex
+                    }
+                    failures.append(TranslationBatchState.Failure(
+                        id: "\(failureTarget)-\(idx)",
+                        target: failureTarget,
+                        batchIndex: idx,
+                        error: error.localizedDescription
+                    ))
+                }
+
+                if wasCancelled { break }
+                await onProgress?(makeSnapshot())
+                scheduleNext()
+            }
+
+            return MatchGroupResult(
+                wasCancelled: wasCancelled,
+                completedCount: completedCount,
+                firstError: firstError,
+                finalSnapshot: makeSnapshot()
+            )
+        }
+
+        if groupResult.wasCancelled { throw CancellationError() }
+        try Task.checkCancellation()
+
+        if groupResult.completedCount == 0, let firstError = groupResult.firstError {
+            throw firstError
+        }
+
+        return RetranslateEntryMatchesResult(
+            translation: groupResult.finalSnapshot,
+            matchedBatches: groupResult.completedCount,
+            mode: .blocks
+        )
     }
 
     // MARK: - Failover & Cooldown
@@ -381,7 +794,9 @@ public actor LocalTranslationClient {
     private func translateTextsWithFailover(
         profiles: [LocalTranslationProfile],
         texts: [String],
-        language: TranslationLanguage
+        language: TranslationLanguage,
+        context: TranslationRequestContext = TranslationRequestContext(),
+        validate: (@Sendable ([String]) throws -> Void)? = nil
     ) async throws -> FailoverOutcome {
         guard !texts.isEmpty else {
             return FailoverOutcome(translations: [], profileName: profiles.first?.displayName ?? "")
@@ -393,7 +808,13 @@ public actor LocalTranslationClient {
         for profile in ordered {
             try Task.checkCancellation()
             do {
-                let translations = try await translateTextsWithSingleProfile(profile, texts: texts, language: language)
+                let translations = try await translateTextsWithSingleProfile(
+                    profile,
+                    texts: texts,
+                    language: language,
+                    context: context
+                )
+                try validate?(translations)
                 clearCooldown(for: profile.id)
                 return FailoverOutcome(translations: translations, profileName: profile.displayName)
             } catch is CancellationError {
@@ -427,18 +848,22 @@ public actor LocalTranslationClient {
     private func translateTextsWithSingleProfile(
         _ profile: LocalTranslationProfile,
         texts: [String],
-        language: TranslationLanguage
+        language: TranslationLanguage,
+        context: TranslationRequestContext = TranslationRequestContext()
     ) async throws -> [String] {
         try validateProfile(profile)
         guard !texts.isEmpty else { return [] }
         let raw: [String]
         switch profile.provider {
         case .deepl:
-            raw = try await translateWithDeepL(profile: profile, texts: texts, language: language)
+            raw = try await translateWithDeepL(profile: profile, texts: texts, language: language, context: context)
         case .openAICompatible:
-            raw = try await translateWithOpenAICompatible(profile: profile, texts: texts, language: language)
+            raw = try await translateWithOpenAICompatible(profile: profile, texts: texts, language: language, context: context)
         }
         if language == .zhCN {
+            if context.hasInlineCode {
+                return raw.map(Self.convertProseOutsideCodeTagsToSimplified)
+            }
             return raw.map(ChineseScriptConverter.toSimplified)
         }
         return raw
@@ -530,10 +955,15 @@ public actor LocalTranslationClient {
     private func translateWithDeepL(
         profile: LocalTranslationProfile,
         texts: [String],
-        language: TranslationLanguage
+        language: TranslationLanguage,
+        context: TranslationRequestContext
     ) async throws -> [String] {
         let url = try endpointURL(baseUrl: profile.baseUrl, suffix: "/v2/translate")
         let apiKey = profile.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let requestTexts = context.hasInlineCode
+            ? texts.map(Self.escapeDeepLProseOutsideCodeTags)
+            : texts
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -541,11 +971,21 @@ public actor LocalTranslationClient {
         request.setValue("DeepL-Auth-Key \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let payload: [String: Any] = [
-            "text": texts,
+        var payload: [String: Any] = [
+            "text": requestTexts,
             "target_lang": Self.deepLLanguageCode(language),
             "preserve_formatting": true,
         ]
+        let contextParts = [context.articleTitle, context.previousParagraph]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if !contextParts.isEmpty {
+            payload["context"] = contextParts.joined(separator: "\n")
+        }
+        if context.hasInlineCode {
+            payload["tag_handling"] = "xml"
+            payload["ignore_tags"] = ["code"]
+        }
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
         let (data, response) = try await performDataRequest(request, apiKey: apiKey)
@@ -577,7 +1017,7 @@ public actor LocalTranslationClient {
             guard let text = item.text else {
                 throw LocalTranslationError.invalidResponse("DeepL 返回了无效的翻译结果。")
             }
-            results.append(text)
+            results.append(context.hasInlineCode ? Self.unescapeDeepLProseOutsideCodeTags(text) : text)
         }
         return results
     }
@@ -587,7 +1027,8 @@ public actor LocalTranslationClient {
     private func translateWithOpenAICompatible(
         profile: LocalTranslationProfile,
         texts: [String],
-        language: TranslationLanguage
+        language: TranslationLanguage,
+        context: TranslationRequestContext
     ) async throws -> [String] {
         let model = profile.model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty else { throw LocalTranslationError.missingModel }
@@ -603,10 +1044,42 @@ public actor LocalTranslationClient {
 
         let singleText = texts.count == 1
         let targetLanguage = Self.openAITargetLanguage(language)
-        let systemPrompt = Self.buildSystemPrompt(targetLanguage: targetLanguage, count: texts.count)
-        let userPayload: [String: Any] = singleText
+
+        var userPayload: [String: Any] = singleText
             ? ["targetLanguage": targetLanguage, "text": texts[0]]
             : ["targetLanguage": targetLanguage, "texts": texts]
+
+        var contextPayload: [String: String] = [:]
+        if let title = context.articleTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            contextPayload["articleTitle"] = title
+        }
+        if let previous = context.previousParagraph?.trimmingCharacters(in: .whitespacesAndNewlines), !previous.isEmpty {
+            contextPayload["previousParagraph"] = previous
+        }
+        if !contextPayload.isEmpty {
+            userPayload["context"] = contextPayload
+        }
+
+        if !context.glossary.isEmpty {
+            userPayload["glossary"] = context.glossary.map { item -> [String: String] in
+                var entry: [String: String] = [
+                    "source": item.source,
+                    "target": item.target,
+                ]
+                if let when = item.when?.trimmingCharacters(in: .whitespacesAndNewlines), !when.isEmpty {
+                    entry["when"] = when
+                }
+                return entry
+            }
+        }
+
+        let systemPrompt = Self.buildSystemPrompt(
+            targetLanguage: targetLanguage,
+            count: texts.count,
+            hasContext: !contextPayload.isEmpty,
+            hasGlossary: !context.glossary.isEmpty,
+            hasInlineCode: context.hasInlineCode
+        )
         let userPromptData = try JSONSerialization.data(withJSONObject: userPayload)
         let userPrompt = String(decoding: userPromptData, as: UTF8.self)
 
@@ -1244,22 +1717,105 @@ public actor LocalTranslationClient {
         }
     }
 
-    private static func buildSystemPrompt(targetLanguage: String, count: Int) -> String {
+    private static func buildSystemPrompt(
+        targetLanguage: String,
+        count: Int,
+        hasContext: Bool,
+        hasGlossary: Bool,
+        hasInlineCode: Bool
+    ) -> String {
+        var parts: [String]
         if count == 1 {
-            return [
-                "Translate and convert the input text from any source language or script faithfully into \(targetLanguage).",
+            parts = [
+                "Translate the input text from any source language or script into natural, idiomatic, and accurate \(targetLanguage).",
                 "Always output in \(targetLanguage), including converting between different scripts or regional forms so the result strictly uses \(targetLanguage).",
-                "The input contains one text. Return only the translated text itself, without a JSON wrapper, labels, commentary or surrounding code fences.",
+                "Understand domain-specific terminology and technical idioms in context; avoid stiff literal mistranslations of technical terms.",
+                "The input contains one text. Return only the translated text itself, without a JSON wrapper, labels, commentary, or surrounding code fences.",
                 "Preserve punctuation, paragraph breaks, literal code, URLs, identifiers, and proper acronyms from the source.",
-            ].joined(separator: " ")
+            ]
+        } else {
+            parts = [
+                "Translate every item in the input texts array from any source language or script into natural, idiomatic, and accurate \(targetLanguage). Do not add commentary or markup.",
+                "Always output in \(targetLanguage), including converting between different scripts or regional forms so every translated item strictly uses \(targetLanguage).",
+                "Understand domain-specific terminology and technical idioms in context; avoid stiff literal mistranslations of technical terms.",
+                "The input texts array contains exactly \(count) items. Return a translations array containing exactly \(count) strings in the same order.",
+                "Each output at index i must translate only texts[i]. Neighboring items may be fragments of the same paragraph separated by inline formatting; use them as context but never merge, split, reorder, or omit array items.",
+                "Keep punctuation-only items, empty strings, literal code, URLs, identifiers, and proper acronyms in their original positions.",
+                #"Return only one JSON object with the key "translations". Check the array length and that every item is a string before responding."#,
+            ]
         }
-        return [
-            "Translate and convert every item in the input texts array from any source language or script faithfully into \(targetLanguage). Do not add commentary or markup.",
-            "Always output in \(targetLanguage), including converting between different scripts or regional forms so every translated item strictly uses \(targetLanguage).",
-            "The input texts array contains exactly \(count) items. Return a translations array containing exactly \(count) strings in the same order.",
-            "Each output at index i must translate only texts[i]. Neighboring items may be fragments of the same paragraph separated by inline formatting; use them as context but never merge, split, reorder or omit array items.",
-            "Keep punctuation-only items, empty strings, literal code, URLs, identifiers, and proper acronyms in their original positions.",
-            #"Return only one JSON object with the key "translations". Check the array length and that every item is a string before responding."#,
-        ].joined(separator: " ")
+
+        if hasContext {
+            parts.append(
+                #"The "context" object ("articleTitle" and/or "previousParagraph") is read-only background to disambiguate meaning and tone. NEVER translate, repeat, or output the context."#
+            )
+        }
+        if hasGlossary {
+            parts.append(
+                #"The "glossary" array lists preferred translations with "source", "target", and optional "when". Apply "target" ONLY when "when" (if provided) matches the actual passage context; otherwise translate naturally according to context."#
+            )
+        }
+        if hasInlineCode {
+            parts.append(
+                #"Preserve every inline code marker <code id="N">...</code> verbatim with its exact id attribute and exact inner code text; never alter, translate, merge, split, or drop them, while reordering surrounding prose naturally for \#(targetLanguage)."#
+            )
+        }
+        return parts.joined(separator: " ")
+    }
+
+    private static func mapProseOutsideCodeTags(_ text: String, transform: (String) -> String) -> String {
+        let ns = text as NSString
+        let matches = codeSpanRegex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return transform(text) }
+
+        var out = String()
+        var cursor = 0
+        for match in matches {
+            if match.range.location > cursor {
+                let prose = ns.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
+                out.append(transform(prose))
+            }
+            out.append(ns.substring(with: match.range))
+            cursor = match.range.location + match.range.length
+        }
+        if cursor < ns.length {
+            let tail = ns.substring(with: NSRange(location: cursor, length: ns.length - cursor))
+            out.append(transform(tail))
+        }
+        return out
+    }
+
+    static func escapeDeepLProseOutsideCodeTags(_ text: String) -> String {
+        mapProseOutsideCodeTags(text) { prose in
+            HTMLTranslationPlan.escapeHTMLText(prose)
+        }
+    }
+
+    static func unescapeDeepLProseOutsideCodeTags(_ text: String) -> String {
+        mapProseOutsideCodeTags(text) { prose in
+            guard prose.contains("&") else { return prose }
+            let mutable = NSMutableString(string: prose)
+            let matches = xmlEntityRegex.matches(in: prose, range: NSRange(location: 0, length: mutable.length))
+            for match in matches.reversed() {
+                let name = mutable.substring(with: match.range(at: 1)).lowercased()
+                let replacement: String
+                switch name {
+                case "amp": replacement = "&"
+                case "lt": replacement = "<"
+                case "gt": replacement = ">"
+                case "quot": replacement = "\""
+                case "apos": replacement = "'"
+                default: continue
+                }
+                mutable.replaceCharacters(in: match.range, with: replacement)
+            }
+            return mutable as String
+        }
+    }
+
+    private static func convertProseOutsideCodeTagsToSimplified(_ text: String) -> String {
+        mapProseOutsideCodeTags(text) { prose in
+            ChineseScriptConverter.toSimplified(prose)
+        }
     }
 }

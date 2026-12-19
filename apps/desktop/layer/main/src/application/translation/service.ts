@@ -1,14 +1,19 @@
 import { createHash } from "node:crypto"
 
 import { EntryService } from "@suhui/database/services/entry"
+import { SubscriptionService } from "@suhui/database/services/subscription"
 import { TranslationService } from "@suhui/database/services/translation"
 import type {
   EntryTranslationProgress,
   GeneratedEntryTranslation,
   GenerateEntryTranslationInput,
+  RetranslateEntryMatchesInput,
+  RetranslateEntryMatchesResult,
   SupportedActionLanguage,
   TranslateTextInput,
   TranslateTextResult,
+  TranslationGlossaryInput,
+  TranslationGlossaryState,
   TranslationProviderConfigInput,
   TranslationProviderConfigView,
 } from "@suhui/shared"
@@ -21,12 +26,30 @@ import { getMainRuntime } from "~/runtime/registry"
 
 import type { TranslationTrace } from "./diagnostics"
 import { createTranslationTrace, logTranslation, translationErrorKind } from "./diagnostics"
-import { createHtmlTranslationPlan, splitTranslationParagraph } from "./html"
-import type { TranslationProviderRuntimeConfig } from "./provider"
+import {
+  deleteGlossaryEntry,
+  getGlossaryEntries,
+  getGlossaryState,
+  matchesGlossaryTerm,
+  resetBuiltInGlossary,
+  selectGlossaryForTexts,
+  TranslationInputError,
+  upsertGlossaryEntry,
+} from "./glossary"
+import {
+  createHtmlTranslationPlan,
+  decodeHtmlEntities,
+  planSelectiveBlockRetranslation,
+  splitTranslationParagraph,
+} from "./html"
+import type { TranslationProviderRuntimeConfig, TranslationRequestContext } from "./provider"
 import { translateTexts } from "./provider"
+import type { SavedTranslationBatch } from "./reader-session"
 import { ReaderTranslationSession, TRANSLATION_PLAN_VERSION } from "./reader-session"
 import { TranslationRequestPool } from "./request-pool"
 import { computeTranslationSourceHash } from "./source-hash"
+
+export { TranslationInputError }
 
 const DEFAULT_CONFIG: StoredTranslationProviderConfig = {
   provider: "deepl",
@@ -184,13 +207,56 @@ const runtimeConfig = (
 
 type TranslationProgressCallback = (progress: EntryTranslationProgress) => void
 
-export class TranslationInputError extends Error {
-  readonly statusCode = 400
-  readonly code = "INVALID_TRANSLATION_PAYLOAD"
+type EntryTranslationMeta = {
+  articleTitle?: string
+  feedId?: string
+  category?: string
+}
+
+const resolveFeedCategory = async (feedId?: string | null): Promise<string | undefined> => {
+  const normalizedFeedId = feedId?.trim()
+  if (!normalizedFeedId) return undefined
+  try {
+    const subscriptions = await SubscriptionService.getSubscriptionAll()
+    const matched = subscriptions.find(
+      (sub) => sub.type === "feed" && sub.feedId === normalizedFeedId && sub.category?.trim(),
+    )
+    return matched?.category?.trim() || undefined
+  } catch {
+    return undefined
+  }
+}
+
+const resolveEntryTranslationMeta = async (entry?: {
+  title?: string | null
+  feedId?: string | null
+}): Promise<EntryTranslationMeta> => {
+  const articleTitle = entry?.title
+    ? decodeHtmlEntities(entry.title).replace(/\s+/g, " ").trim() || undefined
+    : undefined
+  const feedId = entry?.feedId?.trim() || undefined
+  const category = await resolveFeedCategory(feedId)
+  return {
+    ...(articleTitle ? { articleTitle } : {}),
+    ...(feedId ? { feedId } : {}),
+    ...(category ? { category } : {}),
+  }
+}
+
+const normalizeMatchText = (value: string) => value.replace(/\s+/g, " ").trim()
+
+const matchesSelectedParagraph = (plainText: string, selectedNormalized: string): boolean => {
+  const normalized = normalizeMatchText(plainText)
+  if (!normalized || !selectedNormalized) return false
+  if (normalized === selectedNormalized) return true
+  const lower = normalized.toLowerCase()
+  const targetLower = selectedNormalized.toLowerCase()
+  if (lower.includes(targetLower)) return true
+  return lower.length >= 8 && targetLower.includes(lower)
 }
 
 export class EntryTranslationApplicationService {
-  private queues = new Map<string, Promise<GeneratedEntryTranslation>>()
+  private queues = new Map<string, Promise<unknown>>()
   private retryJobs = new Map<string, Set<Promise<GeneratedEntryTranslation>>>()
   private pools = new Map<string, TranslationRequestPool>()
   private pauses = 0
@@ -224,8 +290,38 @@ export class EntryTranslationApplicationService {
     return [...this.queues.values(), ...[...this.retryJobs.values()].flatMap((jobs) => [...jobs])]
   }
 
+  private cleanupUnusedPools() {
+    for (const poolKey of this.pools.keys()) {
+      if (
+        !this.queues.has(poolKey) &&
+        !this.retryJobs.has(poolKey) &&
+        ![...this.readerSessions.values()].some(
+          (session) => `${session.input.entryId}:${session.input.language}` === poolKey,
+        )
+      ) {
+        this.pools.delete(poolKey)
+      }
+    }
+  }
+
   getConfig(): TranslationProviderConfigView {
     return toView(getStoredConfig())
+  }
+
+  getGlossary(): TranslationGlossaryState {
+    return getGlossaryState()
+  }
+
+  upsertGlossaryEntry(input: TranslationGlossaryInput): TranslationGlossaryState {
+    return upsertGlossaryEntry(input)
+  }
+
+  deleteGlossaryEntry(id: string): TranslationGlossaryState {
+    return deleteGlossaryEntry(id)
+  }
+
+  resetBuiltInGlossary(): TranslationGlossaryState {
+    return resetBuiltInGlossary()
   }
 
   async getPersistedTranslation(
@@ -367,12 +463,58 @@ export class EntryTranslationApplicationService {
       throw new TranslationInputError("待翻译文本不能超过 20,000 个字符")
     if (!SUPPORTED_LANGUAGES.has(input.language))
       throw new TranslationInputError("不支持的目标语言")
+
+    let articleTitle =
+      typeof input.articleTitle === "string" && input.articleTitle.trim()
+        ? decodeHtmlEntities(input.articleTitle).replace(/\s+/g, " ").trim()
+        : undefined
+    let feedId = typeof input.feedId === "string" ? input.feedId.trim() || undefined : undefined
+    let category =
+      typeof input.category === "string" ? input.category.trim() || undefined : undefined
+
+    if (
+      typeof input.entryId === "string" &&
+      input.entryId.trim() &&
+      (!articleTitle || !feedId || !category)
+    ) {
+      try {
+        const [entry] = await EntryService.getEntryMany([input.entryId.trim()])
+        if (entry) {
+          if (!articleTitle && entry.title) {
+            articleTitle = decodeHtmlEntities(entry.title).replace(/\s+/g, " ").trim() || undefined
+          }
+          if (!feedId && entry.feedId) {
+            feedId = entry.feedId.trim() || undefined
+          }
+        }
+      } catch {
+        // Metadata enrichment is best-effort and must not block selection translation.
+      }
+    }
+    if (feedId && !category) {
+      category = await resolveFeedCategory(feedId)
+    }
+
+    const glossary = selectGlossaryForTexts(getGlossaryEntries(), [input.text], {
+      language: input.language,
+      feedId,
+      category,
+    })
+    const requestContext: TranslationRequestContext | undefined =
+      articleTitle || glossary.length > 0
+        ? {
+            ...(articleTitle ? { articleTitle } : {}),
+            ...(glossary.length > 0 ? { glossary } : {}),
+          }
+        : undefined
+
     const translated = await translateTexts(
       runtimeConfig(getStoredConfig()),
       [input.text],
       input.language,
       fetchTranslation,
       createTranslationTrace("selection"),
+      requestContext,
     )
     return { translatedText: translated[0] ?? "" }
   }
@@ -462,22 +604,101 @@ export class EntryTranslationApplicationService {
         const retries = this.retryJobs.get(key)
         retries?.delete(job)
         if (!retries?.size) this.retryJobs.delete(key)
-        for (const poolKey of this.pools.keys()) {
-          if (
-            !this.queues.has(poolKey) &&
-            !this.retryJobs.has(poolKey) &&
-            ![...this.readerSessions.values()].some(
-              (session) => `${session.input.entryId}:${session.input.language}` === poolKey,
-            )
-          )
-            this.pools.delete(poolKey)
-        }
+        this.cleanupUnusedPools()
       })
     if (input.retry) {
       const retries = this.retryJobs.get(key) ?? new Set()
       retries.add(job)
       this.retryJobs.set(key, retries)
     } else this.queues.set(key, job)
+    return job
+  }
+
+  retranslateMatches(
+    input: RetranslateEntryMatchesInput,
+    onProgress?: TranslationProgressCallback,
+  ): Promise<RetranslateEntryMatchesResult> {
+    if (this.pauses) throw new Error("数据库维护中，请稍后继续翻译")
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      throw new TranslationInputError("局部重译参数无效")
+    }
+    if (typeof input.entryId !== "string" || !input.entryId.trim()) {
+      throw new TranslationInputError("待翻译文章 ID 不能为空")
+    }
+    if (
+      input.requestId !== undefined &&
+      (typeof input.requestId !== "string" ||
+        !input.requestId.trim() ||
+        input.requestId.length > 128)
+    ) {
+      throw new TranslationInputError("翻译 requestId 无效")
+    }
+    if (!SUPPORTED_LANGUAGES.has(input.language)) {
+      throw new TranslationInputError("不支持的目标语言")
+    }
+    if (input.target !== "content" && input.target !== "readabilityContent") {
+      throw new TranslationInputError("不支持的翻译正文类型")
+    }
+    if (input.matchTerm !== undefined && typeof input.matchTerm !== "string") {
+      throw new TranslationInputError("匹配术语格式无效")
+    }
+    if (
+      input.selectedParagraphText !== undefined &&
+      typeof input.selectedParagraphText !== "string"
+    ) {
+      throw new TranslationInputError("选中段落文本格式无效")
+    }
+    if (!input.matchTerm?.trim() && !input.selectedParagraphText?.trim()) {
+      throw new TranslationInputError("请至少提供匹配术语或选中段落文本")
+    }
+
+    const { configurationBarrier } = this
+    const trace: TranslationTrace = {
+      ...createTranslationTrace("article", input.entryId),
+      target: input.target,
+      scope: "reader",
+    }
+    const queuedAt = performance.now()
+    logTranslation(trace, "job.queued")
+    const key = `${input.entryId}:${input.language}`
+    const previous = this.queues.get(key) ?? Promise.resolve(null)
+    const dependencies = [previous, ...(this.retryJobs.get(key) ?? [])]
+    const job = DBManager.runTrackedOperation(async () => {
+      await Promise.allSettled(dependencies)
+      logTranslation(trace, "job.waiting_configuration", {
+        queueMs: Math.round(performance.now() - queuedAt),
+      })
+      await configurationBarrier
+      logTranslation(trace, "job.started", {
+        queueMs: Math.round(performance.now() - queuedAt),
+        proxyMode: store.get("proxy") ? "custom" : "system",
+      })
+      const result = await this.retranslateMatchesNow(input, onProgress, trace)
+      logTranslation(
+        trace,
+        result.translation.batchState?.failedBatches.length ? "job.partial" : "job.completed",
+        {
+          elapsedMs: Math.round(performance.now() - queuedAt),
+        },
+      )
+      return result
+    })
+      .catch((error: unknown) => {
+        logTranslation(trace, "job.failed", {
+          elapsedMs: Math.round(performance.now() - queuedAt),
+          errorKind: translationErrorKind(error),
+        })
+        if (error instanceof Error && !error.message.includes(trace.traceId)) {
+          const ErrorType = error instanceof TranslationInputError ? TranslationInputError : Error
+          throw new ErrorType(`${error.message}\n诊断 ID：${trace.traceId}`, { cause: error })
+        }
+        throw error
+      })
+      .finally(() => {
+        if (this.queues.get(key) === job) this.queues.delete(key)
+        this.cleanupUnusedPools()
+      })
+    this.queues.set(key, job)
     return job
   }
 
@@ -559,6 +780,8 @@ export class EntryTranslationApplicationService {
     }
 
     const config = runtimeConfig(storedConfig)
+    const meta = await resolveEntryTranslationMeta(entry)
+    const glossaryEntries = getGlossaryEntries()
     const missingTextFields = fields.filter((field) => !result[field] && !!entry[field]?.trim())
     const translateFields = async () => {
       if (missingTextFields.length === 0) return
@@ -569,6 +792,7 @@ export class EntryTranslationApplicationService {
         )
         const totalBatches = parts.filter((part) => part.trim()).length
         let batchIndex = 0
+        let previousParagraph: string | undefined
         for (const part of parts) {
           if (!part.trim()) {
             translated.push(part)
@@ -576,15 +800,42 @@ export class EntryTranslationApplicationService {
           }
           const source = part.trim()
           const textStart = part.indexOf(source)
-          const [text] = await translateTexts(config, [source], input.language, fetchTranslation, {
-            ...trace,
-            target: field,
-            batchIndex: ++batchIndex,
-            totalBatches,
+          const glossary = selectGlossaryForTexts(glossaryEntries, [source], {
+            language: input.language,
+            feedId: meta.feedId,
+            category: meta.category,
           })
+          const requestContext: TranslationRequestContext | undefined =
+            field === "description"
+              ? meta.articleTitle || previousParagraph || glossary.length > 0
+                ? {
+                    ...(meta.articleTitle ? { articleTitle: meta.articleTitle } : {}),
+                    ...(previousParagraph ? { previousParagraph } : {}),
+                    ...(glossary.length > 0 ? { glossary } : {}),
+                  }
+                : undefined
+              : glossary.length > 0
+                ? { glossary }
+                : undefined
+          const [text] = await translateTexts(
+            config,
+            [source],
+            input.language,
+            fetchTranslation,
+            {
+              ...trace,
+              target: field,
+              batchIndex: ++batchIndex,
+              totalBatches,
+            },
+            requestContext,
+          )
           translated.push(
             `${part.slice(0, textStart)}${text}${part.slice(textStart + source.length)}`,
           )
+          if (field === "description") {
+            previousParagraph = source.replace(/\s+/g, " ").trim().slice(0, 400) || undefined
+          }
         }
         result[field] = translated.join("")
       }
@@ -599,10 +850,329 @@ export class EntryTranslationApplicationService {
     return result
   }
 
+  private async retranslateMatchesNow(
+    input: RetranslateEntryMatchesInput,
+    onProgress: TranslationProgressCallback | undefined,
+    trace: TranslationTrace,
+  ): Promise<RetranslateEntryMatchesResult> {
+    logTranslation(trace, "source.loading")
+    const [entry] = await EntryService.getEntryMany([input.entryId])
+    if (!entry) throw new TranslationInputError("待翻译文章不存在")
+
+    const storedConfig = getStoredConfig()
+    const currentSourceHash = sourceHash(entry)
+    const currentConfigHash = configHash(storedConfig)
+    logTranslation(trace, "cache.reading")
+    const cached = await TranslationService.getTranslation(input.entryId, input.language)
+    const cacheIsCurrent = cached?.sourceHash === currentSourceHash
+    const cachedResult: GeneratedEntryTranslation = {
+      entryId: input.entryId,
+      language: input.language,
+      title: cacheIsCurrent ? (cached.title ?? null) : null,
+      description: cacheIsCurrent ? (cached.description ?? null) : null,
+      content: cacheIsCurrent ? (cached.content ?? null) : null,
+      readabilityContent: cacheIsCurrent ? (cached.readabilityContent ?? null) : null,
+    }
+
+    const matchTerm = input.matchTerm?.trim() ?? ""
+    const selectedNormalized = input.selectedParagraphText
+      ? normalizeMatchText(input.selectedParagraphText)
+      : ""
+    const matchesText = (plainText: string) =>
+      (Boolean(matchTerm) && matchesGlossaryTerm(plainText, matchTerm)) ||
+      (Boolean(selectedNormalized) && matchesSelectedParagraph(plainText, selectedNormalized))
+
+    const sourceHtml = entry[input.target] ?? ""
+    const plan = createHtmlTranslationPlan(sourceHtml)
+    const matchedBodyBatchIds = new Set<string>()
+    plan.batchPlainTexts.forEach((plainText, index) => {
+      if (matchesText(plainText)) {
+        matchedBodyBatchIds.add(`${input.target}:${index + 1}`)
+      }
+    })
+
+    const decodedTitle = entry.title ? normalizeMatchText(decodeHtmlEntities(entry.title)) : ""
+    const titleMatched = Boolean(
+      decodedTitle &&
+      ((matchTerm && matchesGlossaryTerm(decodedTitle, matchTerm)) ||
+        (selectedNormalized && decodedTitle.toLowerCase() === selectedNormalized.toLowerCase())),
+    )
+
+    if (matchedBodyBatchIds.size === 0 && !titleMatched) {
+      return { translation: cachedResult, matchedBatches: 0, mode: "none" }
+    }
+
+    const saved = await TranslationService.getBatches(
+      input.entryId,
+      input.language,
+      currentSourceHash,
+      TRANSLATION_PLAN_VERSION,
+    )
+    const meta = await resolveEntryTranslationMeta(entry)
+    const titleParts = titleMatched ? splitTranslationParagraph(entry.title ?? "") : []
+    const titleTaskCount = titleParts.filter((part) => part.trim()).length
+
+    const savedTargetBatchIds = new Set(
+      saved
+        .filter((batch) => batch.batchId.startsWith(`${input.target}:`))
+        .map((batch) => batch.batchId),
+    )
+    const hasAllNonMatchedSavedBatches =
+      plan.batches.length === 0 ||
+      plan.batches.every((_, index) => {
+        const id = `${input.target}:${index + 1}`
+        return matchedBodyBatchIds.has(id) || savedTargetBatchIds.has(id)
+      })
+    const useBatchesMode =
+      matchedBodyBatchIds.size === 0
+        ? saved.length > 0 || !cachedResult[input.target]
+        : !cachedResult[input.target] ||
+          (savedTargetBatchIds.size > 0 && hasAllNonMatchedSavedBatches)
+
+    // Mode "batches": v2 batches exist in DB (or no cached full translation yet).
+    if (useBatchesMode) {
+      const keptSaved = saved.filter(
+        (batch) =>
+          !matchedBodyBatchIds.has(batch.batchId) &&
+          !(titleMatched && batch.batchId.startsWith("title:")),
+      )
+      const workingResult: GeneratedEntryTranslation = {
+        ...cachedResult,
+        ...(titleMatched ? { title: null } : {}),
+        ...(matchedBodyBatchIds.size > 0 ? { [input.target]: null } : {}),
+      }
+      const translation = await this.runReaderSession({
+        input: {
+          entryId: input.entryId,
+          language: input.language,
+          target: input.target,
+          withContent: true,
+          requestId: input.requestId,
+        },
+        cachedResult,
+        workingResult,
+        entry,
+        meta,
+        currentSourceHash,
+        currentConfigHash,
+        storedConfig,
+        saved: keptSaved,
+        onProgress,
+        trace,
+      })
+      return {
+        translation,
+        matchedBatches: matchedBodyBatchIds.size + titleTaskCount,
+        mode: "batches",
+      }
+    }
+
+    // Mode "blocks": legacy v1 full cache without v2 batches.
+    const existingTargetHtml = cachedResult[input.target]!
+    const blockPlan =
+      matchedBodyBatchIds.size > 0
+        ? planSelectiveBlockRetranslation(sourceHtml, existingTargetHtml, matchesText)
+        : null
+
+    if (matchedBodyBatchIds.size === 0 || (blockPlan && blockPlan.blocks.length > 0)) {
+      for (const [id, previous] of this.readerSessions) {
+        if (
+          previous.input.entryId === input.entryId &&
+          previous.input.language === input.language &&
+          previous.input.target === input.target
+        ) {
+          this.readerSessions.delete(id)
+        }
+      }
+      const config = runtimeConfig(storedConfig)
+      const glossaryEntries = getGlossaryEntries()
+      const key = `${input.entryId}:${input.language}`
+      let pool = this.pools.get(key)
+      if (!pool) {
+        pool = new TranslationRequestPool()
+        this.pools.set(key, pool)
+      }
+
+      let nextBodyHtml = existingTargetHtml
+      if (blockPlan && blockPlan.blocks.length > 0) {
+        const retranslatedByIndex = new Map<number, string>()
+        const totalBlocks = blockPlan.blocks.length
+        await Promise.all(
+          blockPlan.blocks.map((block, blockPos) =>
+            pool!.run(async () => {
+              const miniPlan = createHtmlTranslationPlan(block.sourceInnerHtml)
+              if (miniPlan.batches.length === 0) return
+              const translatedUnits: string[] = []
+              for (let batchIdx = 0; batchIdx < miniPlan.batches.length; batchIdx += 1) {
+                const batchTexts = miniPlan.batches[batchIdx]!
+                const plainText = miniPlan.batchPlainTexts[batchIdx]
+                const previousParagraph =
+                  batchIdx === 0
+                    ? block.previousParagraph
+                    : miniPlan.batchContexts[batchIdx]?.previousParagraph
+                const hasInlineCode = miniPlan.batchHasInlineCode[batchIdx] === true
+                const glossary = selectGlossaryForTexts(
+                  glossaryEntries,
+                  plainText ? [plainText, ...batchTexts] : batchTexts,
+                  {
+                    language: input.language,
+                    feedId: meta.feedId,
+                    category: meta.category,
+                  },
+                )
+                const requestContext: TranslationRequestContext | undefined =
+                  meta.articleTitle || previousParagraph || glossary.length > 0 || hasInlineCode
+                    ? {
+                        ...(meta.articleTitle ? { articleTitle: meta.articleTitle } : {}),
+                        ...(previousParagraph ? { previousParagraph } : {}),
+                        ...(glossary.length > 0 ? { glossary } : {}),
+                        ...(hasInlineCode ? { hasInlineCode: true } : {}),
+                      }
+                    : undefined
+                const values = await translateTexts(
+                  config,
+                  batchTexts,
+                  input.language,
+                  fetchTranslation,
+                  {
+                    ...trace,
+                    target: input.target,
+                    batchIndex: blockPos + 1,
+                    totalBatches: totalBlocks,
+                  },
+                  requestContext,
+                )
+                translatedUnits.push(...values)
+              }
+              retranslatedByIndex.set(block.index, miniPlan.rebuild(translatedUnits))
+            }),
+          ),
+        )
+        nextBodyHtml = blockPlan.splice(retranslatedByIndex)
+      }
+
+      let nextTitle = cachedResult.title
+      if (titleMatched && entry.title?.trim()) {
+        const translatedTitleParts: string[] = []
+        let batchIndex = 0
+        for (const part of titleParts) {
+          if (!part.trim()) {
+            translatedTitleParts.push(part)
+            continue
+          }
+          const source = part.trim()
+          const textStart = part.indexOf(source)
+          const glossary = selectGlossaryForTexts(glossaryEntries, [source], {
+            language: input.language,
+            feedId: meta.feedId,
+            category: meta.category,
+          })
+          const [text] = await translateTexts(
+            config,
+            [source],
+            input.language,
+            fetchTranslation,
+            {
+              ...trace,
+              target: "title",
+              batchIndex: ++batchIndex,
+              totalBatches: titleTaskCount,
+            },
+            glossary.length > 0 ? { glossary } : undefined,
+          )
+          translatedTitleParts.push(
+            `${part.slice(0, textStart)}${text}${part.slice(textStart + source.length)}`,
+          )
+        }
+        nextTitle = translatedTitleParts.join("")
+      }
+
+      const complete: GeneratedEntryTranslation = {
+        ...cachedResult,
+        title: nextTitle,
+        [input.target]: nextBodyHtml,
+      }
+      logTranslation(trace, "cache.writing")
+      await TranslationService.replaceTranslation(
+        {
+          ...complete,
+          sourceHash: currentSourceHash,
+          configHash: currentConfigHash,
+        },
+        input.target,
+      )
+      const matchedBatches = (blockPlan?.blocks.length ?? 0) + titleTaskCount
+      if (input.requestId) {
+        onProgress?.({
+          requestId: input.requestId,
+          entryId: input.entryId,
+          language: input.language,
+          completedBatches: matchedBatches,
+          totalBatches: matchedBatches,
+          translation: complete,
+        })
+      }
+      return { translation: complete, matchedBatches, mode: "blocks" }
+    }
+
+    // Mode "full": fallback when legacy block structure does not align.
+    for (const [id, session] of this.readerSessions) {
+      if (session.input.entryId === input.entryId && session.input.language === input.language) {
+        this.readerSessions.delete(id)
+      }
+    }
+    await TranslationService.clearBatches(
+      input.entryId,
+      input.language,
+      currentSourceHash,
+      input.target,
+    )
+    const resetResult: GeneratedEntryTranslation = {
+      ...cachedResult,
+      title: null,
+      [input.target]: null,
+    }
+    await TranslationService.replaceTranslation(
+      {
+        ...resetResult,
+        sourceHash: currentSourceHash,
+        configHash: currentConfigHash,
+      },
+      input.target,
+    )
+    const translation = await this.generateReader(
+      {
+        entryId: input.entryId,
+        language: input.language,
+        target: input.target,
+        withContent: true,
+        force: true,
+        requestId: input.requestId,
+      },
+      resetResult,
+      entry,
+      currentSourceHash,
+      currentConfigHash,
+      storedConfig,
+      onProgress,
+      trace,
+    )
+    return {
+      translation,
+      matchedBatches: plan.batches.length,
+      mode: "full",
+    }
+  }
+
   private async generateReader(
     input: GenerateEntryTranslationInput,
     cachedResult: GeneratedEntryTranslation,
-    entry: { title?: string | null; content?: string | null; readabilityContent?: string | null },
+    entry: {
+      feedId?: string | null
+      title?: string | null
+      content?: string | null
+      readabilityContent?: string | null
+    },
     currentSourceHash: string,
     currentConfigHash: string,
     storedConfig: StoredTranslationProviderConfig,
@@ -626,50 +1196,149 @@ export class EntryTranslationApplicationService {
     ) {
       throw new TranslationInputError("该批次已完成或不属于此翻译会话")
     }
+    if (checkpoint) {
+      return this.executeReaderCheckpoint({
+        checkpoint,
+        input,
+        cachedResult,
+        currentSourceHash,
+        currentConfigHash,
+        storedConfig,
+        onProgress,
+        trace,
+      })
+    }
+
+    const [saved, meta] = await Promise.all([
+      TranslationService.getBatches(
+        input.entryId,
+        input.language,
+        currentSourceHash,
+        TRANSLATION_PLAN_VERSION,
+      ),
+      resolveEntryTranslationMeta(entry),
+    ])
+    return this.runReaderSession({
+      input,
+      cachedResult,
+      workingResult: cachedResult,
+      entry,
+      meta,
+      currentSourceHash,
+      currentConfigHash,
+      storedConfig,
+      saved,
+      onProgress,
+      trace,
+    })
+  }
+
+  private async runReaderSession(params: {
+    input: GenerateEntryTranslationInput
+    cachedResult: GeneratedEntryTranslation
+    workingResult: GeneratedEntryTranslation
+    entry: {
+      feedId?: string | null
+      title?: string | null
+      content?: string | null
+      readabilityContent?: string | null
+    }
+    meta: EntryTranslationMeta
+    currentSourceHash: string
+    currentConfigHash: string
+    storedConfig: StoredTranslationProviderConfig
+    saved: SavedTranslationBatch[]
+    onProgress: TranslationProgressCallback | undefined
+    trace: TranslationTrace
+  }) {
+    const {
+      input,
+      cachedResult,
+      workingResult,
+      entry,
+      meta,
+      currentSourceHash,
+      currentConfigHash,
+      storedConfig,
+      saved,
+      onProgress,
+      trace,
+    } = params
     const key = `${input.entryId}:${input.language}`
     let pool = this.pools.get(key)
     if (!pool) {
       pool = new TranslationRequestPool()
       this.pools.set(key, pool)
     }
-    if (!checkpoint) {
-      for (const [id, previous] of this.readerSessions) {
-        if (
-          previous.input.entryId === input.entryId &&
-          previous.input.language === input.language &&
-          previous.input.target === input.target
-        )
-          this.readerSessions.delete(id)
+    for (const [id, previous] of this.readerSessions) {
+      if (
+        previous.input.entryId === input.entryId &&
+        previous.input.language === input.language &&
+        previous.input.target === input.target
+      ) {
+        this.readerSessions.delete(id)
       }
-      const saved = await TranslationService.getBatches(
-        input.entryId,
-        input.language,
-        currentSourceHash,
-        TRANSLATION_PLAN_VERSION,
-      )
-      checkpoint = new ReaderTranslationSession(
-        trace.traceId,
-        { ...input, retry: undefined },
-        currentSourceHash,
-        currentConfigHash,
-        entry,
-        cachedResult,
-        saved,
-        async (batch) => {
-          await TranslationService.saveBatch({
-            ...batch,
-            entryId: input.entryId,
-            language: input.language,
-            sourceHash: currentSourceHash,
-            planVersion: TRANSLATION_PLAN_VERSION,
-            target: batch.batchId.split(":")[0] as "title" | "content" | "readabilityContent",
-            configHash: configHash(getStoredConfig()),
-            updatedAt: new Date().toISOString(),
-          })
-        },
-        pool,
-      )
     }
+    const checkpoint = new ReaderTranslationSession(
+      trace.traceId,
+      { ...input, retry: undefined },
+      currentSourceHash,
+      currentConfigHash,
+      entry,
+      workingResult,
+      saved,
+      async (batch) => {
+        await TranslationService.saveBatch({
+          ...batch,
+          entryId: input.entryId,
+          language: input.language,
+          sourceHash: currentSourceHash,
+          planVersion: TRANSLATION_PLAN_VERSION,
+          target: batch.batchId.split(":")[0] as "title" | "content" | "readabilityContent",
+          configHash: configHash(getStoredConfig()),
+          updatedAt: new Date().toISOString(),
+        })
+      },
+      pool,
+      {
+        articleTitle: meta.articleTitle,
+        feedId: meta.feedId,
+        category: meta.category,
+        getGlossaryEntries,
+      },
+    )
+    return this.executeReaderCheckpoint({
+      checkpoint,
+      input,
+      cachedResult,
+      currentSourceHash,
+      currentConfigHash,
+      storedConfig,
+      onProgress,
+      trace,
+    })
+  }
+
+  private async executeReaderCheckpoint(params: {
+    checkpoint: ReaderTranslationSession
+    input: GenerateEntryTranslationInput
+    cachedResult: GeneratedEntryTranslation
+    currentSourceHash: string
+    currentConfigHash: string
+    storedConfig: StoredTranslationProviderConfig
+    onProgress: TranslationProgressCallback | undefined
+    trace: TranslationTrace
+  }) {
+    const {
+      checkpoint,
+      input,
+      cachedResult,
+      currentSourceHash,
+      currentConfigHash,
+      storedConfig,
+      onProgress,
+      trace,
+    } = params
     // Retain before running so even a cache-write failure cannot lose successful slots.
     this.readerSessions.delete(checkpoint.id)
     this.readerSessions.set(checkpoint.id, checkpoint)

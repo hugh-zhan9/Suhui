@@ -13,6 +13,7 @@
 		585A79376A1FC13F3B0BCC4B /* SearchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 44F953006E680380CC391332 /* SearchView.swift */; };
 		58D77FDA09485A0A013A3715 /* reader-template.html in Resources */ = {isa = PBXBuildFile; fileRef = 24906D1DAB3A4DAB3347B56A /* reader-template.html */; };
 		7F0602DF971E18518F475FDA /* TranslationConfigView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B94742D0672A4B07A13A25AE /* TranslationConfigView.swift */; };
+		82A64F8600D553E3052FEFE6 /* TranslationGlossaryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1096677524D603204A2CC94E /* TranslationGlossaryView.swift */; };
 		84DDD1C074BA7E33298DBCF9 /* SuhuiApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 69FFCD219DC260AFC32048A5 /* SuhuiApp.swift */; };
 		871974F23400C73FFC9BEEC1 /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB80AA640FF0699441D90D8C /* AppState.swift */; };
 		8B6D1E84FB2A1172692A411C /* EntryNotesSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = ADF3DA711B7E1ADED810C354 /* EntryNotesSheet.swift */; };
@@ -37,12 +38,13 @@
 
 /* Begin PBXFileReference section */
 		002BEDA9BA55E2A99D4356E8 /* ImageLightboxView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageLightboxView.swift; sourceTree = "<group>"; };
+		1096677524D603204A2CC94E /* TranslationGlossaryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranslationGlossaryView.swift; sourceTree = "<group>"; };
 		16605A03CDEB3DAFDCCE0F19 /* EntryReaderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EntryReaderView.swift; sourceTree = "<group>"; };
 		24906D1DAB3A4DAB3347B56A /* reader-template.html */ = {isa = PBXFileReference; lastKnownFileType = text.html; path = "reader-template.html"; sourceTree = "<group>"; };
 		268106A1EA8BEFDF074ECF8A /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		28EC348A66A3BD10C00055B1 /* SafariView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SafariView.swift; sourceTree = "<group>"; };
 		3ABD026D4486FD317D444885 /* AddSubscriptionSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddSubscriptionSheet.swift; sourceTree = "<group>"; };
-		43B92E978B602989DE9C3A07 /* SuhuiCore */ = {isa = PBXFileReference; lastKnownFileType = folder; path = SuhuiCore; sourceTree = SOURCE_ROOT; };
+		43B92E978B602989DE9C3A07 /* SuhuiCore */ = {isa = PBXFileReference; lastKnownFileType = folder; name = SuhuiCore; path = SuhuiCore; sourceTree = SOURCE_ROOT; };
 		44F953006E680380CC391332 /* SearchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchView.swift; sourceTree = "<group>"; };
 		4A890FFE374CE180F5FA45EC /* SuhuiTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SuhuiTheme.swift; sourceTree = "<group>"; };
 		4C5C43DFCDD958CF893BEFFA /* QRScannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRScannerView.swift; sourceTree = "<group>"; };
@@ -58,7 +60,7 @@
 		A225C9CD0FFAC53E4C4AD17B /* ServerConnectView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerConnectView.swift; sourceTree = "<group>"; };
 		A6AB98DF5439AA81A1726B90 /* EntryListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EntryListView.swift; sourceTree = "<group>"; };
 		ADF3DA711B7E1ADED810C354 /* EntryNotesSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EntryNotesSheet.swift; sourceTree = "<group>"; };
-		B6E65AE8BCB9BBF73C307264 /* Suhui.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Suhui.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		B6E65AE8BCB9BBF73C307264 /* Suhui.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Suhui.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B94742D0672A4B07A13A25AE /* TranslationConfigView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranslationConfigView.swift; sourceTree = "<group>"; };
 		BB80AA640FF0699441D90D8C /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
 		CB1F73BE81DFAA8E9C26A1B1 /* AnnotationsLibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnnotationsLibraryView.swift; sourceTree = "<group>"; };
@@ -123,6 +125,7 @@
 			children = (
 				994FA1ACF56FA8DC0EFAD452 /* SettingsView.swift */,
 				B94742D0672A4B07A13A25AE /* TranslationConfigView.swift */,
+				1096677524D603204A2CC94E /* TranslationGlossaryView.swift */,
 			);
 			path = Settings;
 			sourceTree = "<group>";
@@ -331,6 +334,7 @@
 				84DDD1C074BA7E33298DBCF9 /* SuhuiApp.swift in Sources */,
 				9AE116700FAB08D4722E0CE4 /* SuhuiTheme.swift in Sources */,
 				7F0602DF971E18518F475FDA /* TranslationConfigView.swift in Sources */,
+				82A64F8600D553E3052FEFE6 /* TranslationGlossaryView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -464,7 +468,6 @@
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
-				DEVELOPMENT_TEAM = 32T5FBHY7D;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = SuhuiApp/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -488,7 +491,6 @@
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
-				DEVELOPMENT_TEAM = 32T5FBHY7D;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = SuhuiApp/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (

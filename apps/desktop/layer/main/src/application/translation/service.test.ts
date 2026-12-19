@@ -122,7 +122,7 @@ describe("persisted translation", () => {
   it("reconstructs saved title and body batches alongside matching cached metadata", async () => {
     getTranslation.mockResolvedValue({ sourceHash: hash, description: "概要" })
     getBatches.mockImplementation(async (_id, _language, sourceHash, planVersion) =>
-      sourceHash === hash && planVersion === 1
+      sourceHash === hash && planVersion === 2
         ? [
             { batchId: "title:1", values: ["題名"] },
             { batchId: "content:1", values: ["最初"] },
@@ -142,7 +142,7 @@ describe("persisted translation", () => {
     })
     expect(result?.content).toContain("最初")
     expect(result?.content).toContain("Second")
-    expect(getBatches).toHaveBeenCalledWith("entry", "ja", hash, 1)
+    expect(getBatches).toHaveBeenCalledWith("entry", "ja", hash, 2)
 
     getEntryMany.mockResolvedValue([{ ...entry, content: "<p>Changed</p>" }])
     await expect(read()).resolves.toBeNull()
@@ -1443,5 +1443,372 @@ describe("translation provider configuration", () => {
       }),
     ).rejects.toThrow("20,000")
     expect(translationSessionFetch).not.toHaveBeenCalled()
+  })
+
+  describe("context, inline code, glossary, and selective retranslation", () => {
+    beforeEach(() => {
+      stored.set("translationProviderConfig", {
+        provider: "openai-compatible",
+        deepl: { baseUrl: "https://api-free.deepl.com" },
+        openAICompatible: {
+          baseUrl: "https://ai.example/v1",
+          encryptedApiKey: Buffer.from("encrypted:secret").toString("base64"),
+          model: "model",
+          apiProtocol: "responses",
+        },
+      })
+    })
+
+    it("passes articleTitle, previousParagraph, matched glossary, and preserves inline code in reader and selection", async () => {
+      entryTranslationApplicationService.upsertGlossaryEntry({
+        source: "cookie",
+        target: "Cookie",
+        contextHint: "浏览器技术语境",
+        scope: "feed",
+        scopeValue: "feed-http",
+        language: "zh-CN",
+      })
+      getEntryMany.mockResolvedValue([
+        {
+          id: "entry-ctx",
+          feedId: "feed-http",
+          title: "HTTP&rsquo;s Cookie Guide",
+          content:
+            '<p>Intro paragraph about auth.</p><p>Use <code class="hdr">Set-Cookie</code> to store a cookie.</p>',
+        },
+      ])
+      const payloads: Array<Record<string, unknown>> = []
+      translationSessionFetch.mockImplementation(async (_url, init) => {
+        const parsed = JSON.parse(JSON.parse(String(init.body)).input) as Record<string, unknown>
+        payloads.push(parsed)
+        const text = String(parsed.text)
+        if (text.includes('<code id="0">')) {
+          return new Response(
+            JSON.stringify({
+              status: "completed",
+              output_text: '使用 <code id="0">Set-Cookie</code> 存储 Cookie。',
+            }),
+          )
+        }
+        return new Response(JSON.stringify({ status: "completed", output_text: `译:${text}` }))
+      })
+
+      const result = await entryTranslationApplicationService.generate({
+        entryId: "entry-ctx",
+        language: "zh-CN",
+        target: "content",
+        withContent: true,
+      })
+
+      expect(result.content).toBe(
+        '<p>译:Intro paragraph about auth.</p><p>使用 <code class="hdr">Set-Cookie</code> 存储 Cookie。</p>',
+      )
+      const secondParaPayload = payloads.find(
+        (item) => typeof item.text === "string" && item.text.includes("Set-Cookie"),
+      )!
+      expect(secondParaPayload.context).toEqual({
+        articleTitle: "HTTP’s Cookie Guide",
+        previousParagraph: "Intro paragraph about auth.",
+      })
+      expect(secondParaPayload.glossary).toEqual([
+        { source: "cookie", target: "Cookie", when: "浏览器技术语境" },
+      ])
+
+      // Selection translation enriches context & glossary from entryId
+      payloads.length = 0
+      await entryTranslationApplicationService.translateText({
+        text: "Clear browser cookies",
+        language: "zh-CN",
+        entryId: "entry-ctx",
+      })
+      expect(payloads[0]).toEqual({
+        targetLanguage: "Simplified Chinese (zh-CN)",
+        context: { articleTitle: "HTTP’s Cookie Guide" },
+        glossary: [{ source: "cookie", target: "Cookie", when: "浏览器技术语境" }],
+        text: "Clear browser cookies",
+      })
+    })
+
+    it("fails and avoids saving a batch when inline code markers are corrupted, then succeeds on retry", async () => {
+      getEntryMany.mockResolvedValue([
+        {
+          id: "entry-code-fail",
+          content: "<p>First ok.</p><p>Run <code>npm test</code> now.</p>",
+        },
+      ])
+      let attempt = 0
+      translationSessionFetch.mockImplementation(async (_url, init) => {
+        const input = JSON.parse(JSON.parse(String(init.body)).input) as { text: string }
+        if (input.text.includes("<code id=")) {
+          attempt += 1
+          return new Response(
+            JSON.stringify({
+              status: "completed",
+              output_text:
+                attempt === 1
+                  ? "立刻运行测试（丢失了代码标签）。"
+                  : '立刻运行 <code id="0">npm test</code>。',
+            }),
+          )
+        }
+        return new Response(JSON.stringify({ status: "completed", output_text: "第一段。" }))
+      })
+
+      const partial = await entryTranslationApplicationService.generate({
+        entryId: "entry-code-fail",
+        language: "zh-CN",
+        target: "content",
+        withContent: true,
+      })
+      expect(partial.batchState?.failedBatches).toEqual([
+        expect.objectContaining({
+          id: "content:2",
+          error: expect.stringContaining("译文缺少或损坏了原文中的行内代码标记"),
+        }),
+      ])
+      expect(saveBatch).toHaveBeenCalledTimes(1)
+      expect(replaceTranslation).not.toHaveBeenCalled()
+
+      const done = await entryTranslationApplicationService.generate({
+        entryId: "entry-code-fail",
+        language: "zh-CN",
+        target: "content",
+        withContent: true,
+        retry: { sessionId: partial.batchState!.sessionId, batchId: "content:2" },
+      })
+      expect(done.batchState?.failedBatches).toEqual([])
+      expect(done.content).toBe("<p>第一段。</p><p>立刻运行 <code>npm test</code>。</p>")
+      expect(saveBatch).toHaveBeenCalledTimes(2)
+      expect(replaceTranslation).toHaveBeenCalledOnce()
+    })
+
+    it("retranslates only matching v2 batches and preserves untouched saved batches", async () => {
+      const entry = {
+        id: "entry-retranslate-v2",
+        title: "Cookie Security",
+        content: "<p>Intro without term.</p><p>Set a cookie header.</p><p>Outro paragraph.</p>",
+      }
+      const entryHash = createHash("sha256")
+        .update(JSON.stringify([entry.title, null, entry.content, null]))
+        .digest("hex")
+      getEntryMany.mockResolvedValue([entry])
+      getTranslation.mockResolvedValue({
+        entryId: entry.id,
+        language: "zh-CN",
+        title: "饼干安全",
+        description: "摘要保留",
+        content: "<p>旧引言。</p><p>设置饼干头。</p><p>旧结语。</p>",
+        readabilityContent: null,
+        sourceHash: entryHash,
+      })
+      getBatches.mockResolvedValue([
+        { batchId: "title:1", values: ["饼干安全"] },
+        { batchId: "content:1", values: ["旧引言。"] },
+        { batchId: "content:2", values: ["设置饼干头。"] },
+        { batchId: "content:3", values: ["旧结语。"] },
+      ])
+
+      const requestedTexts: string[] = []
+      translationSessionFetch.mockImplementation(async (_url, init) => {
+        const input = JSON.parse(JSON.parse(String(init.body)).input) as { text: string }
+        requestedTexts.push(input.text)
+        return new Response(
+          JSON.stringify({
+            status: "completed",
+            output_text: input.text === "Cookie Security" ? "Cookie 安全" : "设置 Cookie 请求头。",
+          }),
+        )
+      })
+
+      const progress = vi.fn()
+      const res = await entryTranslationApplicationService.retranslateMatches(
+        {
+          requestId: "retrans-v2",
+          entryId: entry.id,
+          language: "zh-CN",
+          target: "content",
+          matchTerm: "cookie",
+        },
+        progress,
+      )
+
+      expect(res.mode).toBe("batches")
+      expect(res.matchedBatches).toBe(2)
+      expect(requestedTexts.sort()).toEqual(["Cookie Security", "Set a cookie header."])
+      expect(res.translation).toMatchObject({
+        title: "Cookie 安全",
+        description: "摘要保留",
+        content: "<p>旧引言。</p><p>设置 Cookie 请求头。</p><p>旧结语。</p>",
+      })
+      expect(progress).toHaveBeenCalled()
+      expect(replaceTranslation).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Cookie 安全",
+          content: "<p>旧引言。</p><p>设置 Cookie 请求头。</p><p>旧结语。</p>",
+        }),
+        "content",
+      )
+    })
+
+    it("returns mode none without contacting provider when nothing matches", async () => {
+      const entry = {
+        id: "entry-retranslate-none",
+        title: "Plain Title",
+        content: "<p>No matching term here.</p>",
+      }
+      const entryHash = createHash("sha256")
+        .update(JSON.stringify([entry.title, null, entry.content, null]))
+        .digest("hex")
+      getEntryMany.mockResolvedValue([entry])
+      getTranslation.mockResolvedValue({
+        entryId: entry.id,
+        language: "zh-CN",
+        title: "普通标题",
+        description: null,
+        content: "<p>这里没有匹配项。</p>",
+        readabilityContent: null,
+        sourceHash: entryHash,
+      })
+
+      const res = await entryTranslationApplicationService.retranslateMatches({
+        entryId: entry.id,
+        language: "zh-CN",
+        target: "content",
+        matchTerm: "cookie",
+      })
+      expect(res).toEqual({
+        mode: "none",
+        matchedBatches: 0,
+        translation: {
+          entryId: entry.id,
+          language: "zh-CN",
+          title: "普通标题",
+          description: null,
+          content: "<p>这里没有匹配项。</p>",
+          readabilityContent: null,
+        },
+      })
+      expect(translationSessionFetch).not.toHaveBeenCalled()
+    })
+
+    it("splices only matched blocks for legacy v1 cached articles without v2 batches", async () => {
+      const entry = {
+        id: "entry-retranslate-v1",
+        title: "Web Guide",
+        content: "<p>First intro.</p><p>Store a cookie safely.</p><p>Final note.</p>",
+      }
+      const entryHash = createHash("sha256")
+        .update(JSON.stringify([entry.title, null, entry.content, null]))
+        .digest("hex")
+      getEntryMany.mockResolvedValue([entry])
+      getTranslation.mockResolvedValue({
+        entryId: entry.id,
+        language: "zh-CN",
+        title: "网页指南",
+        description: null,
+        content: "<p>旧第一段。</p><p>安全保存饼干。</p><p>旧最后一段。</p>",
+        readabilityContent: null,
+        sourceHash: entryHash,
+      })
+      getBatches.mockResolvedValue([])
+
+      translationSessionFetch.mockImplementation(async (_url, init) => {
+        const input = JSON.parse(JSON.parse(String(init.body)).input) as { text: string }
+        expect(input.text).toBe("Store a cookie safely.")
+        return new Response(
+          JSON.stringify({ status: "completed", output_text: "安全存储 Cookie。" }),
+        )
+      })
+
+      const progress = vi.fn()
+      const res = await entryTranslationApplicationService.retranslateMatches(
+        {
+          requestId: "retrans-v1",
+          entryId: entry.id,
+          language: "zh-CN",
+          target: "content",
+          selectedParagraphText: "Store a cookie safely.",
+        },
+        progress,
+      )
+
+      expect(res.mode).toBe("blocks")
+      expect(res.matchedBatches).toBe(1)
+      expect(res.translation.content).toBe(
+        "<p>旧第一段。</p><p>安全存储 Cookie。</p><p>旧最后一段。</p>",
+      )
+      expect(res.translation.title).toBe("网页指南")
+      expect(translationSessionFetch).toHaveBeenCalledOnce()
+      expect(progress).toHaveBeenCalledOnce()
+      expect(replaceTranslation).toHaveBeenCalledOnce()
+    })
+
+    it("falls back to mode full when legacy v1 cached block counts diverge", async () => {
+      const entry = {
+        id: "entry-retranslate-full",
+        title: "Title",
+        content: "<p>First paragraph.</p><p>Second cookie paragraph.</p>",
+      }
+      const entryHash = createHash("sha256")
+        .update(JSON.stringify([entry.title, null, entry.content, null]))
+        .digest("hex")
+      getEntryMany.mockResolvedValue([entry])
+      getTranslation.mockResolvedValue({
+        entryId: entry.id,
+        language: "zh-CN",
+        title: "旧标题",
+        description: null,
+        content: "<p>合并后的单段旧译文。</p>",
+        readabilityContent: null,
+        sourceHash: entryHash,
+      })
+      getBatches.mockResolvedValue([])
+
+      translationSessionFetch.mockImplementation(async (_url, init) => {
+        const input = JSON.parse(JSON.parse(String(init.body)).input) as { text: string }
+        return new Response(
+          JSON.stringify({ status: "completed", output_text: `新:${input.text}` }),
+        )
+      })
+
+      const res = await entryTranslationApplicationService.retranslateMatches({
+        entryId: entry.id,
+        language: "zh-CN",
+        target: "content",
+        matchTerm: "cookie",
+      })
+
+      expect(res.mode).toBe("full")
+      expect(res.matchedBatches).toBe(2)
+      expect(res.translation.content).toBe(
+        "<p>新:First paragraph.</p><p>新:Second cookie paragraph.</p>",
+      )
+      expect(clearBatches).toHaveBeenCalledOnce()
+    })
+
+    it("validates retranslateMatches inputs and respects database maintenance pause", async () => {
+      expect(() =>
+        entryTranslationApplicationService.retranslateMatches({
+          entryId: "entry-1",
+          language: "zh-CN",
+          target: "content",
+        }),
+      ).toThrow("请至少提供匹配术语或选中段落文本")
+
+      const service = new EntryTranslationApplicationService()
+      const resume = await service.pauseForDatabaseChange()
+      try {
+        expect(() =>
+          service.retranslateMatches({
+            entryId: "entry-1",
+            language: "zh-CN",
+            target: "content",
+            matchTerm: "cookie",
+          }),
+        ).toThrow("数据库维护")
+      } finally {
+        resume()
+      }
+    })
   })
 })

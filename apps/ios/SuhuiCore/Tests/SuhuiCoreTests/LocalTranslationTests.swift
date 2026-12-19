@@ -57,24 +57,150 @@ final class LocalTranslationTests: XCTestCase {
 
         let plan = HTMLTranslationPlan(html: html)
         XCTAssertEqual(plan.batches.count, 2)
-        XCTAssertEqual(plan.batches[0].texts, ["Visit", "our \u{2019}guide\u{2019}", "and run"])
+        XCTAssertEqual(plan.batches[0].texts, [
+            "Visit",
+            "our \u{2019}guide\u{2019}",
+            #"and run <code id="0">let x = 1</code>!"#,
+        ])
+        XCTAssertTrue(plan.batches[0].hasInlineCode)
+        XCTAssertEqual(plan.batches[0].plainText, "Visit our \u{2019}guide\u{2019} and run let x = 1!")
+        XCTAssertNil(plan.batches[0].previousParagraph)
+
         XCTAssertEqual(plan.batches[1].texts, ["Literal entity: &lt;tag&gt;"])
+        XCTAssertFalse(plan.batches[1].hasInlineCode)
+        XCTAssertEqual(plan.batches[1].previousParagraph, "Visit our \u{2019}guide\u{2019} and run let x = 1!")
 
         // Partial rebuild: only translate batch 0; batch 1 stays verbatim.
         let partial = plan.rebuildPartial([
             0: "访问",
             1: "我们的指南",
-            2: "并运行",
+            2: #"并运行 <code id="0">let x = 1</code>！"#,
         ])
         XCTAssertTrue(partial.contains(#"<a href="https://example.com?a=1&amp;b=2" title="1 > 0">我们的指南</a>"#))
-        XCTAssertTrue(partial.contains("<code>let x = 1</code>!"))
+        XCTAssertTrue(partial.contains("并运行 <code>let x = 1</code>！"))
         XCTAssertTrue(partial.contains("<pre><code>func keepRaw() {}</code></pre>"))
         XCTAssertTrue(partial.contains("<!-- <p>Ignored comment</p> -->"))
         XCTAssertTrue(partial.contains("Literal entity: &amp;lt;tag&amp;gt;"))
 
-        // Full rebuild escapes translated HTML-special characters safely.
-        let full = try plan.rebuild(["访问", "我们的指南", "并运行", "字面量：<tag> & 符号"])
+        // Full rebuild escapes translated HTML-special characters safely while preserving inline <code>.
+        let full = try plan.rebuild([
+            "访问",
+            "我们的指南",
+            #"并运行 <code id="0">let x = 1</code>！"#,
+            "字面量：<tag> & 符号",
+        ])
+        XCTAssertTrue(full.contains("并运行 <code>let x = 1</code>！"))
         XCTAssertTrue(full.contains("字面量：&lt;tag&gt; &amp; 符号"))
+    }
+
+    func testHTMLTranslationPlanInlineCodeFoldingCodeOnlyAndNonFoldableCases() throws {
+        let longCode = String(repeating: "x", count: 161)
+        let html = #"""
+        <p><code>only-code</code></p>
+        <p><code>foo</code>, <code>bar</code>.</p>
+        <p>Use <code class="lang-ts">a &lt; b</code> with <code>count</code> in React.</p>
+        <p>Multi-line <code>line1
+        line2</code> stays separate.</p>
+        <p>Long <code>\#(longCode)</code> stays separate.</p>
+        <p>Nested <code><span>inner</span></code> stays separate.</p>
+        """#
+
+        let plan = HTMLTranslationPlan(html: html)
+        // Code-only paragraphs produce ZERO units!
+        XCTAssertEqual(plan.batches.count, 4)
+
+        // Paragraph 3 folds both sibling inline <code> into a SINGLE unit.
+        XCTAssertEqual(plan.batches[0].texts, [
+            #"Use <code id="0">a &lt; b</code> with <code id="1">count</code> in React."#,
+        ])
+        XCTAssertTrue(plan.batches[0].hasInlineCode)
+        XCTAssertEqual(plan.batches[0].plainText, "Use a < b with count in React.")
+        // Code-only paragraphs above did NOT become previousParagraph.
+        XCTAssertNil(plan.batches[0].previousParagraph)
+
+        // Multi-line, >160 chars, and nested-tag <code> are NOT folded.
+        XCTAssertEqual(plan.batches[1].texts, ["Multi-line", "stays separate."])
+        XCTAssertFalse(plan.batches[1].hasInlineCode)
+        XCTAssertEqual(plan.batches[2].texts, ["Long", "stays separate."])
+        XCTAssertFalse(plan.batches[2].hasInlineCode)
+        XCTAssertEqual(plan.batches[3].texts, ["Nested", "stays separate."])
+        XCTAssertFalse(plan.batches[3].hasInlineCode)
+
+        // Reordering <code id="1"> before <code id="0"> preserves exact original raw HTML attributes & entities!
+        let rebuilt = try plan.tryRebuildPartial([
+            0: #"在 React 中搭配 <code id="1">count</code> 使用 <code id="0">a &lt; b</code>。"#,
+        ])
+        XCTAssertTrue(rebuilt.contains("<p><code>only-code</code></p>"))
+        XCTAssertTrue(rebuilt.contains(#"<p>在 React 中搭配 <code>count</code> 使用 <code class="lang-ts">a &lt; b</code>。</p>"#))
+    }
+
+    func testHTMLTranslationPlanInlineCodeRecoveryAndStrictRejection() throws {
+        let html = #"<p>Call <code class="fn">fetch()</code> and check <code>status</code>.</p>"#
+        let plan = HTMLTranslationPlan(html: html)
+        XCTAssertEqual(plan.units.count, 1)
+
+        // Unambiguous recovery from bare <code>exactOriginal</code>
+        let recoveredBare = try plan.rebuild([
+            "调用 <code>fetch()</code> 并检查 <code>status</code>。",
+        ])
+        XCTAssertEqual(recoveredBare, #"<p>调用 <code class="fn">fetch()</code> 并检查 <code>status</code>。</p>"#)
+
+        // Unambiguous recovery from Markdown `exactOriginal`
+        let recoveredBackticks = try plan.rebuild([
+            "调用 `fetch()` 并检查 `status`。",
+        ])
+        XCTAssertEqual(recoveredBackticks, #"<p>调用 <code class="fn">fetch()</code> 并检查 <code>status</code>。</p>"#)
+
+        // Dropping an inline code must throw (never silently drop!)
+        XCTAssertThrowsError(try plan.rebuild(["调用 fetch() 并检查 status。"])) { error in
+            XCTAssertEqual(
+                error as? LocalTranslationError,
+                .invalidResponse("译文缺少或损坏了原文中的行内代码标记")
+            )
+        }
+
+        // Duplicate id must throw
+        XCTAssertThrowsError(try plan.rebuild([#"调用 <code id="0">fetch()</code> 并检查 <code id="0">status</code>。"#])) { error in
+            XCTAssertEqual(
+                error as? LocalTranslationError,
+                .invalidResponse("译文缺少或损坏了原文中的行内代码标记")
+            )
+        }
+
+        // Translated inner text without id must throw
+        XCTAssertThrowsError(try plan.rebuild(["调用 <code>获取()</code> 并检查 <code>状态</code>。"])) { error in
+            XCTAssertEqual(
+                error as? LocalTranslationError,
+                .invalidResponse("译文缺少或损坏了原文中的行内代码标记")
+            )
+        }
+
+        // Ambiguous duplicate text with differing HTML attributes must throw when ids are missing
+        let ambiguousPlan = HTMLTranslationPlan(html: #"<p>Compare <code class="a">x</code> and <code class="b">x</code>.</p>"#)
+        XCTAssertThrowsError(try ambiguousPlan.rebuild(["比较 <code>x</code> 和 <code>x</code>。"])) { error in
+            XCTAssertEqual(
+                error as? LocalTranslationError,
+                .invalidResponse("译文缺少或损坏了原文中的行内代码标记")
+            )
+        }
+    }
+
+    func testHTMLTranslationPlanLargeParagraphNeverSplitsInsideInlineCode() {
+        let prefix = String(repeating: "a", count: 1_990)
+        let html = "<p>\(prefix)<code>important_token_value</code> tail sentence.</p>"
+        let plan = HTMLTranslationPlan(html: html)
+
+        XCTAssertEqual(plan.batches.count, 2)
+        XCTAssertFalse(plan.batches[0].texts[0].contains("<code"))
+        XCTAssertTrue(plan.batches[1].texts[0].contains(#"<code id="0">important_token_value</code>"#))
+        XCTAssertTrue(plan.batches[1].hasInlineCode)
+    }
+
+    func testHTMLTranslationPlanCapsPreviousParagraphAt400Chars() {
+        let longFirst = String(repeating: "w", count: 550)
+        let plan = HTMLTranslationPlan(html: "<p>\(longFirst)</p><p>Second paragraph.</p>")
+        XCTAssertEqual(plan.batches.count, 2)
+        XCTAssertEqual(plan.batches[1].previousParagraph?.count, 400)
     }
 
     func testHTMLTranslationPlanSplitsLargeParagraphAtSentenceBoundary() {
@@ -514,6 +640,287 @@ final class LocalTranslationTests: XCTestCase {
             "/v1/chat/completions",
             "/v1/chat/completions",
         ])
+    }
+
+    // MARK: - Context, Glossary, DeepL Inline Code & Selective Retranslation
+
+    func testOpenAIPayloadIncludesContextGlossaryAndInlineCodePromptClauses() async throws {
+        let capturedPayloads = Locked<[[String: Any]]>([])
+        let mock = mockTranslationHTTP { request in
+            let body = try requestBody(request)
+            capturedPayloads.withValue { $0.append(body) }
+            let messages = body["messages"] as? [[String: Any]] ?? []
+            let userContent = messages.last?["content"] as? String ?? ""
+            if userContent.contains("cookie") {
+                return .init(
+                    status: 200,
+                    contentType: "application/json",
+                    body: #"{"choices":[{"finish_reason":"stop","message":{"content":"浏览器发送 <code id=\"0\">Set-Cookie</code> Cookie 头。"}}]}"#
+                )
+            }
+            return .init(
+                status: 200,
+                contentType: "application/json",
+                body: #"{"choices":[{"finish_reason":"stop","message":{"content":"HTTP 简介"}}]}"#
+            )
+        }
+
+        let profile = LocalTranslationProfile.defaultOpenAI(
+            baseUrl: mock.url.appendingPathComponent("v1").absoluteString,
+            apiKey: "sk-ctx-12345678",
+            model: "gpt-4.1-mini"
+        )
+        let glossary = TranslationGlossaryDefaults.makePresetEntries()
+        let client = LocalTranslationClient(session: mock.session)
+
+        let result = try await client.translateArticle(
+            entryId: "e-ctx",
+            title: "HTTP Auth Guide",
+            html: "<p>Intro to HTTP.</p><p>Browser sends <code>Set-Cookie</code> cookie header.</p>",
+            target: .content,
+            language: .zhCN,
+            config: LocalTranslationConfig(profiles: [profile]),
+            maxConcurrency: 1,
+            feedId: "f-1",
+            category: "Tech",
+            glossaryEntries: glossary
+        )
+
+        XCTAssertEqual(
+            result.content,
+            "<p>HTTP 简介</p><p>浏览器发送 <code>Set-Cookie</code> Cookie 头。</p>"
+        )
+
+        let requests = capturedPayloads.withValue { $0 }
+        // Request 0: title, Request 1: paragraph 1, Request 2: paragraph 2 (with inline code & cookie glossary!)
+        XCTAssertEqual(requests.count, 3)
+
+        let p2Messages = requests[2]["messages"] as? [[String: Any]] ?? []
+        let p2System = try XCTUnwrap(p2Messages.first?["content"] as? String)
+        let p2UserRaw = try XCTUnwrap(p2Messages.last?["content"] as? String)
+        let p2User = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(p2UserRaw.utf8)) as? [String: Any])
+
+        XCTAssertTrue(p2System.contains("read-only background"))
+        XCTAssertTrue(p2System.contains("glossary"))
+        XCTAssertTrue(p2System.contains(#"<code id="N">"#))
+
+        let ctx = try XCTUnwrap(p2User["context"] as? [String: String])
+        XCTAssertEqual(ctx["articleTitle"], "HTTP Auth Guide")
+        XCTAssertEqual(ctx["previousParagraph"], "Intro to HTTP.")
+
+        let sentGlossary = try XCTUnwrap(p2User["glossary"] as? [[String: String]])
+        XCTAssertEqual(sentGlossary.count, 1)
+        XCTAssertEqual(sentGlossary[0]["source"], "cookie")
+        XCTAssertEqual(sentGlossary[0]["target"], "Cookie")
+        XCTAssertNotNil(sentGlossary[0]["when"])
+    }
+
+    func testDeepLContextAndInlineCodeXMLEscapingRoundTrip() async throws {
+        let captured = Locked<[String: Any]>([:])
+        let mock = mockTranslationHTTP { request in
+            let body = try requestBody(request)
+            captured.withValue { $0 = body }
+            return .init(
+                status: 200,
+                contentType: "application/json",
+                body: #"{"translations":[{"text":"如果 1 &lt; 2 &amp; <code id=\"0\">a &lt; b</code> 则继续。"}]}"#
+            )
+        }
+
+        let profile = LocalTranslationProfile.defaultDeepL(
+            baseUrl: mock.url.absoluteString,
+            apiKey: "dl-inline-key"
+        )
+        let client = LocalTranslationClient(session: mock.session)
+
+        let result = try await client.translateArticle(
+            entryId: "e-dl",
+            title: nil,
+            html: "<p>Check if 1 &lt; 2 &amp; <code>a &lt; b</code> holds.</p>",
+            target: .content,
+            language: .zhCN,
+            config: LocalTranslationConfig(profiles: [profile]),
+            articleTitle: "Math Guide"
+        )
+
+        XCTAssertEqual(result.content, "<p>如果 1 &lt; 2 &amp; <code>a &lt; b</code> 则继续。</p>")
+        let sent = captured.withValue { $0 }
+        XCTAssertEqual(sent["context"] as? String, "Math Guide")
+        XCTAssertEqual(sent["tag_handling"] as? String, "xml")
+        XCTAssertEqual(sent["ignore_tags"] as? [String], ["code"])
+        XCTAssertEqual(
+            sent["text"] as? [String],
+            [#"Check if 1 &lt; 2 &amp; <code id="0">a &lt; b</code> holds."#]
+        )
+    }
+
+    func testSelectiveBlockRetranslationUpdatesOnlyMatchingParagraphsAndFallsBackOnMismatch() async throws {
+        let sourceHTML = """
+        <h2>Overview</h2>
+        <p>First paragraph without target.</p>
+        <p>The browser stores a <code>session</code> cookie here.</p>
+        <p>Final paragraph stays untouched.</p>
+        """
+        let existingTranslatedHTML = """
+        <h2>概述</h2>
+        <p>第一段无关内容。</p>
+        <p>浏览器在这里存储了一个 <code>session</code> 饼干。</p>
+        <p>最后一段保持不变。</p>
+        """
+
+        // Direct plan alignment test
+        let blockPlan = try XCTUnwrap(HTMLBlockRetranslationPlan(
+            sourceHTML: sourceHTML,
+            existingTranslatedHTML: existingTranslatedHTML
+        ))
+        XCTAssertEqual(blockPlan.blocks.count, 4)
+        XCTAssertEqual(blockPlan.matchingBlockIndices(matchTerm: "cookie", selectedParagraphText: nil), [2])
+        XCTAssertEqual(blockPlan.blocks[2].previousParagraph, "First paragraph without target.")
+        // Matching by translated paragraph text also resolves block 2
+        XCTAssertEqual(
+            blockPlan.matchingBlockIndices(matchTerm: nil, selectedParagraphText: "浏览器在这里存储了一个 session 饼干。"),
+            [2]
+        )
+        // Mismatched block count returns nil
+        XCTAssertNil(HTMLBlockRetranslationPlan(sourceHTML: sourceHTML, existingTranslatedHTML: "<p>Only one</p>"))
+
+        // End-to-end retranslateArticleMatches calls HTTP ONLY once (for block 2)!
+        let requestCount = Locked(0)
+        let mock = mockTranslationHTTP { request in
+            requestCount.withValue { $0 += 1 }
+            let body = try requestBody(request)
+            let messages = body["messages"] as? [[String: Any]] ?? []
+            let userRaw = messages.last?["content"] as? String ?? ""
+            if userRaw.contains("cookie") {
+                return .init(
+                    status: 200,
+                    contentType: "application/json",
+                    body: #"{"choices":[{"finish_reason":"stop","message":{"content":"浏览器在这里存储了一个 <code id=\"0\">session</code> Cookie。"}}]}"#
+                )
+            }
+            return .init(
+                status: 200,
+                contentType: "application/json",
+                body: #"{"choices":[{"finish_reason":"stop","message":{"content":"全量重译"}}]}"#
+            )
+        }
+
+        let profile = LocalTranslationProfile.defaultOpenAI(
+            baseUrl: mock.url.appendingPathComponent("v1").absoluteString,
+            apiKey: "sk-retrans-12345678",
+            model: "gpt-4.1-mini"
+        )
+        let client = LocalTranslationClient(session: mock.session)
+
+        let selective = try await client.retranslateArticleMatches(
+            entryId: "e-sel",
+            title: "Guide",
+            html: sourceHTML,
+            existingHTML: existingTranslatedHTML,
+            target: .content,
+            language: .zhCN,
+            config: LocalTranslationConfig(profiles: [profile]),
+            existing: PersistedEntryTranslation(
+                entryId: "e-sel", language: .zhCN, title: "指南", content: existingTranslatedHTML, complete: true
+            ),
+            matchTerm: "cookie",
+            glossaryEntries: TranslationGlossaryDefaults.makePresetEntries()
+        )
+        XCTAssertEqual(selective.mode, .blocks)
+        XCTAssertEqual(selective.matchedBatches, 1)
+        XCTAssertEqual(requestCount.withValue { $0 }, 1)
+        XCTAssertEqual(selective.translation.title, "指南")
+        XCTAssertTrue(selective.translation.content?.contains("<p>第一段无关内容。</p>") == true)
+        XCTAssertTrue(selective.translation.content?.contains("<p>浏览器在这里存储了一个 <code>session</code> Cookie。</p>") == true)
+        XCTAssertTrue(selective.translation.content?.contains("<p>最后一段保持不变。</p>") == true)
+
+        // When no paragraphs match, mode is .none and 0 extra requests are sent.
+        let noneResult = try await client.retranslateArticleMatches(
+            entryId: "e-sel",
+            title: "Guide",
+            html: sourceHTML,
+            existingHTML: existingTranslatedHTML,
+            target: .content,
+            language: .zhCN,
+            config: LocalTranslationConfig(profiles: [profile]),
+            matchTerm: "nonexistent-term"
+        )
+        XCTAssertEqual(noneResult.mode, .none)
+        XCTAssertEqual(noneResult.matchedBatches, 0)
+        XCTAssertEqual(requestCount.withValue { $0 }, 1)
+
+        // When existingHTML block counts mismatch, falls back cleanly to .full mode.
+        let fallback = try await client.retranslateArticleMatches(
+            entryId: "e-sel",
+            title: nil,
+            html: "<p>A</p><p>B</p>",
+            existingHTML: "<p>Only one</p>",
+            target: .content,
+            language: .zhCN,
+            config: LocalTranslationConfig(profiles: [profile]),
+            matchTerm: "A"
+        )
+        XCTAssertEqual(fallback.mode, .full)
+        XCTAssertEqual(fallback.matchedBatches, 2)
+        XCTAssertEqual(fallback.translation.content, "<p>全量重译</p><p>全量重译</p>")
+    }
+
+    func testBrokenInlineCodeTriggersFailoverToBackupProfile() async throws {
+        let mock = mockTranslationHTTP { request in
+            let path = request.url?.path ?? ""
+            if path.hasPrefix("/p1/") {
+                // Primary drops the inline <code> marker!
+                return .init(
+                    status: 200,
+                    contentType: "application/json",
+                    body: #"{"choices":[{"finish_reason":"stop","message":{"content":"调用 setState 更新状态。"}}]}"#
+                )
+            }
+            // Backup preserves <code id="0"> properly!
+            return .init(
+                status: 200,
+                contentType: "application/json",
+                body: #"{"choices":[{"finish_reason":"stop","message":{"content":"调用 <code id=\"0\">setState</code> 更新状态。"}}]}"#
+            )
+        }
+
+        let p1 = LocalTranslationProfile.defaultOpenAI(
+            id: "p1", name: "Primary",
+            baseUrl: mock.url.appendingPathComponent("p1").absoluteString,
+            apiKey: "sk-p1-12345678", model: "m1"
+        )
+        let p2 = LocalTranslationProfile.defaultOpenAI(
+            id: "p2", name: "Backup",
+            baseUrl: mock.url.appendingPathComponent("p2").absoluteString,
+            apiKey: "sk-p2-12345678", model: "m2"
+        )
+        let client = LocalTranslationClient(session: mock.session)
+
+        let result = try await client.translateArticle(
+            entryId: "e-failover-code",
+            title: nil,
+            html: "<p>Call <code>setState</code> to update state.</p>",
+            target: .content,
+            language: .zhCN,
+            config: LocalTranslationConfig(profiles: [p1, p2])
+        )
+        XCTAssertEqual(result.content, "<p>调用 <code>setState</code> 更新状态。</p>")
+        XCTAssertTrue(result.batchState?.failedBatches.isEmpty == true)
+
+        // When only the broken primary is configured, it must throw invalidResponse rather than dropping <code>.
+        do {
+            _ = try await client.translateArticle(
+                entryId: "e-broken-code",
+                title: nil,
+                html: "<p>Call <code>setState</code> to update state.</p>",
+                target: .content,
+                language: .zhCN,
+                config: LocalTranslationConfig(profiles: [p1])
+            )
+            XCTFail("Expected invalidResponse error for dropped inline code")
+        } catch let error as LocalTranslationError {
+            XCTAssertEqual(error, .invalidResponse("译文缺少或损坏了原文中的行内代码标记"))
+        }
     }
 }
 

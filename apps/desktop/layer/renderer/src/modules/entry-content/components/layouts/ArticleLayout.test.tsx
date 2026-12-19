@@ -14,11 +14,29 @@ vi.mock("../EntryTitle", () => ({
 }))
 
 vi.mock("@suhui/store/entry/hooks", () => ({
-  useEntry: () => ({ feedId: "feed-1", inboxId: null }),
+  useEntry: () => ({ feedId: "feed-1", inboxId: null, title: "HTTP state" }),
 }))
 
 vi.mock("@suhui/store/feed/hooks", () => ({
-  useFeedById: () => ({ id: "feed-1" }),
+  useFeedById: () => ({ id: "feed-1", title: "Web Weekly" }),
+}))
+
+vi.mock("@suhui/store/subscription/hooks", () => ({
+  useSubscriptionByFeedId: () => ({ category: "Tech" }),
+}))
+
+const presentSpy = vi.fn()
+
+vi.mock("~/components/ui/modal/stacked/hooks", () => ({
+  useModalStack: () => ({ present: presentSpy }),
+}))
+
+vi.mock("~/components/ui/modal/stacked/custom-modal", () => ({
+  PlainModal: () => null,
+}))
+
+vi.mock("../selection/TranslationGlossaryModal", () => ({
+  TranslationGlossaryModal: () => null,
 }))
 
 vi.mock("@suhui/store/inbox/hooks", () => ({
@@ -223,6 +241,51 @@ describe("ArticleLayout selected-text translation", () => {
     expect(translateTextSpy).toHaveBeenCalledWith({
       text: "Selected text",
       language: "zh-CN",
+      entryId: "entry-1",
+      articleTitle: "HTTP state",
+      feedId: "feed-1",
+      category: "Tech",
+    })
+  })
+})
+
+describe("ArticleLayout translation correction", () => {
+  beforeEach(() => {
+    toolbarSpy.mockClear()
+    presentSpy.mockClear()
+  })
+
+  it("opens the glossary modal with the reader context for the selection", async () => {
+    const { PlainModal } = await import("~/components/ui/modal/stacked/custom-modal")
+    const { TranslationGlossaryModal } = await import("../selection/TranslationGlossaryModal")
+    renderToStaticMarkup(<ArticleLayout entryId="entry-1" />)
+    const onCorrectTranslation = toolbarSpy.mock.calls.at(-1)?.[0]?.onCorrectTranslation
+    expect(onCorrectTranslation).toBeTypeOf("function")
+
+    const selected = {
+      selectedText: "饼干",
+      isTranslation: true,
+      originalParagraphText: "Send cookies.",
+      timestamp: 0,
+      rect: { top: 0, right: 0, bottom: 0, left: 0, width: 0, height: 0 },
+    }
+    onCorrectTranslation(selected)
+
+    expect(presentSpy).toHaveBeenCalledOnce()
+    const modal = presentSpy.mock.calls[0]![0]
+    expect(modal.CustomModalComponent).toBe(PlainModal)
+    const dismiss = vi.fn()
+    const element = modal.content({ dismiss })
+    expect(element.type).toBe(TranslationGlossaryModal)
+    expect(element.props).toEqual({
+      entryId: "entry-1",
+      language: "zh-CN",
+      target: "content",
+      selection: selected,
+      feedId: "feed-1",
+      feedTitle: "Web Weekly",
+      category: "Tech",
+      dismiss,
     })
   })
 })

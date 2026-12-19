@@ -4,6 +4,9 @@ import type { SupportedActionLanguage } from "@suhui/shared"
 import type {
   EntryTranslationProgress,
   GeneratedEntryTranslation,
+  RetranslateEntryMatchesInput,
+  RetranslateEntryMatchesResult,
+  TranslateTextInput,
   TranslateTextResult,
   TranslationBatchState,
 } from "@suhui/shared/translation"
@@ -154,6 +157,27 @@ class TranslationActions implements Hydratable, Resetable {
 
 export const translationActions = new TranslationActions()
 
+const isAcceptedProgress = (
+  progress: EntryTranslationProgress | undefined,
+  current: TranslationProgressState | undefined,
+  requestId: string,
+  entryId: string,
+  language: SupportedActionLanguage,
+): progress is EntryTranslationProgress =>
+  !!progress &&
+  current?.requestId === requestId &&
+  progress.requestId === requestId &&
+  progress.entryId === entryId &&
+  progress.language === language &&
+  Number.isInteger(progress.completedBatches) &&
+  Number.isInteger(progress.totalBatches) &&
+  progress.completedBatches >= 0 &&
+  progress.completedBatches <= progress.totalBatches &&
+  progress.completedBatches >= current.completedBatches &&
+  (current.totalBatches === 0 || progress.totalBatches === current.totalBatches) &&
+  progress.translation?.entryId === entryId &&
+  progress.translation?.language === language
+
 class TranslationSyncService {
   private retries = new Map<string, Promise<GeneratedEntryTranslation>>()
 
@@ -275,10 +299,7 @@ class TranslationSyncService {
       }
     }
   }
-  async translateText(params: {
-    text: string
-    language: SupportedActionLanguage
-  }): Promise<TranslateTextResult> {
+  async translateText(params: TranslateTextInput): Promise<TranslateTextResult> {
     if (typeof window === "undefined" || !(window as any).electron?.ipcRenderer) {
       throw new Error("翻译功能仅在桌面应用中可用")
     }
@@ -334,21 +355,14 @@ class TranslationSyncService {
       ? ipcRenderer.on(
           TRANSLATION_PROGRESS_CHANNEL,
           (_event: unknown, progress: EntryTranslationProgress) => {
-            const current = getProgress()
             if (
-              !progress ||
-              current?.requestId !== requestId ||
-              progress.requestId !== requestId ||
-              progress.entryId !== params.entryId ||
-              progress.language !== params.language ||
-              !Number.isInteger(progress.completedBatches) ||
-              !Number.isInteger(progress.totalBatches) ||
-              progress.completedBatches < 0 ||
-              progress.completedBatches > progress.totalBatches ||
-              progress.completedBatches < current.completedBatches ||
-              (current.totalBatches > 0 && progress.totalBatches !== current.totalBatches) ||
-              progress.translation?.entryId !== params.entryId ||
-              progress.translation?.language !== params.language
+              !isAcceptedProgress(
+                progress,
+                getProgress(),
+                requestId,
+                params.entryId,
+                params.language,
+              )
             ) {
               return
             }
@@ -378,6 +392,87 @@ class TranslationSyncService {
           batchState: result.batchState,
           completedBatches: result.batchState?.completedBatches ?? current.totalBatches,
           totalBatches: result.batchState?.totalBatches ?? current.totalBatches,
+        })
+      }
+      return result
+    } catch (error) {
+      const current = getProgress()
+      if (current?.requestId === requestId) {
+        setProgress({
+          requestId,
+          status: "error",
+          batchState: current.batchState,
+          completedBatches: current.completedBatches,
+          totalBatches: current.totalBatches,
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
+      throw error
+    } finally {
+      dispose()
+    }
+  }
+
+  async retranslateMatches(
+    params: Omit<RetranslateEntryMatchesInput, "requestId">,
+  ): Promise<RetranslateEntryMatchesResult> {
+    if (typeof window === "undefined" || !(window as any).electron?.ipcRenderer) {
+      throw new Error("翻译功能仅在桌面应用中可用")
+    }
+    const requestId = globalThis.crypto.randomUUID()
+    const { ipcRenderer } = (window as any).electron
+    const { entryId, language, target } = params
+    const getProgress = () => translationActions.getProgress(entryId, language)
+    const setProgress = (progress: TranslationProgressState) =>
+      translationActions.setProgress(entryId, language, progress)
+    const applyResult = (result: GeneratedEntryTranslation) =>
+      translationActions.upsertManyInSession([
+        {
+          entryId,
+          language,
+          title: result.title,
+          description: null,
+          content: target === "content" ? result.content : null,
+          readabilityContent: target === "readabilityContent" ? result.readabilityContent : null,
+        },
+      ])
+    setProgress({
+      generationActive: true,
+      requestId,
+      status: "translating",
+      completedBatches: 0,
+      totalBatches: 0,
+    })
+    const dispose = ipcRenderer.on(
+      TRANSLATION_PROGRESS_CHANNEL,
+      (_event: unknown, progress: EntryTranslationProgress) => {
+        if (!isAcceptedProgress(progress, getProgress(), requestId, entryId, language)) return
+        applyResult(progress.translation)
+        setProgress({
+          requestId,
+          status: "partial",
+          batchState: progress.translation.batchState,
+          generationActive: true,
+          completedBatches: progress.completedBatches,
+          totalBatches: progress.totalBatches,
+        })
+      },
+    )
+    try {
+      const result = (await ipcRenderer.invoke("translation.retranslateMatches", {
+        ...params,
+        requestId,
+      })) as RetranslateEntryMatchesResult
+      const current = getProgress()
+      if (current?.requestId === requestId) {
+        const { batchState } = result.translation
+        applyResult(result.translation)
+        setProgress({
+          requestId,
+          status: batchState?.failedBatches.length ? "incomplete" : "complete",
+          batchState,
+          completedBatches: batchState?.completedBatches ?? current.totalBatches,
+          totalBatches: batchState?.totalBatches ?? current.totalBatches,
         })
       }
       return result

@@ -3,20 +3,29 @@ import type {
   GenerateEntryTranslationInput,
   TranslationBatchFailure,
   TranslationBatchState,
+  TranslationGlossaryEntry,
 } from "@suhui/shared"
 
 import type { TranslationTrace } from "./diagnostics"
 import { logTranslation, translationErrorKind } from "./diagnostics"
+import { selectGlossaryForTexts } from "./glossary"
 import { createHtmlTranslationPlan, splitTranslationParagraph } from "./html"
-import type { TranslationProviderRuntimeConfig } from "./provider"
+import type { TranslationProviderRuntimeConfig, TranslationRequestContext } from "./provider"
 import { translateTexts } from "./provider"
 import type { TranslationRequestPool } from "./request-pool"
 import { ARTICLE_TRANSLATION_CONCURRENCY } from "./request-pool"
 
-export const TRANSLATION_PLAN_VERSION = 1
+export const TRANSLATION_PLAN_VERSION = 2
 export interface SavedTranslationBatch {
   batchId: string
   values: string[]
+}
+
+export interface ReaderSessionContextOptions {
+  articleTitle?: string
+  feedId?: string
+  category?: string
+  getGlossaryEntries?: () => readonly TranslationGlossaryEntry[]
 }
 
 // Main owns unfinished sessions; successful slots are also saved through TranslationService.
@@ -50,6 +59,7 @@ export class ReaderTranslationSession {
     saved: SavedTranslationBatch[],
     private readonly save: (batch: SavedTranslationBatch) => Promise<void>,
     private readonly pool: TranslationRequestPool,
+    private readonly contextOptions: ReaderSessionContextOptions = {},
   ) {
     this.plan = createHtmlTranslationPlan(result[input.target] ? "" : (source[input.target] ?? ""))
     if (!result[input.target] && source[input.target])
@@ -92,6 +102,13 @@ export class ReaderTranslationSession {
         batch.values.some((value) => typeof value !== "string" || !value.trim())
       )
         continue
+      if (task.target !== "title") {
+        try {
+          this.plan.validateBatchTranslations(task.offset, batch.values)
+        } catch {
+          continue
+        }
+      }
       task.values = batch.values
       this.completeTask(task)
     }
@@ -148,7 +165,9 @@ export class ReaderTranslationSession {
     // Resolve credentials once, before batch isolation. A denied key must not be
     // requested again for every paragraph. Fully saved runs need no credentials.
     onProgress(this.snapshot())
-    const runtime = tasks.some((task) => !task.values) ? config() : undefined
+    const needsProvider = tasks.some((task) => !task.values)
+    const runtime = needsProvider ? config() : undefined
+    const glossaryEntries = needsProvider ? (this.contextOptions.getGlossaryEntries?.() ?? []) : []
     this.listeners.add(onProgress)
     let next = 0
     const worker = async () => {
@@ -166,13 +185,21 @@ export class ReaderTranslationSession {
                   .length,
               }
               try {
-                task.values ??= await translateTexts(
-                  runtime!,
-                  task.texts,
-                  this.input.language,
-                  fetchImpl,
-                  batchTrace,
-                )
+                if (!task.values) {
+                  const requestContext = this.buildRequestContext(task, glossaryEntries)
+                  const translatedValues = await translateTexts(
+                    runtime!,
+                    task.texts,
+                    this.input.language,
+                    fetchImpl,
+                    batchTrace,
+                    requestContext,
+                  )
+                  if (task.target !== "title") {
+                    this.plan.validateBatchTranslations(task.offset, translatedValues)
+                  }
+                  task.values = translatedValues
+                }
                 try {
                   await this.save({ batchId: task.id, values: task.values })
                 } catch (error) {
@@ -220,6 +247,44 @@ export class ReaderTranslationSession {
     } finally {
       this.listeners.delete(onProgress)
     }
+  }
+
+  private buildRequestContext(
+    task: (typeof this.tasks)[number],
+    glossaryEntries: readonly TranslationGlossaryEntry[],
+  ): TranslationRequestContext | undefined {
+    if (task.target === "title") {
+      const glossary = selectGlossaryForTexts(glossaryEntries, task.texts, {
+        language: this.input.language,
+        feedId: this.contextOptions.feedId,
+        category: this.contextOptions.category,
+      })
+      return glossary.length > 0 ? { glossary } : undefined
+    }
+
+    const planIndex = task.batchIndex - 1
+    const plainText = this.plan.batchPlainTexts[planIndex]
+    const previousParagraph = this.plan.batchContexts[planIndex]?.previousParagraph
+    const hasInlineCode = this.plan.batchHasInlineCode[planIndex] === true
+    const glossary = selectGlossaryForTexts(
+      glossaryEntries,
+      plainText ? [plainText, ...task.texts] : task.texts,
+      {
+        language: this.input.language,
+        feedId: this.contextOptions.feedId,
+        category: this.contextOptions.category,
+      },
+    )
+
+    const context: TranslationRequestContext = {
+      ...(this.contextOptions.articleTitle
+        ? { articleTitle: this.contextOptions.articleTitle }
+        : {}),
+      ...(previousParagraph ? { previousParagraph } : {}),
+      ...(glossary.length > 0 ? { glossary } : {}),
+      ...(hasInlineCode ? { hasInlineCode: true } : {}),
+    }
+    return Object.keys(context).length > 0 ? context : undefined
   }
 
   private completeTask(task: (typeof this.tasks)[number]) {

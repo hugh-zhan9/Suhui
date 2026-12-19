@@ -840,4 +840,122 @@ describe("translation providers", () => {
       ),
     ).rejects.toThrow("text/html")
   })
+
+  it("includes context, glossary, and inline-code instructions in OpenAI-compatible requests", async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ output_text: '请检查 <code id="0">Set-Cookie</code> 头。' }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    )
+
+    await expect(
+      translateWithOpenAICompatible(
+        {
+          provider: "openai-compatible",
+          baseUrl: "https://ai.example/v1",
+          apiKey: "secret",
+          model: "model",
+          apiProtocol: "responses",
+        },
+        ['Check the <code id="0">Set-Cookie</code> header.'],
+        "zh-CN",
+        fetchImpl,
+        {
+          articleTitle: "HTTP Authentication Guide",
+          previousParagraph: "Browsers send credentials automatically.",
+          glossary: [{ source: "cookie", target: "Cookie", when: "HTTP 与浏览器语境" }],
+          hasInlineCode: true,
+        },
+      ),
+    ).resolves.toEqual(['请检查 <code id="0">Set-Cookie</code> 头。'])
+
+    const body = JSON.parse(fetchImpl.mock.calls[0]![1].body)
+    expect(body.instructions).toContain("idiomatic")
+    expect(body.instructions).toContain("read-only background")
+    expect(body.instructions).toContain('"when"')
+    expect(body.instructions).toContain('<code id="0">...</code>')
+    expect(JSON.parse(body.input)).toEqual({
+      targetLanguage: "Simplified Chinese (zh-CN)",
+      context: {
+        articleTitle: "HTTP Authentication Guide",
+        previousParagraph: "Browsers send credentials automatically.",
+      },
+      glossary: [{ source: "cookie", target: "Cookie", when: "HTTP 与浏览器语境" }],
+      text: 'Check the <code id="0">Set-Cookie</code> header.',
+    })
+  })
+
+  it("sends DeepL context capped at 1000 chars and handles XML escaping/unescaping for inline code", async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          translations: [
+            {
+              text: '比较 &quot;A &amp; B&quot; &lt; 10 并运行 <code id="0">x &lt; y &amp;&amp; z &gt; 0</code>。',
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    )
+
+    const longPrev = "P".repeat(1200)
+    await expect(
+      translateWithDeepL(
+        {
+          provider: "deepl",
+          baseUrl: "https://api-free.deepl.com",
+          apiKey: "secret",
+        },
+        ['Compare "A & B" < 10 and run <code id="0">x &lt; y &amp;&amp; z &gt; 0</code>.'],
+        "zh-CN",
+        fetchImpl,
+        {
+          articleTitle: "Guide",
+          previousParagraph: longPrev,
+          hasInlineCode: true,
+        },
+      ),
+    ).resolves.toEqual([
+      '比较 "A & B" < 10 并运行 <code id="0">x &lt; y &amp;&amp; z &gt; 0</code>。',
+    ])
+
+    const sent = JSON.parse(fetchImpl.mock.calls[0]![1].body)
+    expect(sent.tag_handling).toBe("xml")
+    expect(sent.ignore_tags).toEqual(["code"])
+    expect(sent.context).toHaveLength(1000)
+    expect(sent.context.startsWith("Guide\nPPP")).toBe(true)
+    expect(sent.text).toEqual([
+      'Compare &quot;A &amp; B&quot; &lt; 10 and run <code id="0">x &lt; y &amp;&amp; z &gt; 0</code>.',
+    ])
+  })
+
+  it("converts Traditional Chinese prose to Simplified without altering inline code tags", async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          output_text: '設定 <code id="0">軟體變數</code> 與網絡。',
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    )
+
+    await expect(
+      translateTexts(
+        {
+          provider: "openai-compatible",
+          baseUrl: "https://ai.example/v1",
+          apiKey: "secret",
+          model: "model",
+          apiProtocol: "responses",
+        },
+        ['Configure <code id="0">軟體變數</code> and network.'],
+        "zh-CN",
+        fetchImpl,
+        undefined,
+        { hasInlineCode: true },
+      ),
+    ).resolves.toEqual(['设定 <code id="0">軟體變數</code> 与网络。'])
+  })
 })

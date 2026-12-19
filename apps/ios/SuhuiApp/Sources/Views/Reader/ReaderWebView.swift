@@ -5,7 +5,7 @@ import WebKit
 
 final class SuhuiWKWebView: WKWebView {
     enum SelectionAction: String {
-        case highlight = "高亮", translate = "划词翻译", note = "记笔记"
+        case highlight = "高亮", translate = "划词翻译", correctTranslation = "纠正译法", note = "记笔记"
     }
 
     struct SelectionAnchor {
@@ -14,6 +14,7 @@ final class SuhuiWKWebView: WKWebView {
         let suffix: String
         let startOffset: Int
         let endOffset: Int
+        let paragraphText: String?
     }
 
     var onSelection: ((SelectionAction, SelectionAnchor) -> Void)?
@@ -22,7 +23,12 @@ final class SuhuiWKWebView: WKWebView {
     override func buildMenu(with builder: any UIMenuBuilder) {
         super.buildMenu(with: builder)
         guard builder.system == .context else { return }
-        let actions: [UIAction] = [(.highlight, "highlighter"), (.translate, "translate"), (.note, "note.text")]
+        let actions: [UIAction] = [
+            (.highlight, "highlighter"),
+            (.translate, "translate"),
+            (.correctTranslation, "character.book.closed"),
+            (.note, "note.text"),
+        ]
             .map { (action: SelectionAction, icon: String) in
                 UIAction(title: action.rawValue, image: UIImage(systemName: icon)) { [weak self] _ in
                     self?.readSelection(action)
@@ -44,7 +50,16 @@ final class SuhuiWKWebView: WKWebView {
                 self?.onSelectionError?("无法定位选区，请在原文中重新选择。")
                 return
             }
-            self?.onSelection?(action, .init(quote: quote, prefix: prefix, suffix: suffix, startOffset: start, endOffset: end))
+            let rawParagraph = (data["paragraphText"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let paragraphText = (rawParagraph?.isEmpty == false) ? rawParagraph : nil
+            self?.onSelection?(action, .init(
+                quote: quote,
+                prefix: prefix,
+                suffix: suffix,
+                startOffset: start,
+                endOffset: end,
+                paragraphText: paragraphText
+            ))
         }
     }
 }

@@ -1,6 +1,20 @@
 import { describe, expect, it, vi } from "vitest"
 
-const { generate } = vi.hoisted(() => ({ generate: vi.fn() }))
+const {
+  generate,
+  getGlossary,
+  upsertGlossaryEntry,
+  deleteGlossaryEntry,
+  resetBuiltInGlossary,
+  retranslateMatches,
+} = vi.hoisted(() => ({
+  generate: vi.fn(),
+  getGlossary: vi.fn(),
+  upsertGlossaryEntry: vi.fn(),
+  deleteGlossaryEntry: vi.fn(),
+  resetBuiltInGlossary: vi.fn(),
+  retranslateMatches: vi.fn(),
+}))
 
 vi.mock("electron-ipc-decorator", () => ({
   IpcMethod: () => () => undefined,
@@ -13,6 +27,11 @@ vi.mock("~/application/translation/service", () => ({
     setConfig: vi.fn(),
     testConfig: vi.fn(),
     generate,
+    getGlossary,
+    upsertGlossaryEntry,
+    deleteGlossaryEntry,
+    resetBuiltInGlossary,
+    retranslateMatches,
   },
 }))
 
@@ -91,5 +110,61 @@ describe("TranslationIpcService", () => {
       }),
     ).resolves.toEqual(translation)
     expect(send).not.toHaveBeenCalled()
+  })
+
+  it("delegates glossary CRUD methods and forwards retranslateMatches progress", async () => {
+    const state = { entries: [] }
+    getGlossary.mockReturnValueOnce(state)
+    upsertGlossaryEntry.mockReturnValueOnce(state)
+    deleteGlossaryEntry.mockReturnValueOnce(state)
+    resetBuiltInGlossary.mockReturnValueOnce(state)
+
+    const ipc = new TranslationIpcService()
+    expect(ipc.getGlossary({} as any)).toEqual(state)
+    const entryInput = { source: "cookie", target: "Cookie", scope: "global" as const }
+    expect(ipc.upsertGlossaryEntry({} as any, entryInput)).toEqual(state)
+    expect(upsertGlossaryEntry).toHaveBeenCalledWith(entryInput)
+    expect(ipc.deleteGlossaryEntry({} as any, { id: "builtin:cookie" })).toEqual(state)
+    expect(deleteGlossaryEntry).toHaveBeenCalledWith("builtin:cookie")
+    expect(ipc.resetBuiltInGlossary({} as any)).toEqual(state)
+
+    const send = vi.fn()
+    const progress = {
+      requestId: "req-retranslate",
+      entryId: "entry-1",
+      language: "zh-CN",
+      completedBatches: 1,
+      totalBatches: 1,
+      translation: {
+        entryId: "entry-1",
+        language: "zh-CN",
+        title: "标题",
+        description: null,
+        content: "<p>新译文</p>",
+        readabilityContent: null,
+      },
+    }
+    const retranslatedResult = {
+      translation: progress.translation,
+      matchedBatches: 1,
+      mode: "batches" as const,
+    }
+    retranslateMatches.mockImplementationOnce(async (_input, onProgress) => {
+      onProgress(progress)
+      return retranslatedResult
+    })
+
+    const res = await ipc.retranslateMatches(
+      { sender: { send, isDestroyed: () => false } } as any,
+      {
+        requestId: "req-retranslate",
+        entryId: "entry-1",
+        language: "zh-CN",
+        target: "content",
+        matchTerm: "cookie",
+      },
+    )
+    expect(res).toEqual(retranslatedResult)
+    expect(send).toHaveBeenCalledWith(TRANSLATION_PROGRESS_CHANNEL, progress)
   })
 })

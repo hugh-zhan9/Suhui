@@ -28,8 +28,14 @@ final class AppState {
     let preferences = ReaderPreferences()
     private let keychain = KeychainCredentialsStore(service: "io.suhui.ios")
     private let translationConfigStore = KeychainTranslationConfigStore(service: "io.suhui.ios", account: "local-translation-config")
+    private let translationGlossaryStore = UserDefaultsTranslationGlossaryStore()
     let localTranslationClient = LocalTranslationClient()
     private(set) var localTranslationConfig = LocalTranslationConfig()
+    private(set) var translationGlossaryEntries: [TranslationGlossaryEntry] = []
+
+    init() {
+        translationGlossaryEntries = translationGlossaryStore.loadEntries()
+    }
     private let monitor = NWPathMonitor()
     private let defaults = UserDefaults.standard
     private(set) var lastServerURL: URL?
@@ -523,6 +529,32 @@ final class AppState {
         localTranslationConfig = config
         let client = localTranslationClient
         Task { await client.resetRuntimeCaches() }
+    }
+
+    @discardableResult
+    func upsertLocalTranslationGlossary(_ input: TranslationGlossaryInput) throws -> [TranslationGlossaryEntry] {
+        let updated = try translationGlossaryStore.upsert(input)
+        translationGlossaryEntries = updated
+        return updated
+    }
+
+    @discardableResult
+    func deleteLocalTranslationGlossary(id: String) -> [TranslationGlossaryEntry] {
+        let updated = translationGlossaryStore.delete(id: id)
+        translationGlossaryEntries = updated
+        return updated
+    }
+
+    @discardableResult
+    func resetLocalTranslationGlossary() -> [TranslationGlossaryEntry] {
+        let updated = translationGlossaryStore.resetBuiltInPresets()
+        translationGlossaryEntries = updated
+        return updated
+    }
+
+    func subscriptionCategory(feedId: String?) -> String? {
+        guard let feedId else { return nil }
+        return subscriptions.first { $0.feedId == feedId }?.category?.subscriptionField
     }
 
     func setFeedReadability(feedId: String?, enabled: Bool) {

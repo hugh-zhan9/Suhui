@@ -3,7 +3,12 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { isIP, type AddressInfo } from "node:net"
 
 import { EntryAnnotationService } from "@suhui/database/services/entry-annotation"
-import type { GenerateEntryTranslationInput, SupportedActionLanguage } from "@suhui/shared"
+import type {
+  GenerateEntryTranslationInput,
+  RetranslateEntryMatchesInput,
+  SupportedActionLanguage,
+  TranslationGlossaryInput,
+} from "@suhui/shared"
 import type { AnnotationLibraryCursor } from "@suhui/shared/annotations"
 import { ACTION_LANGUAGE_KEYS } from "@suhui/shared/language"
 import {
@@ -108,6 +113,26 @@ type RemoteServerDependencies = {
     input: RemoteTranslationInput,
     onProgress: Parameters<typeof entryTranslationApplicationService.generate>[1],
   ) => ReturnType<typeof entryTranslationApplicationService.generate>
+  getTranslationGlossary: () =>
+    | Promise<ReturnType<typeof entryTranslationApplicationService.getGlossary>>
+    | ReturnType<typeof entryTranslationApplicationService.getGlossary>
+  upsertTranslationGlossaryEntry: (
+    payload: TranslationGlossaryInput,
+  ) =>
+    | Promise<ReturnType<typeof entryTranslationApplicationService.upsertGlossaryEntry>>
+    | ReturnType<typeof entryTranslationApplicationService.upsertGlossaryEntry>
+  deleteTranslationGlossaryEntry: (
+    id: string,
+  ) =>
+    | Promise<ReturnType<typeof entryTranslationApplicationService.deleteGlossaryEntry>>
+    | ReturnType<typeof entryTranslationApplicationService.deleteGlossaryEntry>
+  resetTranslationGlossaryPresets: () =>
+    | Promise<ReturnType<typeof entryTranslationApplicationService.resetBuiltInGlossary>>
+    | ReturnType<typeof entryTranslationApplicationService.resetBuiltInGlossary>
+  retranslateEntryMatches: (
+    input: RetranslateEntryMatchesInput,
+    onProgress: Parameters<typeof entryTranslationApplicationService.retranslateMatches>[1],
+  ) => ReturnType<typeof entryTranslationApplicationService.retranslateMatches>
   getSyncDelta: typeof remoteSyncApplicationService.getDelta
   getSyncReadStates: typeof remoteSyncApplicationService.getReadStates
   getSyncBatchContent: typeof remoteSyncApplicationService.getBatchContent
@@ -996,8 +1021,12 @@ ${renderQrSvg(pairUri)}
     }
 
     const entryTranslationRoute = /^\/api\/entries\/[^/]+\/translation$/.test(url.pathname)
+    const entryRetranslateMatchesRoute =
+      /^\/api\/entries\/[^/]+\/translation\/retranslate-matches$/.test(url.pathname)
     if (
-      (entryTranslationRoute || url.pathname.startsWith("/api/translation/")) &&
+      (entryTranslationRoute ||
+        entryRetranslateMatchesRoute ||
+        url.pathname.startsWith("/api/translation/")) &&
       !canUseTranslation(request)
     ) {
       json(response, 403, { error: "REMOTE_AUTH_REQUIRED_FOR_TRANSLATION" })
@@ -1113,7 +1142,11 @@ ${renderQrSvg(pairUri)}
       return
     }
 
-    if (entryTranslationRoute || url.pathname.startsWith("/api/translation/")) {
+    if (
+      entryTranslationRoute ||
+      entryRetranslateMatchesRoute ||
+      url.pathname.startsWith("/api/translation/")
+    ) {
       const { TranslationInputError } = await import("~/application/translation/service")
       try {
         if (method === "GET" && url.pathname === "/api/translation/config") {
@@ -1135,6 +1168,34 @@ ${renderQrSvg(pairUri)}
 
         if (method === "POST" && url.pathname === "/api/translation/selection") {
           json(response, 200, { data: await deps.translateSelection(await readJsonBody(request)) })
+          return
+        }
+
+        if (method === "GET" && url.pathname === "/api/translation/glossary") {
+          json(response, 200, { data: await deps.getTranslationGlossary() })
+          return
+        }
+
+        if (method === "PUT" && url.pathname === "/api/translation/glossary") {
+          json(response, 200, {
+            data: await deps.upsertTranslationGlossaryEntry(await readJsonBody(request)),
+          })
+          return
+        }
+
+        if (method === "POST" && url.pathname === "/api/translation/glossary/reset-presets") {
+          json(response, 200, { data: await deps.resetTranslationGlossaryPresets() })
+          return
+        }
+
+        if (method === "DELETE" && /^\/api\/translation\/glossary\/[^/]+$/.test(url.pathname)) {
+          let id: string
+          try {
+            id = decodeURIComponent(url.pathname.slice("/api/translation/glossary/".length))
+          } catch {
+            throw new TranslationInputError("术语 ID 编码无效")
+          }
+          json(response, 200, { data: await deps.deleteTranslationGlossaryEntry(id) })
           return
         }
 
@@ -1178,6 +1239,36 @@ ${renderQrSvg(pairUri)}
               force,
               retry,
               batchKey,
+              requestId: requestId === undefined ? randomUUID() : requestId,
+            },
+            (progress) => broadcast("translation.progress", { ...progress }),
+          )
+          json(response, 200, { data })
+          return
+        }
+
+        if (entryRetranslateMatchesRoute && method === "POST") {
+          const entryId = decodeURIComponent(url.pathname.split("/")[3]!)
+          const payload = await readJsonBody<Omit<RetranslateEntryMatchesInput, "entryId"> | null>(
+            request,
+          )
+          if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+            throw new TranslationInputError("Translation payload must be an object")
+          }
+          const {
+            language,
+            target = "content",
+            matchTerm,
+            selectedParagraphText,
+            requestId,
+          } = payload
+          const data = await deps.retranslateEntryMatches(
+            {
+              entryId,
+              language,
+              target,
+              matchTerm,
+              selectedParagraphText,
               requestId: requestId === undefined ? randomUUID() : requestId,
             },
             (progress) => broadcast("translation.progress", { ...progress }),
@@ -1967,6 +2058,26 @@ class RemoteServerManagerStatic {
         (
           await import("~/application/translation/service")
         ).entryTranslationApplicationService.generate(payload, onProgress),
+      getTranslationGlossary: async () =>
+        (
+          await import("~/application/translation/service")
+        ).entryTranslationApplicationService.getGlossary(),
+      upsertTranslationGlossaryEntry: async (payload) =>
+        (
+          await import("~/application/translation/service")
+        ).entryTranslationApplicationService.upsertGlossaryEntry(payload),
+      deleteTranslationGlossaryEntry: async (id) =>
+        (
+          await import("~/application/translation/service")
+        ).entryTranslationApplicationService.deleteGlossaryEntry(id),
+      resetTranslationGlossaryPresets: async () =>
+        (
+          await import("~/application/translation/service")
+        ).entryTranslationApplicationService.resetBuiltInGlossary(),
+      retranslateEntryMatches: async (payload, onProgress) =>
+        (
+          await import("~/application/translation/service")
+        ).entryTranslationApplicationService.retranslateMatches(payload, onProgress),
       getSyncDelta: (query) => remoteSyncApplicationService.getDelta(query),
       getSyncReadStates: (entryIds) => remoteSyncApplicationService.getReadStates(entryIds),
       getSyncBatchContent: (payload) => remoteSyncApplicationService.getBatchContent(payload),
@@ -2142,6 +2253,21 @@ class RemoteServerManagerStatic {
         ? { getPersistedTranslation: options.getPersistedTranslation }
         : {}),
       ...(options?.generateTranslation ? { generateTranslation: options.generateTranslation } : {}),
+      ...(options?.getTranslationGlossary
+        ? { getTranslationGlossary: options.getTranslationGlossary }
+        : {}),
+      ...(options?.upsertTranslationGlossaryEntry
+        ? { upsertTranslationGlossaryEntry: options.upsertTranslationGlossaryEntry }
+        : {}),
+      ...(options?.deleteTranslationGlossaryEntry
+        ? { deleteTranslationGlossaryEntry: options.deleteTranslationGlossaryEntry }
+        : {}),
+      ...(options?.resetTranslationGlossaryPresets
+        ? { resetTranslationGlossaryPresets: options.resetTranslationGlossaryPresets }
+        : {}),
+      ...(options?.retranslateEntryMatches
+        ? { retranslateEntryMatches: options.retranslateEntryMatches }
+        : {}),
       ...(options?.getSyncDelta ? { getSyncDelta: options.getSyncDelta } : {}),
       ...(options?.getSyncReadStates ? { getSyncReadStates: options.getSyncReadStates } : {}),
       ...(options?.getSyncBatchContent ? { getSyncBatchContent: options.getSyncBatchContent } : {}),

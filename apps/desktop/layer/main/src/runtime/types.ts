@@ -1,4 +1,10 @@
 import type { EntryChangeEventV1 } from "@suhui/shared/entry-change"
+import type { TranslationGlossaryEntry } from "@suhui/shared/translation"
+
+export type StoredTranslationGlossary = {
+  initialized: boolean
+  entries: TranslationGlossaryEntry[]
+}
 
 export type StoredTranslationProviderConfig = {
   provider: "deepl" | "openai-compatible"
@@ -55,6 +61,7 @@ export type RuntimeStoreData = {
   rsshubRuntimeMode?: "lite" | "official" | null
   rsshubTwitterCookie?: string | null
   serverId?: string | null
+  translationGlossary?: StoredTranslationGlossary | null
   translationProviderConfig?: StoredTranslationProviderConfig | null
   user?: string | null
   windowState?: {

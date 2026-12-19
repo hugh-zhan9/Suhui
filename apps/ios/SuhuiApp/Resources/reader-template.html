@@ -634,18 +634,53 @@
         return true
       }
 
+      function blockPlainTextWithoutTranslation(block) {
+        if (!block) return ""
+        if (!block.querySelector("[data-suhui-translation]")) {
+          return collapseWhitespace(block.textContent ?? "").trim()
+        }
+        const clone = block.cloneNode(true)
+        for (const row of clone.querySelectorAll("[data-suhui-translation]")) row.remove()
+        return collapseWhitespace(clone.textContent ?? "").trim()
+      }
+
+      function selectionParagraphText(node) {
+        const element = node?.nodeType === Node.ELEMENT_NODE ? node : node?.parentElement
+        if (!element) return ""
+        const transRow = element.closest("[data-suhui-translation]")
+        if (transRow) {
+          if (transRow.parentElement?.matches?.("li, td, th")) {
+            const orig = blockPlainTextWithoutTranslation(transRow.parentElement)
+            if (orig) return orig
+          }
+          const prev = transRow.previousElementSibling
+          if (prev?.matches?.(paragraphSelector)) {
+            const orig = blockPlainTextWithoutTranslation(prev)
+            if (orig) return orig
+          }
+          return collapseWhitespace(transRow.textContent ?? "").trim()
+        }
+        const block = element.closest(paragraphSelector)
+        if (block) return blockPlainTextWithoutTranslation(block)
+        return ""
+      }
+
       function getSelectionAnchor(allowTranslated = false) {
         const selection = window.getSelection()
         if (!selection?.rangeCount || selection.isCollapsed) return null
         const range = selection.getRangeAt(0)
         const container = range.commonAncestorContainer
         const element = container.parentElement
+        const paragraphText =
+          selectionParagraphText(range.startContainer) || selectionParagraphText(container)
         if (
           allowTranslated &&
           (translation.contains(container) || element?.closest("[data-suhui-translation]"))
         ) {
           const quote = collapseWhitespace(selection.toString()).trim()
-          return quote ? { quote, prefix: "", suffix: "", startOffset: 0, endOffset: 0 } : null
+          return quote
+            ? { quote, prefix: "", suffix: "", startOffset: 0, endOffset: 0, paragraphText }
+            : null
         }
         if (!original.contains(container)) return null
         const index = buildTextIndex(original)
@@ -672,6 +707,7 @@
           endOffset,
           prefix: index.text.slice(Math.max(0, startOffset - 32), startOffset),
           suffix: index.text.slice(endOffset, endOffset + 32),
+          paragraphText,
         }
       }
 

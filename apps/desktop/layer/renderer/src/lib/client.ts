@@ -2,6 +2,10 @@ import { scheduleSkipNextIndexedDbMigration } from "@suhui/database/db.desktop"
 import type {
   GeneratedEntryTranslation,
   GenerateEntryTranslationInput,
+  RetranslateEntryMatchesInput,
+  RetranslateEntryMatchesResult,
+  TranslationGlossaryInput,
+  TranslationGlossaryState,
   TranslationProviderConfigInput,
   TranslationProviderConfigView,
 } from "@suhui/shared/translation"
@@ -30,6 +34,13 @@ type TranslationIpc = {
   setConfig: (input: TranslationProviderConfigInput) => Promise<TranslationProviderConfigView>
   testConfig: () => Promise<{ translatedText: string }>
   generate: (input: GenerateEntryTranslationInput) => Promise<GeneratedEntryTranslation>
+  getGlossary: () => Promise<TranslationGlossaryState>
+  upsertGlossaryEntry: (input: TranslationGlossaryInput) => Promise<TranslationGlossaryState>
+  deleteGlossaryEntry: (input: { id: string }) => Promise<TranslationGlossaryState>
+  resetBuiltInGlossary: () => Promise<TranslationGlossaryState>
+  retranslateMatches: (
+    input: RetranslateEntryMatchesInput,
+  ) => Promise<RetranslateEntryMatchesResult>
 }
 
 export type RendererDbConfigView = {

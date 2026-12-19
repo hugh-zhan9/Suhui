@@ -190,3 +190,56 @@ describe("TextSelectionToolbar translation", () => {
     ).toBeLessThanOrEqual(588)
   })
 })
+
+describe("TextSelectionToolbar translation correction", () => {
+  let container: HTMLDivElement
+  let root: Root
+
+  beforeEach(() => {
+    ;(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true
+    container = document.createElement("div")
+    document.body.append(container)
+    root = createRoot(container)
+  })
+
+  afterEach(async () => {
+    await act(async () => root.unmount())
+    document.body.innerHTML = ""
+    vi.clearAllMocks()
+  })
+
+  const correctButton = () =>
+    container.querySelector(
+      "button[aria-label='entry_content.selection_toolbar.correct_translation']",
+    ) as HTMLButtonElement | null
+
+  it("hands the enriched selection to the correction flow and closes the toolbar", async () => {
+    const onCorrectTranslation = vi.fn()
+    const onRequestClose = vi.fn()
+    const enriched = {
+      ...selection,
+      isTranslation: true,
+      paragraphText: "饼干",
+      originalParagraphText: "cookies",
+    }
+    await act(async () =>
+      root.render(
+        <TextSelectionToolbar
+          selection={enriched}
+          onRequestClose={onRequestClose}
+          onCorrectTranslation={onCorrectTranslation}
+        />,
+      ),
+    )
+    await act(async () => correctButton()!.click())
+    expect(onCorrectTranslation).toHaveBeenCalledExactlyOnceWith(enriched)
+    expect(onRequestClose).toHaveBeenCalledOnce()
+  })
+
+  it("hides the correction action without a handler", async () => {
+    await act(async () =>
+      root.render(<TextSelectionToolbar selection={selection} onRequestClose={vi.fn()} />),
+    )
+    expect(correctButton()).toBeNull()
+  })
+})

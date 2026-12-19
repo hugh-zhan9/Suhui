@@ -2769,4 +2769,160 @@ describe("Phase 2B remote routes", () => {
       error: { code: "READING_QUEUE_ITEM_NOT_FOUND", message: "Reading queue item not found" },
     })
   })
+
+  it("routes glossary CRUD and retranslate-matches with auth protection and progress broadcast", async () => {
+    vi.stubEnv("SUHUI_PASSWORD", undefined)
+    vi.stubEnv("SUHUI_AUTH_TOKEN", undefined)
+
+    const glossaryState = { entries: [] }
+    const getTranslationGlossary = vi.fn().mockResolvedValue(glossaryState)
+    const upsertTranslationGlossaryEntry = vi.fn().mockResolvedValue(glossaryState)
+    const deleteTranslationGlossaryEntry = vi.fn().mockResolvedValue(glossaryState)
+    const resetTranslationGlossaryPresets = vi.fn().mockResolvedValue(glossaryState)
+    const progress = {
+      requestId: "req-retrans",
+      entryId: "entry-1",
+      language: "zh-CN",
+      completedBatches: 1,
+      totalBatches: 1,
+      translation: {
+        entryId: "entry-1",
+        language: "zh-CN",
+        title: "标题",
+        description: null,
+        content: "<p>新译文</p>",
+        readabilityContent: null,
+      },
+    } as const
+    const retranslateResult = {
+      translation: progress.translation,
+      matchedBatches: 1,
+      mode: "batches" as const,
+    }
+    const retranslateEntryMatches = vi.fn(
+      async (_input: unknown, onProgress?: (event: typeof progress) => void) => {
+        onProgress?.(progress)
+        return retranslateResult
+      },
+    )
+    const broadcast = vi.spyOn(RemoteServerManager, "broadcast")
+    const { baseUrl } = await RemoteServerManager.start({
+      ...listen,
+      getTranslationGlossary,
+      upsertTranslationGlossaryEntry,
+      deleteTranslationGlossaryEntry,
+      resetTranslationGlossaryPresets,
+      retranslateEntryMatches,
+    })
+
+    // Non-local proxied requests without auth must be rejected with 403.
+    const proxiedHeaders = { "X-Forwarded-For": "192.0.2.1" }
+    for (const [method, path, body] of [
+      ["GET", "/api/translation/glossary", undefined],
+      ["PUT", "/api/translation/glossary", { source: "cookie", target: "Cookie", scope: "global" }],
+      ["DELETE", "/api/translation/glossary/builtin%3Acookie", undefined],
+      ["POST", "/api/translation/glossary/reset-presets", undefined],
+      [
+        "POST",
+        "/api/entries/entry-1/translation/retranslate-matches",
+        { language: "zh-CN", target: "content", matchTerm: "cookie" },
+      ],
+    ] as const) {
+      const denied = await fetch(baseUrl + path, {
+        method,
+        headers: proxiedHeaders,
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      })
+      expect(denied.status, `${method} ${path}`).toBe(403)
+      expect(await denied.json()).toEqual({ error: "REMOTE_AUTH_REQUIRED_FOR_TRANSLATION" })
+    }
+    expect(getTranslationGlossary).not.toHaveBeenCalled()
+    expect(retranslateEntryMatches).not.toHaveBeenCalled()
+
+    // Direct loopback requests succeed and forward arguments/progress.
+    expect((await fetch(baseUrl + "/api/translation/glossary")).status).toBe(200)
+    expect(getTranslationGlossary).toHaveBeenCalledOnce()
+
+    const upsertBody = { source: "cookie", target: "Cookie", scope: "global" }
+    const upserted = await fetch(baseUrl + "/api/translation/glossary", {
+      method: "PUT",
+      body: JSON.stringify(upsertBody),
+    })
+    expect(upserted.status).toBe(200)
+    expect(upsertTranslationGlossaryEntry).toHaveBeenCalledWith(upsertBody)
+
+    const deleted = await fetch(baseUrl + "/api/translation/glossary/builtin%3Acookie", {
+      method: "DELETE",
+    })
+    expect(deleted.status).toBe(200)
+    expect(deleteTranslationGlossaryEntry).toHaveBeenCalledWith("builtin:cookie")
+
+    const reset = await fetch(baseUrl + "/api/translation/glossary/reset-presets", {
+      method: "POST",
+    })
+    expect(reset.status).toBe(200)
+    expect(resetTranslationGlossaryPresets).toHaveBeenCalledOnce()
+
+    const retranslated = await fetch(
+      baseUrl + "/api/entries/entry-1/translation/retranslate-matches",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          language: "zh-CN",
+          target: "content",
+          matchTerm: "cookie",
+          selectedParagraphText: "Set a cookie.",
+          requestId: "req-retrans",
+        }),
+      },
+    )
+    expect(retranslated.status).toBe(200)
+    expect(await retranslated.json()).toEqual({ data: retranslateResult })
+    expect(retranslateEntryMatches).toHaveBeenCalledWith(
+      {
+        entryId: "entry-1",
+        language: "zh-CN",
+        target: "content",
+        matchTerm: "cookie",
+        selectedParagraphText: "Set a cookie.",
+        requestId: "req-retrans",
+      },
+      expect.any(Function),
+    )
+    expect(broadcast).toHaveBeenCalledWith("translation.progress", progress)
+
+    // Authenticated proxied requests also succeed.
+    vi.stubEnv("SUHUI_AUTH_TOKEN", "static-test-token")
+    const authed = await fetch(baseUrl + "/api/entries/entry-1/translation/retranslate-matches", {
+      method: "POST",
+      headers: { ...proxiedHeaders, Authorization: "Bearer static-test-token" },
+      body: JSON.stringify({ language: "zh-CN", target: "content", matchTerm: "cookie" }),
+    })
+    expect(authed.status).toBe(200)
+  })
+
+  it("returns structured 400 errors for invalid glossary and retranslate-matches inputs", async () => {
+    const { baseUrl } = await RemoteServerManager.start(listen)
+    const cases = [
+      ["PUT", "/api/translation/glossary", { source: "", target: "x", scope: "global" }],
+      ["PUT", "/api/translation/glossary", { source: "ok", target: "x", scope: "category" }],
+      [
+        "POST",
+        "/api/entries/entry/translation/retranslate-matches",
+        { language: "zh-CN", target: "content" },
+      ],
+      [
+        "POST",
+        "/api/entries/entry/translation/retranslate-matches",
+        { language: "bad", target: "content", matchTerm: "cookie" },
+      ],
+    ] as const
+    for (const [method, path, body] of cases) {
+      const response = await fetch(baseUrl + path, { method, body: JSON.stringify(body) })
+      expect(response.status, `${method} ${path}`).toBe(400)
+      expect(await response.json()).toMatchObject({
+        error: { code: "INVALID_TRANSLATION_PAYLOAD", message: expect.any(String) },
+      })
+    }
+  })
 })

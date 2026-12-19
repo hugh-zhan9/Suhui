@@ -375,12 +375,49 @@ public struct SuhuiAPIClient: Sendable {
         return response.translatedText
     }
 
-    public func translateSelection(text: String, language: TranslationLanguage) async throws -> String {
+    public func translateSelection(
+        text: String,
+        language: TranslationLanguage,
+        entryId: String? = nil,
+        articleTitle: String? = nil,
+        feedId: String? = nil,
+        category: String? = nil
+    ) async throws -> String {
         let response: TranslationResponse = try await data(
-            "POST", "/api/translation/selection", body: ["text": text, "language": language.rawValue],
+            "POST", "/api/translation/selection", body: [
+                "text": text,
+                "language": language.rawValue,
+                "entryId": entryId,
+                "articleTitle": articleTitle,
+                "feedId": feedId,
+                "category": category,
+            ],
             timeoutInterval: 60
         )
         return response.translatedText
+    }
+
+    public func getTranslationGlossary() async throws -> TranslationGlossaryState {
+        try await data("GET", "/api/translation/glossary")
+    }
+
+    @discardableResult
+    public func upsertTranslationGlossary(_ input: TranslationGlossaryInput) async throws -> TranslationGlossaryState {
+        let encoded = try JSONEncoder().encode(input)
+        let response: Envelope<TranslationGlossaryState> = try await request(
+            "PUT", "/api/translation/glossary", encodedBody: encoded
+        )
+        return response.data
+    }
+
+    @discardableResult
+    public func deleteTranslationGlossary(id: String) async throws -> TranslationGlossaryState {
+        try await data("DELETE", "/api/translation/glossary/\(pathSegment(id))")
+    }
+
+    @discardableResult
+    public func resetBuiltInTranslationGlossary() async throws -> TranslationGlossaryState {
+        try await data("POST", "/api/translation/glossary/reset-presets")
     }
 
     public func getPersistedTranslation(
@@ -400,6 +437,19 @@ public struct SuhuiAPIClient: Sendable {
             "language": language.rawValue, "withContent": withContent, "target": target.rawValue,
             "force": force, "requestId": requestId,
         ], timeoutInterval: 120)
+    }
+
+    @discardableResult
+    public func retranslateEntryMatches(
+        entryId: String,
+        input: RetranslateEntryMatchesInput
+    ) async throws -> RetranslateEntryMatchesResult {
+        let encoded = try JSONEncoder().encode(input)
+        let response: Envelope<RetranslateEntryMatchesResult> = try await request(
+            "POST", "/api/entries/\(pathSegment(entryId))/translation/retranslate-matches",
+            encodedBody: encoded, timeoutInterval: 120
+        )
+        return response.data
     }
 
     public func syncDelta(

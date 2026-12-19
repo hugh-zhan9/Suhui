@@ -6,7 +6,17 @@ import type {
 
 import type { TranslationTrace } from "./diagnostics"
 import { createTranslationTrace, logTranslation, translationErrorKind } from "./diagnostics"
+import type { TranslationGlossaryPromptItem } from "./glossary"
 import { convertTraditionalToSimplified } from "./zh-script"
+
+export type { TranslationGlossaryPromptItem }
+
+export interface TranslationRequestContext {
+  articleTitle?: string
+  previousParagraph?: string
+  glossary?: TranslationGlossaryPromptItem[]
+  hasInlineCode?: boolean
+}
 
 export type TranslationProviderRuntimeConfig = {
   provider: TranslationProviderKind
@@ -92,13 +102,64 @@ const providerError = async (provider: string, response: Response, apiKey: strin
   )
 }
 
+const INLINE_CODE_INPUT_RE = /<code id="\d+">[\s\S]*?<\/code>/g
+const INLINE_CODE_OUTPUT_RE = /<code\b[^>]*>[\s\S]*?<\/code>/gi
+const DEEPL_CONTEXT_MAX_CHARS = 1_000
+
+const escapeXmlProse = (value: string) =>
+  value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&apos;")
+
+const unescapeXmlProse = (value: string) =>
+  value
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&apos;", "'")
+    .replaceAll("&#39;", "'")
+    .replaceAll("&amp;", "&")
+
+const mapOutsideInlineCode = (
+  text: string,
+  transform: (prose: string) => string,
+  pattern: RegExp,
+): string => {
+  let out = ""
+  let lastIndex = 0
+  for (const match of text.matchAll(pattern)) {
+    const start = match.index!
+    if (start > lastIndex) out += transform(text.slice(lastIndex, start))
+    out += match[0]
+    lastIndex = start + match[0].length
+  }
+  if (lastIndex < text.length) out += transform(text.slice(lastIndex))
+  return out
+}
+
 export const translateWithDeepL = async (
   config: TranslationProviderRuntimeConfig,
   texts: string[],
   language: SupportedActionLanguage,
   fetchImpl: Fetch = globalThis.fetch,
+  requestContext?: TranslationRequestContext,
 ): Promise<string[]> => {
   if (texts.length === 0) return []
+  const hasInlineCode = requestContext?.hasInlineCode === true
+  const payloadTexts = hasInlineCode
+    ? texts.map((text) => mapOutsideInlineCode(text, escapeXmlProse, INLINE_CODE_INPUT_RE))
+    : texts
+  const contextString = [
+    requestContext?.articleTitle?.trim(),
+    requestContext?.previousParagraph?.trim(),
+  ]
+    .filter((item): item is string => Boolean(item))
+    .join("\n")
+    .slice(0, DEEPL_CONTEXT_MAX_CHARS)
+
   const response = await fetchImpl(endpoint(config.baseUrl, "/v2/translate"), {
     method: "POST",
     headers: {
@@ -106,9 +167,11 @@ export const translateWithDeepL = async (
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
-      text: texts,
+      text: payloadTexts,
       target_lang: LANGUAGE_MAP[language],
       preserve_formatting: true,
+      ...(contextString ? { context: contextString } : {}),
+      ...(hasInlineCode ? { tag_handling: "xml", ignore_tags: ["code"] } : {}),
     }),
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS.deepl),
   })
@@ -122,7 +185,10 @@ export const translateWithDeepL = async (
   ) {
     throw new Error("DeepL 返回了无效的翻译结果")
   }
-  return translations as string[]
+  const strings = translations as string[]
+  return hasInlineCode
+    ? strings.map((text) => mapOutsideInlineCode(text, unescapeXmlProse, INLINE_CODE_OUTPUT_RE))
+    : strings
 }
 
 class TranslationJsonError extends SyntaxError {
@@ -543,29 +609,57 @@ export const translateWithOpenAICompatible = async (
   texts: string[],
   language: SupportedActionLanguage,
   fetchImpl: Fetch = globalThis.fetch,
+  requestContext?: TranslationRequestContext,
 ): Promise<string[]> => {
   if (texts.length === 0) return []
   if (!config.model?.trim()) throw new Error("在线 AI 模型不能为空")
 
   const singleText = texts.length === 1
   const targetLanguage = OPENAI_TARGET_LANGUAGE_MAP[language]
+  const sharedGuidance = [
+    "Produce natural, accurate, idiomatic translations that fit the domain context; avoid literal word-for-word mistranslations of technical or domain terminology and idioms.",
+    'If "context" ("articleTitle", "previousParagraph") is provided in the JSON input, use it only as read-only background to disambiguate terminology and tone—never translate or include any part of "context" in the output.',
+    'If "glossary" is provided in the JSON input, each rule has "source", "target", and optional "when". Apply "target" only when the rule\'s "when" scenario matches the actual meaning in this text (if "when" does not fit the context, such as food versus software, translate normally according to context).',
+    'If the input contains inline code placeholders like <code id="0">...</code>, preserve every <code id="N">...</code> tag with its exact id and unmodified inner code text; you may reorder surrounding prose naturally around them.',
+  ]
   const systemPrompt = singleText
     ? [
-        `Translate and convert the input text from any source language or script faithfully into ${targetLanguage}.`,
+        `Translate and convert the input text from any source language or script faithfully and naturally into ${targetLanguage}.`,
         `Always output in ${targetLanguage}, including converting between different scripts or regional forms so the result strictly uses ${targetLanguage}.`,
+        ...sharedGuidance,
         "The input contains one text. Return only the translated text itself, without a JSON wrapper, labels, commentary or surrounding code fences.",
         "Preserve punctuation, paragraph breaks, literal code, URLs, identifiers, and proper acronyms from the source.",
       ].join(" ")
     : [
-        `Translate and convert every item in the input texts array from any source language or script faithfully into ${targetLanguage}. Do not add commentary or markup.`,
+        `Translate and convert every item in the input texts array from any source language or script faithfully and naturally into ${targetLanguage}. Do not add commentary or markup.`,
         `Always output in ${targetLanguage}, including converting between different scripts or regional forms so every translated item strictly uses ${targetLanguage}.`,
+        ...sharedGuidance,
         `The input texts array contains exactly ${texts.length} items. Return a translations array containing exactly ${texts.length} strings in the same order.`,
         "Each output at index i must translate only texts[i]. Neighboring items may be fragments of the same paragraph separated by inline formatting; use them as context but never merge, split, reorder or omit array items.",
         "Keep punctuation-only items, empty strings, literal code, URLs, identifiers, and proper acronyms in their original positions.",
         'Return only one JSON object with the key "translations". Check the array length and that every item is a string before responding.',
       ].join(" ")
+
+  const contextPayload: Record<string, string> = {}
+  if (requestContext?.articleTitle?.trim()) {
+    contextPayload.articleTitle = requestContext.articleTitle.trim()
+  }
+  if (requestContext?.previousParagraph?.trim()) {
+    contextPayload.previousParagraph = requestContext.previousParagraph.trim()
+  }
+  const glossaryPayload =
+    requestContext?.glossary
+      ?.filter((item) => item.source.trim() && item.target.trim())
+      .map((item) => ({
+        source: item.source.trim(),
+        target: item.target.trim(),
+        ...(item.when?.trim() ? { when: item.when.trim() } : {}),
+      })) ?? []
+
   const userPrompt = JSON.stringify({
     targetLanguage,
+    ...(Object.keys(contextPayload).length > 0 ? { context: contextPayload } : {}),
+    ...(glossaryPayload.length > 0 ? { glossary: glossaryPayload } : {}),
     ...(singleText ? { text: texts[0] } : { texts }),
   })
   const apiProtocol = config.apiProtocol === "responses" ? "responses" : "chat-completions"
@@ -699,6 +793,7 @@ export const translateTexts = async (
   language: SupportedActionLanguage,
   fetchImpl: Fetch = globalThis.fetch,
   trace: TranslationTrace = createTranslationTrace("selection"),
+  requestContext?: TranslationRequestContext,
 ) => {
   if (!config.apiKey.trim()) throw new Error("翻译服务 API Key 尚未配置")
   if (texts.length === 0) return []
@@ -736,9 +831,16 @@ export const translateTexts = async (
   }
   try {
     const rawResult = await (config.provider === "deepl"
-      ? translateWithDeepL(config, texts, language, tracedFetch)
-      : translateWithOpenAICompatible(config, texts, language, tracedFetch))
-    const result = language === "zh-CN" ? rawResult.map(convertTraditionalToSimplified) : rawResult
+      ? translateWithDeepL(config, texts, language, tracedFetch, requestContext)
+      : translateWithOpenAICompatible(config, texts, language, tracedFetch, requestContext))
+    const result =
+      language === "zh-CN"
+        ? rawResult.map((item) =>
+            requestContext?.hasInlineCode
+              ? mapOutsideInlineCode(item, convertTraditionalToSimplified, INLINE_CODE_OUTPUT_RE)
+              : convertTraditionalToSimplified(item),
+          )
+        : rawResult
     logTranslation(trace, "request.completed", {
       ...details,
       httpStatus,

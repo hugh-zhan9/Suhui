@@ -49,6 +49,7 @@ import {
   WrapEnhancedSettingTab,
 } from "../hooks/useWrapEnhancedSettingItem"
 import { SettingItemGroup } from "../section"
+import { TranslationGlossarySection } from "./TranslationGlossarySection"
 
 const { defineSettingItem: _defineSettingItem, SettingBuilder } = createSetting(
   "general",
@@ -125,6 +126,7 @@ export const SettingGeneral = () => {
           TranslationModeSelector,
           ActionLanguageSelector,
           IN_ELECTRON && TranslationProviderSection,
+          IN_ELECTRON && TranslationGlossarySection,
 
           {
             type: "title",

@@ -230,6 +230,23 @@ struct TranslationConfigView: View {
             .listRowBackground(p.card)
         }
 
+        Section {
+            NavigationLink {
+                TranslationGlossaryView(mode: .local)
+            } label: {
+                LabeledContent("术语与纠偏表") {
+                    let enabledCount = state.translationGlossaryEntries.count(where: \.enabled)
+                    Text("\(enabledCount) 条启用")
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } header: {
+            Text("术语与语境纠偏")
+        } footer: {
+            Text("为常见技术词或容易直译跑偏的词配置按语境生效的译法，本机翻译时按需自动匹配。")
+        }
+        .listRowBackground(p.card)
+
         if let localNotice {
             Text(localNotice)
                 .font(.footnote)
@@ -454,6 +471,22 @@ struct TranslationConfigView: View {
             }
             .listRowBackground(p.card)
         }
+
+        Section {
+            NavigationLink {
+                TranslationGlossaryView(mode: .server)
+            } label: {
+                LabeledContent("术语与纠偏表") {
+                    Text("服务端管理")
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } header: {
+            Text("术语与语境纠偏")
+        } footer: {
+            Text("管理服务端翻译使用的术语与语境纠偏表。")
+        }
+        .listRowBackground(p.card)
 
         if serverBusy {
             ProgressView()

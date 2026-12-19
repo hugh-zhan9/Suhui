@@ -33,6 +33,7 @@ type TextSelectionToolbarProps = {
   onAskAI?: (selection: TextSelectionEvent) => void
   onHighlight?: (selection: TextSelectionEvent) => Promise<void> | void
   onTranslate?: (selection: TextSelectionEvent) => Promise<string>
+  onCorrectTranslation?: (selection: TextSelectionEvent) => void
   entryId?: string
 }
 
@@ -49,6 +50,7 @@ export function TextSelectionToolbar({
   onAskAI,
   onHighlight,
   onTranslate,
+  onCorrectTranslation,
   entryId,
 }: TextSelectionToolbarProps) {
   const { t } = useTranslation()
@@ -246,6 +248,16 @@ export function TextSelectionToolbar({
               }
               onClick={() => void handleTranslate()}
               disabled={isTranslating || translatedText !== null}
+            />
+          ) : null}
+          {onCorrectTranslation ? (
+            <ToolbarButton
+              iconClassName="i-mgc-edit-cute-re"
+              label={t("entry_content.selection_toolbar.correct_translation")}
+              onClick={() => {
+                onCorrectTranslation(selection)
+                onRequestClose()
+              }}
             />
           ) : null}
           {onAskAI ? (

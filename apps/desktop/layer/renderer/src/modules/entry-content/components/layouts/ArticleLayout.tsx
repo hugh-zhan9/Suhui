@@ -1,13 +1,14 @@
 import { MemoedDangerousHTMLStyle } from "@suhui/components/common/MemoedDangerousHTMLStyle.js"
 import { FeedViewType } from "@suhui/constants"
+import type { SupportedActionLanguage } from "@suhui/shared"
 import { IN_ELECTRON } from "@suhui/shared/constants"
 import { isOnboardingEntry } from "@suhui/store/constants/onboarding"
 import { useEntry } from "@suhui/store/entry/hooks"
 import { useFeedById } from "@suhui/store/feed/hooks"
 import { useIsInbox } from "@suhui/store/inbox/hooks"
 import { runtimeClient } from "@suhui/store/runtime"
+import { useSubscriptionByFeedId } from "@suhui/store/subscription/hooks"
 import { translationSyncService } from "@suhui/store/translation/store"
-import type { SupportedActionLanguage } from "@suhui/shared"
 import { cn } from "@suhui/utils"
 import { useEffect, useMemo, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
@@ -19,6 +20,8 @@ import { ErrorBoundary } from "~/components/common/ErrorBoundary"
 import { ShadowDOM } from "~/components/common/ShadowDOM"
 import type { TocRef } from "~/components/ui/markdown/components/Toc"
 import { useInPeekModal } from "~/components/ui/modal/inspire/InPeekModal"
+import { PlainModal } from "~/components/ui/modal/stacked/custom-modal"
+import { useModalStack } from "~/components/ui/modal/stacked/hooks"
 import { readableContentMaxWidthClassName } from "~/constants/ui"
 import { useRenderStyle } from "~/hooks/biz/useRenderStyle"
 import { resolveTranslationHtml } from "~/lib/bilingual-html"
@@ -39,6 +42,7 @@ import { EntryAttachments } from "../EntryAttachments"
 import { EntryHighlightLayer } from "../EntryHighlightLayer"
 import { EntryTitle } from "../EntryTitle"
 import { TextSelectionToolbar } from "../selection/TextSelectionToolbar"
+import { TranslationGlossaryModal } from "../selection/TranslationGlossaryModal"
 import type { EntryLayoutProps } from "./types"
 
 export const ArticleLayout: React.FC<EntryLayoutProps> = ({
@@ -50,12 +54,16 @@ export const ArticleLayout: React.FC<EntryLayoutProps> = ({
   const entry = useEntry(entryId, (state) => ({
     feedId: state.feedId,
     inboxId: state.inboxHandle,
+    title: state.title,
   }))
   const feed = useFeedById(entry?.feedId)
+  const subscription = useSubscriptionByFeedId(entry?.feedId)
   const isInbox = useIsInbox(entry?.inboxId)
 
   const { t } = useTranslation()
+  const { present } = useModalStack()
   const actionLanguage = useActionLanguage() as SupportedActionLanguage
+  const translationEnabled = useGeneralSettingKey("translation")
   const { content } = useEntryContent(entryId)
   const isInReadability = useEntryIsInReadability(entryId)
   const customCSS = useUISettingKey("customCSS")
@@ -119,9 +127,37 @@ export const ArticleLayout: React.FC<EntryLayoutProps> = ({
                       const result = await translationSyncService.translateText({
                         text: selected.selectedText,
                         language: actionLanguage,
+                        entryId,
+                        articleTitle: entry.title ?? undefined,
+                        feedId: feed?.id,
+                        category: subscription?.category ?? undefined,
                       })
                       return result.translatedText
                     }
+                  : undefined
+              }
+              onCorrectTranslation={
+                IN_ELECTRON &&
+                (translationEnabled || Boolean(translation?.content || translation?.title))
+                  ? (selected) =>
+                      present({
+                        CustomModalComponent: PlainModal,
+                        title: t("entry_content.translation_glossary.title"),
+                        id: "translation-glossary-correction",
+                        content: ({ dismiss }) => (
+                          <TranslationGlossaryModal
+                            entryId={entryId}
+                            language={actionLanguage}
+                            target={isInReadability ? "readabilityContent" : "content"}
+                            selection={selected}
+                            feedId={feed?.id}
+                            feedTitle={feed?.title ?? undefined}
+                            category={subscription?.category ?? undefined}
+                            dismiss={dismiss}
+                          />
+                        ),
+                        clickOutsideToDismiss: true,
+                      })
                   : undefined
               }
               onHighlight={async (selected) => {
