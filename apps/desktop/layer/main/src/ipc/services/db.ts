@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
 
 import { executeMainRawSql } from "@suhui/database/db.main"
+import type { ExtraModel } from "@suhui/database/schemas/types"
 import { EntryService } from "@suhui/database/services/entry"
 import { FeedService } from "@suhui/database/services/feed"
 import { createEntryChangeEventV1 } from "@suhui/shared/entry-change"
@@ -12,9 +13,14 @@ import { IpcMethod, IpcService } from "electron-ipc-decorator"
 import { entryQueryService } from "~/application/entry/query-service"
 import type { EntryListQuery } from "~/application/entry/query-types"
 import { entryApplicationService } from "~/application/entry/service"
-import { feedRepairService } from "~/application/feed/repair-service"
 import { feedHistoryService } from "~/application/feed/history-service"
 import { runFeedOperation } from "~/application/feed/operation"
+import {
+  applyFeedPublishedAtFallbackAfterUpsert,
+  isSameSiteArticleUrl,
+  resolveRefreshEntryPublishedAt,
+} from "~/application/feed/published-at-fallback"
+import { feedRepairService } from "~/application/feed/repair-service"
 import { feedApplicationService } from "~/application/feed/service"
 import { localReadingPipeline } from "~/application/local-reading/pipeline"
 import { subscriptionApplicationService } from "~/application/subscription/service"
@@ -598,6 +604,7 @@ export class DbService extends IpcService {
   }
 
   private async refreshFeedUnlocked(feedId: string, meta?: RefreshInvocationMeta) {
+    const refreshStartedAt = Date.now()
     const trace = buildRefreshTrace("single", {
       source: meta?.source || "manual-single",
       traceId: meta?.traceId,
@@ -662,21 +669,45 @@ export class DbService extends IpcService {
             publishedAt: true,
             insertedAt: true,
             read: true,
+            extra: true,
           },
         })
         const existingReuseIndex = buildExistingEntryReuseIndex(existingEntries as any)
+        const existingById = new Map(existingEntries.map((entry) => [entry.id, entry]))
 
         refreshLog("info", trace, "refresh.existing_entries_loaded", {
           existingEntryCount: existingEntries.length,
         })
 
+        const rawRssPublishedAtById = new Map<string, number>()
+        const promotedExtraPatches: Array<{ id: string; extra: ExtraModel }> = []
+
         const entriesToSave = entries.map((entry) => {
           const existingEntryId = resolveExistingEntryIdForRefresh(existingReuseIndex, entry as any)
+          const resolvedId = existingEntryId || entry.id
+          const existing = existingEntryId ? existingById.get(existingEntryId) : undefined
+          const incomingRssPublishedAt = resolvePublishedAtMs(entry.publishedAt)
+          rawRssPublishedAtById.set(resolvedId, incomingRssPublishedAt)
+
+          const { publishedAt, promotedCorrectionExtra } = resolveRefreshEntryPublishedAt({
+            existingPublishedAt: existing?.publishedAt,
+            existingExtra: existing?.extra ?? null,
+            incomingRssPublishedAt,
+            sameSite: isSameSiteArticleUrl({
+              articleUrl: entry.url,
+              feedSiteUrl: refreshedFeed.siteUrl,
+              feedUrl: refreshedFeed.url,
+            }),
+          })
+          if (promotedCorrectionExtra) {
+            promotedExtraPatches.push({ id: resolvedId, extra: promotedCorrectionExtra })
+          }
+
           return {
             ...entry,
-            id: existingEntryId || entry.id,
+            id: resolvedId,
             read: existingReuseIndex.readById.get(existingEntryId || "") ?? entry.read,
-            publishedAt: resolvePublishedAtMs(entry.publishedAt),
+            publishedAt,
             insertedAt: toTimestampMs(entry.insertedAt) ?? Date.now(),
             readabilityUpdatedAt: toTimestampMs(entry.readabilityUpdatedAt),
           }
@@ -692,6 +723,19 @@ export class DbService extends IpcService {
         await EntryService.upsertMany(entriesToSave as any, {
           preserveReadability: true,
           preserveRead: true,
+          preserveExtra: true,
+          preserveCorrectedPublishedAt: true,
+        })
+        await applyFeedPublishedAtFallbackAfterUpsert({
+          feed: { url: refreshedFeed.url, siteUrl: refreshedFeed.siteUrl },
+          entries: entriesToSave.map((entry) => ({
+            id: entry.id,
+            url: entry.url ?? null,
+            rssPublishedAt: rawRssPublishedAtById.get(entry.id) ?? 0,
+          })),
+          existingById,
+          promotedExtraPatches,
+          refreshStartedAt,
         })
         const newEntryIds = entriesToSave
           .filter((entry) => !existingReuseIndex.readById.has(entry.id))

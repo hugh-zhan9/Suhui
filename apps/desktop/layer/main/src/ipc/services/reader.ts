@@ -8,6 +8,8 @@ import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts"
 import path from "pathe"
 import type { ModelResult } from "vscode-languagedetection"
 
+import { entryApplicationService } from "~/application/entry/service"
+
 import { detectCodeStringLanguage } from "../../modules/language-detection"
 import { readArticleWithDiagnostics } from "./reader-readability"
 
@@ -40,8 +42,32 @@ export class ReaderService extends IpcService {
       return null
     }
     const result = await readArticleWithDiagnostics(url, input.entryId)
+    if (!result) {
+      return null
+    }
 
-    return result
+    let correctedPublishedAt: number | undefined
+    if (input.entryId && ("pagePublishedAt" in result || "pageModifiedAt" in result)) {
+      try {
+        const applied = await entryApplicationService.applyPageDateFallback(
+          input.entryId,
+          {
+            publishedAt: result.pagePublishedAt ?? null,
+            modifiedAt: result.pageModifiedAt ?? null,
+            precision: result.pagePublishedPrecision ?? null,
+            modifiedPrecision: result.pageModifiedPrecision ?? null,
+          },
+          url,
+        )
+        if (applied.corrected && applied.publishedAt !== undefined) {
+          correctedPublishedAt = applied.publishedAt
+        }
+      } catch {
+        // Page date fallback must never block or fail reading mode extraction.
+      }
+    }
+
+    return correctedPublishedAt !== undefined ? { ...result, correctedPublishedAt } : result
   }
 
   @IpcMethod()

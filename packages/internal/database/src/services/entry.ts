@@ -1,4 +1,4 @@
-import { and, asc, between, count, eq, exists, gt, inArray, isNull, lt, or } from "drizzle-orm"
+import { and, asc, between, count, eq, exists, gt, inArray, isNull, lt, or, sql } from "drizzle-orm"
 
 import { db } from "../db"
 import { entriesTable, feedsTable, subscriptionsTable } from "../schemas"
@@ -94,6 +94,20 @@ const activeSearchEntry = () =>
     ),
   )
 
+const CORRECTED_PUBLISHED_AT_GUARD_TOLERANCE_MS = 6 * 60 * 60 * 1000
+
+const buildPreserveCorrectedPublishedAtExpr = () => {
+  // On Postgres, sanitizeEntryJsonFields stringifies JSON columns before Drizzle
+  // binds jsonb, so extra may be stored either as a jsonb object or as a jsonb
+  // string scalar containing JSON. Handle both shapes cleanly without migration.
+  const isCorrected =
+    getRuntimeDbType() === "sqlite"
+      ? sql`json_valid(${entriesTable.extra}) = 1 AND json_extract(${entriesTable.extra}, '$.pageDate.corrected') = 1`
+      : sql`CASE WHEN jsonb_typeof(${entriesTable.extra}) = 'object' THEN (${entriesTable.extra}->'pageDate'->>'corrected') = 'true' WHEN jsonb_typeof(${entriesTable.extra}) = 'string' AND (${entriesTable.extra} #>> '{}') LIKE '{%' THEN ((${entriesTable.extra} #>> '{}')::jsonb->'pageDate'->>'corrected') = 'true' ELSE false END`
+
+  return sql`CASE WHEN ${entriesTable.publishedAt} > 0 AND ${isCorrected} AND (excluded.published_at <= 0 OR excluded.published_at > ${entriesTable.publishedAt} + ${CORRECTED_PUBLISHED_AT_GUARD_TOLERANCE_MS}) THEN ${entriesTable.publishedAt} ELSE excluded.published_at END`
+}
+
 class EntryServiceStatic implements Resetable {
   async purgeAllForMaintenance() {
     await db.delete(entriesTable).execute()
@@ -105,19 +119,29 @@ class EntryServiceStatic implements Resetable {
 
   async upsertMany(
     entries: EntrySchema[],
-    options?: { preserveReadability?: boolean; preserveRead?: boolean },
+    options?: {
+      preserveReadability?: boolean
+      preserveRead?: boolean
+      preserveExtra?: boolean
+      preserveCorrectedPublishedAt?: boolean
+    },
   ) {
     if (entries.length === 0) return
     // Preserve local updates made after the feed refresh started.
     const excluded: (keyof EntrySchema)[] = ["id"]
     if (options?.preserveReadability) excluded.push("readabilityContent", "readabilityUpdatedAt")
     if (options?.preserveRead) excluded.push("read")
+    if (options?.preserveExtra) excluded.push("extra")
+    const conflictSet = conflictUpdateAllExcept(entriesTable, excluded) as Record<string, unknown>
+    if (options?.preserveCorrectedPublishedAt) {
+      conflictSet.publishedAt = buildPreserveCorrectedPublishedAtExpr()
+    }
     await db
       .insert(entriesTable)
       .values(entries.map((entry) => sanitizeEntryJsonFields(entry)))
       .onConflictDoUpdate({
         target: [entriesTable.id],
-        set: conflictUpdateAllExcept(entriesTable, excluded),
+        set: conflictSet as any,
       })
   }
 

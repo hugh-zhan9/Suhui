@@ -45,7 +45,13 @@ vi.mock("~/manager/local-feed-refresh-events", () => ({
 vi.mock("~/application/local-reading/pipeline", () => ({
   localReadingPipeline: { processNewEntries: async () => {} },
 }))
-vi.mock("@suhui/readability", () => ({ readability: vi.fn() }))
+vi.mock("@suhui/readability", async () => {
+  const actual = await vi.importActual<typeof import("@suhui/readability")>("@suhui/readability")
+  return {
+    ...actual,
+    readability: vi.fn(),
+  }
+})
 
 const raw = new DatabaseSync(":memory:")
 database.db = drizzle(
@@ -149,6 +155,153 @@ describe.each(["manual", "background"] as const)("%s refresh preserves local sta
       }),
     ).resolves.toMatchObject({ status: "active" })
   })
+
+  it("preserves page-corrected publishedAt and extra across refreshes and concurrent readability races, while still fixing publishedAt=0", async () => {
+    const published = Date.parse("2020-01-19T12:17:21.000Z")
+    const modified = Date.parse("2026-12-17T09:18:34.000Z")
+    const bumpedModified = Date.parse("2026-12-20T12:00:00.000Z")
+    const validLynanDate = Date.parse("2026-07-15T00:00:00.000Z")
+
+    raw.exec(
+      "UPDATE feeds SET url = 'https://blog.yihong0618.me/rss.xml', site_url = 'https://blog.yihong0618.me/' WHERE id = 'f1'",
+    )
+    await EntryService.upsertMany([
+      {
+        id: "e-already-corrected",
+        feedId: "f1",
+        guid: "https://blog.yihong0618.me/posts/issue-102/",
+        url: "https://blog.yihong0618.me/posts/issue-102/",
+        title: "vscode-gcores开发笔记1",
+        content: "summary",
+        publishedAt: modified,
+        insertedAt: 1,
+        read: false,
+        extra: { title_keyword: "gcores" },
+      },
+      {
+        id: "e-race",
+        feedId: "f1",
+        guid: "https://blog.yihong0618.me/posts/issue-111/",
+        url: "https://blog.yihong0618.me/posts/issue-111/",
+        title: "vscode-gcores 开发笔记 2",
+        content: "summary",
+        publishedAt: modified,
+        insertedAt: 1,
+        read: false,
+        extra: null,
+      },
+      {
+        id: "e-zero",
+        feedId: "f1",
+        guid: "https://blog.yihong0618.me/posts/issue-zero/",
+        url: "https://blog.yihong0618.me/posts/issue-zero/",
+        title: "zero-date entry",
+        content: "summary",
+        publishedAt: 0,
+        insertedAt: 1,
+        read: false,
+        extra: null,
+      },
+    ] as any)
+
+    const applied = await entryApplicationService.applyPageDateFallback(
+      "e-already-corrected",
+      {
+        publishedAt: published,
+        modifiedAt: modified,
+        precision: "timestamp",
+        modifiedPrecision: "timestamp",
+      },
+      "https://blog.yihong0618.me/posts/issue-102/",
+    )
+    expect(applied).toEqual({ corrected: true, publishedAt: published })
+
+    const preview = {
+      feed: {
+        title: "yihong0618's Blog",
+        url: "https://blog.yihong0618.me/rss.xml",
+        siteUrl: "https://blog.yihong0618.me/",
+      },
+      entries: [
+        {
+          id: "fresh-1",
+          feedId: "f1",
+          guid: "https://blog.yihong0618.me/posts/issue-102/",
+          url: "https://blog.yihong0618.me/posts/issue-102/",
+          title: "vscode-gcores开发笔记1",
+          content: "summary",
+          publishedAt: bumpedModified,
+          insertedAt: 2,
+          read: false,
+          extra: null,
+        },
+        {
+          id: "fresh-2",
+          feedId: "f1",
+          guid: "https://blog.yihong0618.me/posts/issue-111/",
+          url: "https://blog.yihong0618.me/posts/issue-111/",
+          title: "vscode-gcores 开发笔记 2",
+          content: "summary",
+          publishedAt: bumpedModified,
+          insertedAt: 2,
+          read: false,
+          extra: null,
+        },
+        {
+          id: "fresh-3",
+          feedId: "f1",
+          guid: "https://blog.yihong0618.me/posts/issue-zero/",
+          url: "https://blog.yihong0618.me/posts/issue-zero/",
+          title: "zero-date entry",
+          content: "summary",
+          publishedAt: validLynanDate,
+          insertedAt: 2,
+          read: false,
+          extra: null,
+        },
+      ],
+    }
+
+    const upsertMany = EntryService.upsertMany.bind(EntryService)
+    vi.spyOn(EntryService, "upsertMany").mockImplementationOnce(async (entries, options) => {
+      await entryApplicationService.applyPageDateFallback(
+        "e-race",
+        {
+          publishedAt: published,
+          modifiedAt: modified,
+          precision: "timestamp",
+          modifiedPrecision: "timestamp",
+        },
+        "https://blog.yihong0618.me/posts/issue-111/",
+      )
+      await upsertMany(entries, options)
+    })
+
+    if (mode === "manual") {
+      const service = new DbService()
+      vi.spyOn(service as any, "buildPreviewData").mockResolvedValue(preview)
+      await service.refreshFeed({} as any, "f1")
+    } else {
+      vi.spyOn(FeedRefreshService, "buildPreviewData").mockResolvedValue(preview as any)
+      await FeedRefreshService.refreshFeed("f1")
+    }
+
+    const after = await EntryService.getEntryMany(["e-already-corrected", "e-race", "e-zero"])
+    const row1 = after.find((entry) => entry.id === "e-already-corrected")
+    const row2 = after.find((entry) => entry.id === "e-race")
+    const row3 = after.find((entry) => entry.id === "e-zero")
+
+    expect(row1?.publishedAt).toBe(published)
+    expect(row1?.extra).toMatchObject({
+      title_keyword: "gcores",
+      pageDate: { corrected: true, publishedAt: published },
+    })
+    expect(row2?.publishedAt).toBe(published)
+    expect(row2?.extra).toMatchObject({
+      pageDate: { corrected: true, publishedAt: published },
+    })
+    expect(row3?.publishedAt).toBe(validLynanDate)
+  })
 })
 
 it("stores extracted text with a timestamp and reuses it on the next read", async () => {
@@ -167,6 +320,65 @@ it("stores extracted text with a timestamp and reuses it on the next read", asyn
   ])
   await expect(entryApplicationService.ensureReadabilityContent("e1")).resolves.toBe(content)
   expect(readability).toHaveBeenCalledExactlyOnceWith("https://example.com/1")
+})
+
+it("corrects publishedAt and preserves existing extra inside ensureReadabilityContent, and ignores mismatched URLs", async () => {
+  const published = Date.parse("2020-01-19T12:17:21.000Z")
+  const modified = Date.parse("2026-12-17T09:18:34.000Z")
+  raw.exec(
+    "UPDATE feeds SET url = 'https://blog.yihong0618.me/rss.xml', site_url = 'https://blog.yihong0618.me/' WHERE id = 'f1'",
+  )
+  await EntryService.upsertMany([
+    {
+      id: "e-readability-date",
+      feedId: "f1",
+      guid: "g-date",
+      url: "https://blog.yihong0618.me/posts/issue-102/",
+      title: "vscode-gcores开发笔记1",
+      publishedAt: modified,
+      insertedAt: 1,
+      extra: { title_keyword: "keep-me" },
+    },
+  ] as any)
+
+  const content = "<p>Extracted article</p>"
+  vi.mocked(readability).mockResolvedValueOnce({
+    content,
+    pagePublishedAt: published,
+    pagePublishedPrecision: "timestamp",
+    pageModifiedAt: modified,
+    pageModifiedPrecision: "timestamp",
+  } as Awaited<ReturnType<typeof readability>>)
+
+  await expect(
+    entryApplicationService.ensureReadabilityContent("e-readability-date"),
+  ).resolves.toBe(content)
+  const [saved] = await EntryService.getEntryMany(["e-readability-date"])
+  expect(saved?.publishedAt).toBe(published)
+  expect(saved?.readabilityContent).toBe(content)
+  expect(saved?.extra).toMatchObject({
+    title_keyword: "keep-me",
+    pageDate: {
+      source: "readability",
+      corrected: true,
+      reason: "rss-matches-modified-time",
+      publishedAt: published,
+      modifiedAt: modified,
+    },
+  })
+
+  const mismatched = await entryApplicationService.applyPageDateFallback(
+    "e-readability-date",
+    {
+      publishedAt: Date.parse("2015-01-01T00:00:00.000Z"),
+      modifiedAt: null,
+      precision: "timestamp",
+    },
+    "https://blog.yihong0618.me/posts/different-post/",
+  )
+  expect(mismatched).toEqual({ corrected: false })
+  const [stillSame] = await EntryService.getEntryMany(["e-readability-date"])
+  expect(stillSame?.publishedAt).toBe(published)
 })
 
 it("refreshes at most eight feeds at once and reports failures per feed", async () => {

@@ -71,6 +71,22 @@ export type AttachmentsModel = {
   title?: string
 }
 
+export type EntryPageDateCorrectionReason =
+  | "missing-rss-date"
+  | "rss-matches-modified-time"
+  | "page-published-much-earlier"
+
+export type EntryPageDateMeta = {
+  publishedAt: number | null
+  modifiedAt: number | null
+  precision?: "timestamp" | "date"
+  modifiedPrecision?: "timestamp" | "date"
+  source: "readability" | "probe"
+  checkedAt: number
+  corrected?: boolean
+  reason?: EntryPageDateCorrectionReason
+}
+
 export type ExtraModel = {
   links?: {
     url: string
@@ -78,6 +94,7 @@ export type ExtraModel = {
     content_html?: string
   }[]
   title_keyword?: string
+  pageDate?: EntryPageDateMeta
 }
 
 // export { ImageColorsResult } from "react-native-image-colors"

@@ -5,7 +5,7 @@ import { useIsEntryStarred } from "@suhui/store/collection/hooks"
 import { isOnboardingEntryUrl } from "@suhui/store/constants/onboarding"
 import { getEntry } from "@suhui/store/entry/getter"
 import { useEntry } from "@suhui/store/entry/hooks"
-import { entrySyncServices } from "@suhui/store/entry/store"
+import { entryActions, entrySyncServices } from "@suhui/store/entry/store"
 import type { EntryModel } from "@suhui/store/entry/types"
 import { useFeedById } from "@suhui/store/feed/hooks"
 import { useIsInbox } from "@suhui/store/inbox/hooks"
@@ -75,6 +75,9 @@ export const toggleEntryReadability = async ({
       await entrySyncServices.fetchEntryReadabilityContent(id, async () => {
         const res = await ipcServices?.reader.readability({ url, entryId: id })
         if (!res?.content?.trim()) throw new Error("Readability returned no content")
+        if (typeof res.correctedPublishedAt === "number" && res.correctedPublishedAt > 0) {
+          entryActions.updateEntryPublishedAtInSession(id, res.correctedPublishedAt)
+        }
         return res.content
       })
 

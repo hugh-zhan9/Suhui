@@ -444,6 +444,15 @@ class EntryActions implements Resetable {
     })
   }
 
+  updateEntryPublishedAtInSession(entryId: EntryId, publishedAt: number) {
+    if (!Number.isFinite(publishedAt) || publishedAt <= 0) return
+    immerSet((draft) => {
+      const entry = draft.data[entryId]
+      if (!entry) return
+      entry.publishedAt = publishedAt
+    })
+  }
+
   async updateEntryContent({
     entryId,
     content,

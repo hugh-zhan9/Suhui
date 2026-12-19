@@ -17,6 +17,7 @@ import { FeedRefreshService } from "~/manager/feed-refresh"
 import { syncLogger } from "~/manager/sync-logger"
 
 import { runFeedOperation } from "../feed/operation"
+import { applyFeedPublishedAtFallbackAfterUpsert } from "../feed/published-at-fallback"
 import { localReadingPipeline } from "../local-reading/pipeline"
 
 type CreateSubscriptionPayload = {
@@ -101,6 +102,7 @@ export class SubscriptionApplicationService {
   }
 
   private async createSubscriptionUnlocked(payload: CreateSubscriptionPayload, feedUrl: string) {
+    const createStartedAt = Date.now()
     const db = DBManager.getDB()
     const existingFeeds = await db.query.feedsTable.findMany({
       where: (feeds) => isNull(feeds.deletedAt),
@@ -194,12 +196,33 @@ export class SubscriptionApplicationService {
       readabilityUpdatedAt: toTimestampMs(entry.readabilityUpdatedAt),
     }))
     await EntryService.upsertMany(entries as any)
+    const fallback = await applyFeedPublishedAtFallbackAfterUpsert({
+      feed: { url: feed.url, siteUrl: feed.siteUrl },
+      entries: entries.map((entry) => ({
+        id: entry.id,
+        url: entry.url ?? null,
+        rssPublishedAt: entry.publishedAt,
+      })),
+      existingById: new Map(),
+      refreshStartedAt: createStartedAt,
+      maxBudgetMs: 4_000,
+    })
     await localReadingPipeline.processNewEntries(entries.map((entry) => entry.id))
+
+    const responseEntries =
+      fallback.correctedById.size > 0
+        ? preview.entries.map((entry) => {
+            const correctedPublishedAt = fallback.correctedById.get(entry.id)
+            return correctedPublishedAt !== undefined
+              ? { ...entry, publishedAt: correctedPublishedAt }
+              : entry
+          })
+        : preview.entries
 
     return {
       feed: { ...feed, type: "feed" as const },
       subscription,
-      entries: preview.entries,
+      entries: responseEntries,
     }
   }
 

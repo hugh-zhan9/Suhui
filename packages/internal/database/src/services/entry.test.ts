@@ -1,8 +1,18 @@
+import { PgDialect } from "drizzle-orm/pg-core"
+import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
+const capturedSet = vi.hoisted(() => ({ current: undefined as any }))
 vi.mock("../db", () => ({
   db: {
     delete: vi.fn(),
+    insert: vi.fn(() => ({
+      values: vi.fn(() => ({
+        onConflictDoUpdate: vi.fn((config: any) => {
+          capturedSet.current = config.set
+        }),
+      })),
+    })),
   },
 }))
 
@@ -91,5 +101,36 @@ describe("sanitizeEntryJsonFields 的方言差异", () => {
     setRuntimeDbType("postgres")
 
     expect(sanitizeEntryJsonFields({ id: "e", categories: ["a"] as any }).categories).toBe('["a"]')
+  })
+
+  it("upsertMany emits dialect-appropriate atomic publishedAt guard and excludes extra when requested", async () => {
+    const sampleEntry = {
+      id: "e1",
+      guid: "g1",
+      insertedAt: 1,
+      publishedAt: 2,
+      extra: null,
+    } as any
+
+    setRuntimeDbType("sqlite")
+    await EntryService.upsertMany([sampleEntry], {
+      preserveExtra: true,
+      preserveCorrectedPublishedAt: true,
+    })
+    expect(capturedSet.current).not.toHaveProperty("extra")
+    const sqliteSql = new SQLiteSyncDialect().sqlToQuery(capturedSet.current.publishedAt).sql
+    expect(sqliteSql).toContain("json_valid(")
+    expect(sqliteSql).toContain("$.pageDate.corrected")
+
+    setRuntimeDbType("postgres")
+    await EntryService.upsertMany([sampleEntry], {
+      preserveExtra: true,
+      preserveCorrectedPublishedAt: true,
+    })
+    expect(capturedSet.current).not.toHaveProperty("extra")
+    const pgSql = new PgDialect().sqlToQuery(capturedSet.current.publishedAt).sql
+    expect(pgSql).toContain("jsonb_typeof(")
+    expect(pgSql).toContain("#>> '{}'")
+    expect(pgSql).toContain("->'pageDate'->>'corrected') = 'true'")
   })
 })

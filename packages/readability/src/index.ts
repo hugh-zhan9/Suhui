@@ -3,6 +3,20 @@ import chardet from "chardet"
 import DOMPurify from "dompurify"
 import { parseHTML } from "linkedom/worker"
 
+import type { ArticleDatePrecision, ExtractedArticleDates } from "./article-dates"
+import { extractArticleDatesFromDocument } from "./article-dates"
+
+export type {
+  ArticleDatePrecision,
+  ExtractedArticleDate,
+  ExtractedArticleDates,
+} from "./article-dates"
+export {
+  extractArticleDates,
+  extractArticleDatesFromDocument,
+  parseStructuredArticleDate,
+} from "./article-dates"
+
 const isDev = process.env.NODE_ENV === "development"
 
 const userAgents =
@@ -25,8 +39,15 @@ const VIDEO_EMBED_SRC =
 // The xss attack in electron may lead to more serious outcomes than browser environment.
 // It may allows remotely execute malicious scripts in main process.
 // Before the sanitizing, the DOMPurify requires a `window` environment provided by linkedom.
-function sanitizeHTMLString(dirtyDocumentString: string) {
+function sanitizeHTMLAndExtractDates(dirtyDocumentString: string): {
+  sanitizedDocumentString: string
+  dates: ExtractedArticleDates
+} {
   const parser = parseHTML(dirtyDocumentString)
+  // Extract structured publish/modified dates from raw metadata before DOMPurify
+  // strips <head>, <meta>, and JSON-LD scripts. Article HTML content still comes
+  // exclusively from the sanitized document below.
+  const dates = extractArticleDatesFromDocument(parser.document)
   const purify = DOMPurify(parser.window)
   purify.addHook("uponSanitizeElement", (node, data) => {
     if (data.tagName !== "iframe") return
@@ -40,7 +61,7 @@ function sanitizeHTMLString(dirtyDocumentString: string) {
     ADD_ATTR: ["allow", "allowfullscreen", "frameborder", "scrolling", "referrerpolicy", "loading"],
   })
   purify.removeHook("uponSanitizeElement")
-  return sanitizedDocumentString
+  return { sanitizedDocumentString, dates }
 }
 
 /**
@@ -108,7 +129,7 @@ export async function readability(
 
 /** Extract without making another network request; callers own URL and response validation. */
 export function readabilityFromHtml(baseUrl: string, dirtyDocumentString: string) {
-  const sanitizedDocumentString = sanitizeHTMLString(dirtyDocumentString)
+  const { sanitizedDocumentString, dates } = sanitizeHTMLAndExtractDates(dirtyDocumentString)
 
   // FIXME: linkedom does not handle relative addresses in strings. Refer to
   // @see https://github.com/WebReflection/linkedom/issues/153
@@ -135,7 +156,16 @@ export function readabilityFromHtml(baseUrl: string, dirtyDocumentString: string
     // ran and only the hosts above survive it.
     allowedVideoRegex: ALLOWED_VIDEO_HOST,
   })
-  return reader.parse()
+  const parsed = reader.parse()
+  if (!parsed) return null
+  return {
+    ...parsed,
+    publishedTime: parsed.publishedTime || dates.published?.raw || null,
+    pagePublishedAt: dates.published?.timestamp ?? null,
+    pagePublishedPrecision: (dates.published?.precision ?? null) as ArticleDatePrecision | null,
+    pageModifiedAt: dates.modified?.timestamp ?? null,
+    pageModifiedPrecision: (dates.modified?.precision ?? null) as ArticleDatePrecision | null,
+  }
 }
 
 const replaceRelativeAddress = (baseUrl: string, url: string) => {

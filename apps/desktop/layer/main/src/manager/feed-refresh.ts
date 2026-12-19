@@ -1,9 +1,15 @@
+import type { ExtraModel } from "@suhui/database/schemas/types"
 import { EntryService } from "@suhui/database/services/entry"
 import { FeedService } from "@suhui/database/services/feed"
 import { getActiveVisibilityState } from "@suhui/database/services/internal/active-visibility"
 import { and, eq, inArray, isNull } from "drizzle-orm"
 
 import { runFeedOperation } from "~/application/feed/operation"
+import {
+  applyFeedPublishedAtFallbackAfterUpsert,
+  isSameSiteArticleUrl,
+  resolveRefreshEntryPublishedAt,
+} from "~/application/feed/published-at-fallback"
 import { localReadingPipeline } from "~/application/local-reading/pipeline"
 import { store } from "~/lib/store"
 import { DBManager } from "~/manager/db"
@@ -201,6 +207,7 @@ export class FeedRefreshService {
   }
 
   private static async refreshFeedUnlocked(feedId: string) {
+    const refreshStartedAt = Date.now()
     const db = DBManager.getDB()
     const existingFeed = await db.query.feedsTable.findFirst({
       where: (feeds) => and(eq(feeds.id, feedId), isNull(feeds.deletedAt)),
@@ -230,18 +237,41 @@ export class FeedRefreshService {
             publishedAt: true,
             insertedAt: true,
             read: true,
+            extra: true,
           },
         })
         const existingReuseIndex = buildExistingEntryReuseIndex(existingEntries as any)
+        const existingById = new Map(existingEntries.map((entry) => [entry.id, entry]))
+        const rawRssPublishedAtById = new Map<string, number>()
+        const promotedExtraPatches: Array<{ id: string; extra: ExtraModel }> = []
 
         const entriesToSave = entries.map((entry) => {
           const existingEntryId = resolveExistingEntryIdForRefresh(existingReuseIndex, entry as any)
+          const resolvedId = existingEntryId || entry.id
+          const existing = existingEntryId ? existingById.get(existingEntryId) : undefined
+          // Missing publishedAt must stay "unknown" instead of being rewritten as fetch time.
+          const incomingRssPublishedAt = toTimestampMs(entry.publishedAt) ?? 0
+          rawRssPublishedAtById.set(resolvedId, incomingRssPublishedAt)
+
+          const { publishedAt, promotedCorrectionExtra } = resolveRefreshEntryPublishedAt({
+            existingPublishedAt: existing?.publishedAt,
+            existingExtra: existing?.extra ?? null,
+            incomingRssPublishedAt,
+            sameSite: isSameSiteArticleUrl({
+              articleUrl: entry.url,
+              feedSiteUrl: refreshedFeed.siteUrl,
+              feedUrl: refreshedFeed.url,
+            }),
+          })
+          if (promotedCorrectionExtra) {
+            promotedExtraPatches.push({ id: resolvedId, extra: promotedCorrectionExtra })
+          }
+
           return {
             ...entry,
-            id: existingEntryId || entry.id,
+            id: resolvedId,
             read: existingReuseIndex.readById.get(existingEntryId || "") ?? entry.read,
-            // Missing publishedAt must stay "unknown" instead of being rewritten as fetch time.
-            publishedAt: toTimestampMs(entry.publishedAt) ?? 0,
+            publishedAt,
             insertedAt: toTimestampMs(entry.insertedAt) ?? Date.now(),
             readabilityUpdatedAt: toTimestampMs(entry.readabilityUpdatedAt),
           }
@@ -249,6 +279,19 @@ export class FeedRefreshService {
         await EntryService.upsertMany(entriesToSave as any, {
           preserveReadability: true,
           preserveRead: true,
+          preserveExtra: true,
+          preserveCorrectedPublishedAt: true,
+        })
+        await applyFeedPublishedAtFallbackAfterUpsert({
+          feed: { url: refreshedFeed.url, siteUrl: refreshedFeed.siteUrl },
+          entries: entriesToSave.map((entry) => ({
+            id: entry.id,
+            url: entry.url ?? null,
+            rssPublishedAt: rawRssPublishedAtById.get(entry.id) ?? 0,
+          })),
+          existingById,
+          promotedExtraPatches,
+          refreshStartedAt,
         })
         const newEntryIds = entriesToSave
           .filter((entry) => !existingReuseIndex.readById.has(entry.id))
