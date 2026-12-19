@@ -8,7 +8,9 @@ import {
   translationsTable,
 } from "@suhui/database/schemas/index"
 import { getActiveVisibilityState } from "@suhui/database/services/internal/active-visibility"
+import { VocabService } from "@suhui/database/services/vocab"
 import type { SupportedActionLanguage } from "@suhui/shared"
+import type { VocabContext, VocabItem } from "@suhui/shared/vocab"
 import { and, asc, desc, eq, gte, inArray, isNull, sql } from "drizzle-orm"
 
 import { DBManager } from "~/manager/db"
@@ -86,6 +88,8 @@ export type RemoteSyncDelta = {
       deletedAt: number | null
     }>
   }
+  vocabItems: VocabItem[]
+  vocabContexts: VocabContext[]
 }
 
 export type RemoteReadState = {
@@ -184,91 +188,101 @@ export class RemoteSyncApplicationService {
           ? sql`(${entriesTable.insertedAt}, ${entriesTable.id}) > (${cursor.insertedAt}, ${cursor.id})`
           : sql`(${entriesTable.publishedAt}, ${entriesTable.insertedAt}, ${entriesTable.id}) < (${cursor.publishedAt}, ${cursor.insertedAt}, ${cursor.id})`)
 
-      const [subscriptions, feeds, unread, collections, readingQueue, rows, notes, highlights] =
-        await Promise.all([
-          subscriptionApplicationService.listSubscriptions(),
-          visibility.activeFeedIds.size === 0
-            ? Promise.resolve([])
-            : db
-                .select({
-                  id: feedsTable.id,
-                  title: feedsTable.title,
-                  url: feedsTable.url,
-                  siteUrl: feedsTable.siteUrl,
-                  image: feedsTable.image,
-                  description: feedsTable.description,
-                  errorAt: feedsTable.errorAt,
-                  errorMessage: feedsTable.errorMessage,
-                })
-                .from(feedsTable)
-                .where(
-                  and(
-                    inArray(feedsTable.id, [...visibility.activeFeedIds]),
-                    isNull(feedsTable.deletedAt),
-                  ),
+      const [
+        subscriptions,
+        feeds,
+        unread,
+        collections,
+        readingQueue,
+        rows,
+        notes,
+        highlights,
+        vocabDelta,
+      ] = await Promise.all([
+        subscriptionApplicationService.listSubscriptions(),
+        visibility.activeFeedIds.size === 0
+          ? Promise.resolve([])
+          : db
+              .select({
+                id: feedsTable.id,
+                title: feedsTable.title,
+                url: feedsTable.url,
+                siteUrl: feedsTable.siteUrl,
+                image: feedsTable.image,
+                description: feedsTable.description,
+                errorAt: feedsTable.errorAt,
+                errorMessage: feedsTable.errorMessage,
+              })
+              .from(feedsTable)
+              .where(
+                and(
+                  inArray(feedsTable.id, [...visibility.activeFeedIds]),
+                  isNull(feedsTable.deletedAt),
                 ),
-          unreadApplicationService.listUnreadCounts(),
-          db
-            .select({
-              entryId: collectionsTable.entryId,
-              feedId: collectionsTable.feedId,
-              view: collectionsTable.view,
-              createdAt: collectionsTable.createdAt,
-            })
-            .from(collectionsTable)
-            .where(isNull(collectionsTable.deletedAt)),
-          db.select().from(readingQueueTable).orderBy(desc(readingQueueTable.updatedAt)),
-          db
-            .select({
-              id: entriesTable.id,
-              feedId: entriesTable.feedId,
-              title: entriesTable.title,
-              url: entriesTable.url,
-              description: entriesTable.description,
-              author: entriesTable.author,
-              publishedAt: entriesTable.publishedAt,
-              insertedAt: entriesTable.insertedAt,
-              read: entriesTable.read,
-              hasReadability:
-                sql`CASE WHEN ${entriesTable.readabilityUpdatedAt} IS NOT NULL OR ${entriesTable.readabilityContent} <> '' THEN 1 ELSE 0 END`.mapWith(
-                  Boolean,
-                ),
-              readabilityUpdatedAt: entriesTable.readabilityUpdatedAt,
-              media: entriesTable.media,
-              attachments: entriesTable.attachments,
-            })
-            .from(entriesTable)
-            .leftJoin(feedsTable, eq(feedsTable.id, entriesTable.feedId))
-            .where(
-              and(
-                isNull(entriesTable.deletedAt),
-                isNull(feedsTable.deletedAt),
-                createEntryVisibilityWhere(entriesTable, visibility),
-                coldSync ? undefined : gte(entriesTable.insertedAt, since),
-                cursorWhere ?? undefined,
               ),
-            )
-            .orderBy(
-              ...(coldSync
-                ? [
-                    desc(entriesTable.publishedAt),
-                    desc(entriesTable.insertedAt),
-                    desc(entriesTable.id),
-                  ]
-                : [asc(entriesTable.insertedAt), asc(entriesTable.id)]),
-            )
-            .limit(entryLimit + 1),
-          db
-            .select()
-            .from(entryNotesTable)
-            .where(gte(entryNotesTable.updatedAt, since))
-            .orderBy(asc(entryNotesTable.updatedAt)),
-          db
-            .select()
-            .from(entryHighlightsTable)
-            .where(gte(entryHighlightsTable.updatedAt, since))
-            .orderBy(asc(entryHighlightsTable.updatedAt)),
-        ])
+        unreadApplicationService.listUnreadCounts(),
+        db
+          .select({
+            entryId: collectionsTable.entryId,
+            feedId: collectionsTable.feedId,
+            view: collectionsTable.view,
+            createdAt: collectionsTable.createdAt,
+          })
+          .from(collectionsTable)
+          .where(isNull(collectionsTable.deletedAt)),
+        db.select().from(readingQueueTable).orderBy(desc(readingQueueTable.updatedAt)),
+        db
+          .select({
+            id: entriesTable.id,
+            feedId: entriesTable.feedId,
+            title: entriesTable.title,
+            url: entriesTable.url,
+            description: entriesTable.description,
+            author: entriesTable.author,
+            publishedAt: entriesTable.publishedAt,
+            insertedAt: entriesTable.insertedAt,
+            read: entriesTable.read,
+            hasReadability:
+              sql`CASE WHEN ${entriesTable.readabilityUpdatedAt} IS NOT NULL OR ${entriesTable.readabilityContent} <> '' THEN 1 ELSE 0 END`.mapWith(
+                Boolean,
+              ),
+            readabilityUpdatedAt: entriesTable.readabilityUpdatedAt,
+            media: entriesTable.media,
+            attachments: entriesTable.attachments,
+          })
+          .from(entriesTable)
+          .leftJoin(feedsTable, eq(feedsTable.id, entriesTable.feedId))
+          .where(
+            and(
+              isNull(entriesTable.deletedAt),
+              isNull(feedsTable.deletedAt),
+              createEntryVisibilityWhere(entriesTable, visibility),
+              coldSync ? undefined : gte(entriesTable.insertedAt, since),
+              cursorWhere ?? undefined,
+            ),
+          )
+          .orderBy(
+            ...(coldSync
+              ? [
+                  desc(entriesTable.publishedAt),
+                  desc(entriesTable.insertedAt),
+                  desc(entriesTable.id),
+                ]
+              : [asc(entriesTable.insertedAt), asc(entriesTable.id)]),
+          )
+          .limit(entryLimit + 1),
+        db
+          .select()
+          .from(entryNotesTable)
+          .where(gte(entryNotesTable.updatedAt, since))
+          .orderBy(asc(entryNotesTable.updatedAt)),
+        db
+          .select()
+          .from(entryHighlightsTable)
+          .where(gte(entryHighlightsTable.updatedAt, since))
+          .orderBy(asc(entryHighlightsTable.updatedAt)),
+        VocabService.getDeltaSince(since),
+      ])
 
       const entries = rows
         .slice(0, entryLimit)
@@ -292,6 +306,8 @@ export class RemoteSyncApplicationService {
         hasMoreEntries,
         nextEntryCursor,
         annotations: { notes, highlights },
+        vocabItems: vocabDelta.items,
+        vocabContexts: vocabDelta.contexts,
       }
     })
   }

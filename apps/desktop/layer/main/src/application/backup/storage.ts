@@ -52,6 +52,8 @@ export const backupTables: TableDefinition[] = [
   { entity: "entry_notes", table: "entry_notes", keyColumns: ["id"] },
   { entity: "entry_highlights", table: "entry_highlights", keyColumns: ["id"] },
   { entity: "reading_queue", table: "reading_queue", keyColumns: ["entry_id"] },
+  { entity: "vocab_items", table: "vocab_items", keyColumns: ["id"] },
+  { entity: "vocab_contexts", table: "vocab_contexts", keyColumns: ["id"] },
 ]
 
 export const definitionsByEntity = new Map<BackupEntity, TableDefinition>(
@@ -159,6 +161,7 @@ export class PostgresBackupStorage implements BackupStorage {
 
 class PostgresRestoreTransaction implements BackupRestoreTransaction {
   private finished = false
+  private readonly remappedVocabIds = new Map<string, string>()
 
   constructor(
     private readonly client: PoolClient,
@@ -189,6 +192,14 @@ class PostgresRestoreTransaction implements BackupRestoreTransaction {
     ) {
       throw new Error(`Inconsistent columns for ${definition.entity}`)
     }
+    const effectiveRecords =
+      this.mode === "merge" && definition.entity === "vocab_items"
+        ? await this.resolveVocabItemMergeConflicts(records)
+        : this.mode === "merge" &&
+            definition.entity === "vocab_contexts" &&
+            this.remappedVocabIds.size > 0
+          ? this.remapVocabContextRecords(records)
+          : records
     const nonKeyColumns = columns.filter((column) => !definition.keyColumns.includes(column))
     const quotedColumns = columns.map(quoteIdentifier).join(", ")
     const conflictColumns = definition.keyColumns.map(quoteIdentifier).join(", ")
@@ -215,8 +226,72 @@ class PostgresRestoreTransaction implements BackupRestoreTransaction {
       : "DO NOTHING"
     await this.client.query(
       `INSERT INTO ${quoteIdentifier(definition.table)} (${quotedColumns}) SELECT ${quotedColumns} FROM json_populate_recordset(NULL::${quoteIdentifier(definition.table)}, $1::json) ON CONFLICT (${conflictColumns}) ${conflictAction}`,
-      [JSON.stringify(records.map((record) => record.value))],
+      [JSON.stringify(effectiveRecords.map((record) => record.value))],
     )
+  }
+
+  private async resolveVocabItemMergeConflicts(records: BackupRecord[]): Promise<BackupRecord[]> {
+    const candidates = records
+      .filter(
+        (record) =>
+          typeof record.value.id === "string" &&
+          typeof record.value.lang === "string" &&
+          typeof record.value.lemma === "string",
+      )
+      .map((record) => ({
+        id: record.value.id as string,
+        lang: record.value.lang as string,
+        lemma: record.value.lemma as string,
+      }))
+    if (candidates.length === 0) return records
+
+    const result = await this.client.query<{ id: string; lang: string; lemma: string }>(
+      `SELECT v."id", v."lang", v."lemma" FROM "vocab_items" v
+       WHERE v."id" = ANY($1::text[])
+          OR EXISTS (
+            SELECT 1 FROM json_to_recordset($2::json) AS x("lang" text, "lemma" text)
+            WHERE v."lang" = x."lang" AND v."lemma" = x."lemma"
+          )`,
+      [
+        candidates.map((candidate) => candidate.id),
+        JSON.stringify(candidates.map(({ lang, lemma }) => ({ lang, lemma }))),
+      ],
+    )
+    if (result.rows.length === 0) return records
+
+    const existingIds = new Set(result.rows.map((row) => row.id))
+    const existingIdByLangLemma = new Map(
+      result.rows.map((row) => [`${row.lang}\0${row.lemma}`, row.id] as const),
+    )
+
+    return records.map((record) => {
+      const { id, lang, lemma } = record.value
+      if (typeof id !== "string" || typeof lang !== "string" || typeof lemma !== "string") {
+        return record
+      }
+      if (existingIds.has(id)) return record
+      const existingId = existingIdByLangLemma.get(`${lang}\0${lemma}`)
+      if (!existingId || existingId === id) return record
+      this.remappedVocabIds.set(id, existingId)
+      return {
+        ...record,
+        key: JSON.stringify([existingId]),
+        value: { ...record.value, id: existingId },
+      }
+    })
+  }
+
+  private remapVocabContextRecords(records: BackupRecord[]): BackupRecord[] {
+    return records.map((record) => {
+      const vocabId = record.value.vocab_id
+      if (typeof vocabId !== "string") return record
+      const mapped = this.remappedVocabIds.get(vocabId)
+      if (!mapped) return record
+      return {
+        ...record,
+        value: { ...record.value, vocab_id: mapped },
+      }
+    })
   }
 
   async stageSettings(settings: Record<string, unknown>) {

@@ -12,8 +12,11 @@ import {
   readingQueueTable,
   subscriptionsTable,
   translationsTable,
+  vocabContextsTable,
+  vocabItemsTable,
 } from "@suhui/database/schemas/index"
 import { resetRuntimeDbType } from "@suhui/database/schemas/runtime"
+import { VocabService } from "@suhui/database/services/vocab"
 import { eq } from "drizzle-orm"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -121,6 +124,94 @@ beforeEach(async () => {
     { entryId: "newest-b", language: "fr-FR", ...translation },
     { entryId: "newest-b", language: "en", title: "English title" },
   ])
+  await db.insert(vocabItemsTable).values([
+    {
+      id: "vocab-deleted",
+      lang: "en",
+      term: "ephemeral",
+      lemma: "ephemeral",
+      status: "new",
+      reviewCount: 0,
+      createdAt: 30,
+      updatedAt: 30,
+    },
+    {
+      id: "vocab-updated",
+      lang: "en",
+      term: "serendipity",
+      lemma: "serendipity",
+      phonetic: "/ˌser.ənˈdɪp.ə.ti/",
+      dictSummary: "happy accident",
+      status: "learning",
+      reviewCount: 1,
+      reviewState: {
+        stability: 2.5,
+        difficulty: 5,
+        intervalDays: 2,
+        lapses: 0,
+        lastRating: "good",
+      },
+      dueAt: 1000,
+      lastReviewedAt: 40,
+      createdAt: 30,
+      updatedAt: 40,
+    },
+    {
+      id: "vocab-unchanged",
+      lang: "en",
+      term: "resilient",
+      lemma: "resilient",
+      status: "mastered",
+      reviewCount: 4,
+      createdAt: 30,
+      updatedAt: 50,
+    },
+  ])
+  await db.insert(vocabContextsTable).values([
+    {
+      id: "vocab-ctx-deleted",
+      vocabId: "vocab-deleted",
+      entryId: "newest-b",
+      source: "rss",
+      sentence: "Ephemeral moments pass quickly.",
+      quote: "Ephemeral",
+      prefix: "",
+      suffix: " moments pass quickly.",
+      startOffset: 0,
+      endOffset: 9,
+      createdAt: 30,
+      updatedAt: 30,
+    },
+    {
+      id: "vocab-ctx-updated",
+      vocabId: "vocab-updated",
+      entryId: "newest-b",
+      source: "readability",
+      sentence: "Finding it was pure serendipity.",
+      translation: "发现它纯属机缘巧合。",
+      quote: "serendipity",
+      prefix: "Finding it was pure ",
+      suffix: ".",
+      startOffset: 20,
+      endOffset: 31,
+      createdAt: 30,
+      updatedAt: 40,
+    },
+    {
+      id: "vocab-ctx-unchanged",
+      vocabId: "vocab-unchanged",
+      entryId: "newest-b",
+      source: "x_reply",
+      sentence: "Stay resilient under pressure.",
+      quote: "resilient",
+      prefix: "Stay ",
+      suffix: " under pressure.",
+      startOffset: 5,
+      endOffset: 14,
+      createdAt: 30,
+      updatedAt: 50,
+    },
+  ])
 })
 
 afterEach(async () => {
@@ -197,6 +288,30 @@ describe("RemoteSyncApplicationService", () => {
       "highlight-updated",
       "highlight-unchanged",
     ])
+    expect(first.vocabItems.map(({ id }) => id)).toEqual([
+      "vocab-deleted",
+      "vocab-updated",
+      "vocab-unchanged",
+    ])
+    expect(first.vocabItems[1]).toMatchObject({
+      id: "vocab-updated",
+      lang: "en",
+      term: "serendipity",
+      lemma: "serendipity",
+      reviewState: {
+        stability: 2.5,
+        difficulty: 5,
+        intervalDays: 2,
+        lapses: 0,
+        lastRating: "good",
+      },
+      deletedAt: null,
+    })
+    expect(first.vocabContexts.map(({ id }) => id)).toEqual([
+      "vocab-ctx-deleted",
+      "vocab-ctx-updated",
+      "vocab-ctx-unchanged",
+    ])
 
     const rest = await sync.getDelta({ entryCursor: first.nextEntryCursor })
     expect(rest.entries.map(({ id, read, hasReadability }) => [id, read, hasReadability])).toEqual([
@@ -234,6 +349,22 @@ describe("RemoteSyncApplicationService", () => {
       .update(entryHighlightsTable)
       .set({ updatedAt: since + 2, deletedAt: since + 2 })
       .where(eq(entryHighlightsTable.id, "highlight-deleted"))
+    await db
+      .update(vocabItemsTable)
+      .set({ aiNote: "Updated contextual note", updatedAt: since })
+      .where(eq(vocabItemsTable.id, "vocab-updated"))
+    await db
+      .update(vocabItemsTable)
+      .set({ updatedAt: since + 1, deletedAt: since + 1 })
+      .where(eq(vocabItemsTable.id, "vocab-deleted"))
+    await db
+      .update(vocabContextsTable)
+      .set({ translation: "更新后的译文", updatedAt: since })
+      .where(eq(vocabContextsTable.id, "vocab-ctx-updated"))
+    await db
+      .update(vocabContextsTable)
+      .set({ updatedAt: since + 2, deletedAt: since + 2 })
+      .where(eq(vocabContextsTable.id, "vocab-ctx-deleted"))
 
     const first = await sync.getDelta({ since, entryLimit: 1 })
     expect(first.entries.map(({ id }) => id)).toEqual(["late-a"])
@@ -250,8 +381,37 @@ describe("RemoteSyncApplicationService", () => {
       { id: "highlight-updated", status: "orphaned", updatedAt: since, deletedAt: null },
       { id: "highlight-deleted", updatedAt: since + 2, deletedAt: since + 2 },
     ])
+    expect(first.vocabItems).toMatchObject([
+      {
+        id: "vocab-updated",
+        aiNote: "Updated contextual note",
+        updatedAt: since,
+        deletedAt: null,
+      },
+      { id: "vocab-deleted", updatedAt: since + 1, deletedAt: since + 1 },
+    ])
+    expect(first.vocabContexts).toMatchObject([
+      {
+        id: "vocab-ctx-updated",
+        vocabId: "vocab-updated",
+        translation: "更新后的译文",
+        updatedAt: since,
+        deletedAt: null,
+      },
+      {
+        id: "vocab-ctx-deleted",
+        vocabId: "vocab-deleted",
+        updatedAt: since + 2,
+        deletedAt: since + 2,
+      },
+    ])
     const rest = await sync.getDelta({ since, entryCursor: first.nextEntryCursor })
     expect(rest.entries.map(({ id }) => id)).toEqual(["late-b", "late-c"])
+    expect(rest.vocabItems.map(({ id }) => id)).toEqual(["vocab-updated", "vocab-deleted"])
+    expect(rest.vocabContexts.map(({ id }) => id)).toEqual([
+      "vocab-ctx-updated",
+      "vocab-ctx-deleted",
+    ])
     expect(rest.hasMoreEntries).toBe(false)
     expect(rest.nextEntryCursor).toBeNull()
   })
@@ -341,5 +501,72 @@ describe("RemoteSyncApplicationService", () => {
         expect.objectContaining({ id: "feedless", translation: null }),
       ]),
     )
+  })
+
+  it("delegates vocab delta sync to VocabService.getDeltaSince with deterministic tie-breaking and empty deltas", async () => {
+    const spy = vi.spyOn(VocabService, "getDeltaSince")
+    const db = DBManager.getDB()
+    const boundary = Date.now() + 10_000
+
+    await db.insert(vocabItemsTable).values([
+      {
+        id: "vocab-tie-b",
+        lang: "en",
+        term: "zeta",
+        lemma: "zeta",
+        status: "new",
+        reviewCount: 0,
+        createdAt: boundary,
+        updatedAt: boundary,
+      },
+      {
+        id: "vocab-tie-a",
+        lang: "en",
+        term: "alpha",
+        lemma: "alpha",
+        status: "new",
+        reviewCount: 0,
+        createdAt: boundary,
+        updatedAt: boundary,
+      },
+    ])
+    await db.insert(vocabContextsTable).values([
+      {
+        id: "ctx-tie-b",
+        vocabId: "vocab-tie-b",
+        entryId: "newest-b",
+        source: "rss",
+        sentence: "Zeta sentence.",
+        quote: "Zeta",
+        prefix: "",
+        suffix: " sentence.",
+        createdAt: boundary,
+        updatedAt: boundary,
+      },
+      {
+        id: "ctx-tie-a",
+        vocabId: "vocab-tie-a",
+        entryId: "newest-b",
+        source: "rss",
+        sentence: "Alpha sentence.",
+        quote: "Alpha",
+        prefix: "",
+        suffix: " sentence.",
+        createdAt: boundary,
+        updatedAt: boundary,
+      },
+    ])
+
+    const delta = await sync.getDelta({ since: boundary })
+    expect(spy).toHaveBeenCalledWith(boundary)
+    expect(delta.vocabItems.map(({ id }) => id)).toEqual(["vocab-tie-a", "vocab-tie-b"])
+    expect(delta.vocabContexts.map(({ id }) => id)).toEqual(["ctx-tie-a", "ctx-tie-b"])
+
+    const empty = await sync.getDelta({ since: boundary + 1 })
+    expect(spy).toHaveBeenLastCalledWith(boundary + 1)
+    expect(empty.vocabItems).toEqual([])
+    expect(empty.vocabContexts).toEqual([])
+
+    spy.mockRestore()
   })
 })

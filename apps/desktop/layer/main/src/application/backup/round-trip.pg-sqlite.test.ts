@@ -71,7 +71,9 @@ describe.skipIf(!reachable)("pg → sqlite 真实往返", () => {
     // 1. 在真实 pg 上建表并写入覆盖各类型的数据
     activateMainDB({ type: "postgres", config: {}, db: {} as never, pgPool })
     await migrateMainDB()
-    await pgPool.query(`truncate feeds, subscriptions, entries, users restart identity cascade`)
+    await pgPool.query(
+      `truncate feeds, subscriptions, entries, users, vocab_items, vocab_contexts restart identity cascade`,
+    )
     await pgPool.query(`insert into users (id, name, handle) values ('u1', 'Local User', 'local')`)
     await pgPool.query(
       `insert into feeds (id, title, url, description, image) values
@@ -89,6 +91,26 @@ describe.skipIf(!reachable)("pg → sqlite 真实往返", () => {
          '["tech","rss"]'::jsonb, '["feed"]'::jsonb, '[{"url":"https://example.com/a.png","type":"photo"}]'::jsonb),
         ('e2', 'f1', '未读文章', 'https://example.com/2', 'g2', null, 1755648001000, 1755648001000,
          null, null, null)`,
+    )
+    await pgPool.query(
+      `insert into vocab_items (
+        id, lang, term, lemma, phonetic, dict_summary, ai_note, status,
+        review_count, review_state, due_at, last_reviewed_at, created_at, updated_at, deleted_at
+      ) values (
+        'v1', 'en', 'serendipity', 'serendipity', '/ˌser.ənˈdɪp.ə.ti/', 'happy accident',
+        'Found unexpectedly', 'learning', 2,
+        '{"stability":3.5,"difficulty":4.8,"intervalDays":3,"lapses":0,"lastRating":"good"}'::jsonb,
+        1755907200000, 1755648000000, 1755648000000, 1755648000000, null
+      )`,
+    )
+    await pgPool.query(
+      `insert into vocab_contexts (
+        id, vocab_id, entry_id, source, sentence, translation, quote,
+        prefix, suffix, start_offset, end_offset, created_at, updated_at, deleted_at
+      ) values (
+        'vc1', 'v1', 'e1', 'rss', 'Pure serendipity in action.', '纯粹的机缘巧合。',
+        'serendipity', 'Pure ', ' in action.', 5, 16, 1755648000000, 1755648000000, null
+      )`,
     )
   }, 60_000)
 
@@ -167,6 +189,38 @@ describe.skipIf(!reachable)("pg → sqlite 真实往返", () => {
       view: 0,
       category: "技术",
     })
+
+    const vocabItem = sqlite.raw
+      .prepare(
+        `select id, lemma, review_state, due_at, updated_at from vocab_items where id = 'v1'`,
+      )
+      .get() as Record<string, unknown>
+    expect(vocabItem).toMatchObject({
+      id: "v1",
+      lemma: "serendipity",
+      due_at: 1755907200000,
+      updated_at: 1755648000000,
+    })
+    expect(JSON.parse(vocabItem.review_state as string)).toEqual({
+      stability: 3.5,
+      difficulty: 4.8,
+      intervalDays: 3,
+      lapses: 0,
+      lastRating: "good",
+    })
+
+    const vocabContext = sqlite.raw
+      .prepare(
+        `select id, vocab_id, entry_id, start_offset, end_offset from vocab_contexts where id = 'vc1'`,
+      )
+      .get() as Record<string, unknown>
+    expect(vocabContext).toEqual({
+      id: "vc1",
+      vocab_id: "v1",
+      entry_id: "e1",
+      start_offset: 5,
+      end_offset: 16,
+    })
   }, 60_000)
 
   it("反向 sqlite → pg：布尔与 JSON 列回到 pg 的原生类型", async () => {
@@ -218,5 +272,29 @@ describe.skipIf(!reachable)("pg → sqlite 真实往返", () => {
       hide_from_timeline: boolean | null
     }>(`select is_private, hide_from_timeline from subscriptions`)
     expect(subscriptionRows[0]).toEqual({ is_private: true, hide_from_timeline: false })
+
+    const { rows: vocabRows } = await pgPool.query<{
+      id: string
+      review_state: unknown
+      due_at: string | null
+    }>(`select id, review_state, due_at from vocab_items where id = 'v1'`)
+    expect(vocabRows[0]).toEqual({
+      id: "v1",
+      review_state: {
+        stability: 3.5,
+        difficulty: 4.8,
+        intervalDays: 3,
+        lapses: 0,
+        lastRating: "good",
+      },
+      due_at: "1755907200000",
+    })
+
+    const { rows: vocabContextRows } = await pgPool.query<{
+      id: string
+      vocab_id: string
+      entry_id: string
+    }>(`select id, vocab_id, entry_id from vocab_contexts where id = 'vc1'`)
+    expect(vocabContextRows[0]).toEqual({ id: "vc1", vocab_id: "v1", entry_id: "e1" })
   }, 60_000)
 })

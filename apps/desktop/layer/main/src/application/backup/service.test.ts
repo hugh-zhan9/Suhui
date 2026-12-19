@@ -1,4 +1,5 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { createHash } from "node:crypto"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
@@ -268,5 +269,73 @@ describe("BackupApplicationService", () => {
       "injected commit failure",
     )
     expect(target.pendingSettings).toBeNull()
+  })
+
+  it("restores legacy v1/v2 bundles lacking vocab records in both merge and replace modes", async () => {
+    const directory = await makeTemporaryDirectory()
+    const vocabRecord: BackupRecord = {
+      type: "record",
+      entity: "vocab_items",
+      key: '["v-existing"]',
+      value: {
+        id: "v-existing",
+        lang: "en",
+        term: "serendipity",
+        lemma: "serendipity",
+        updated_at: 100,
+        deleted_at: null,
+      },
+    }
+
+    for (const legacyVersion of [1, 2] as const) {
+      const manifestLine = `${JSON.stringify({
+        type: "manifest",
+        format: "suhui-backup",
+        version: legacyVersion,
+        createdAt: 1000,
+      })}\n`
+      const feedLine = `${JSON.stringify(feedRecord(`legacy-${legacyVersion}`))}\n`
+      const sha256 = createHash("sha256").update(manifestLine).update(feedLine).digest("hex")
+      const footerLine = `${JSON.stringify({
+        type: "footer",
+        recordCount: 1,
+        entityCounts: { feeds: 1 },
+        sha256,
+      })}\n`
+      const legacyPath = join(directory, `legacy-v${legacyVersion}.suhui-backup`)
+      await writeFile(legacyPath, manifestLine + feedLine + footerLine, "utf8")
+
+      // Merge keeps existing local vocab records untouched
+      const mergeTarget = new MemoryStorage([vocabRecord])
+      const mergeService = new BackupApplicationService({
+        storage: mergeTarget,
+        settings: { read: () => ({}), write: () => {} },
+      })
+      const merged = await mergeService.restoreFromFile({ path: legacyPath, mode: "merge" })
+      expect(merged.validation.manifest.version).toBe(legacyVersion)
+      expect(mergeTarget.records.map((r) => `${r.entity}:${r.key}`)).toEqual([
+        'vocab_items:["v-existing"]',
+        `feeds:["legacy-${legacyVersion}"]`,
+      ])
+
+      // Replace clears existing vocab records and restores the legacy snapshot cleanly
+      const replaceTarget = new MemoryStorage([vocabRecord])
+      const replaceService = new BackupApplicationService({
+        storage: replaceTarget,
+        safetySnapshotDirectory: join(directory, `snapshots-v${legacyVersion}`),
+        settings: { read: () => ({}), write: () => {} },
+      })
+      const prepared = await replaceService.prepareReplace(legacyPath)
+      const replaced = await replaceService.restoreFromFile({
+        path: legacyPath,
+        mode: "replace",
+        confirmationToken: prepared.token,
+      })
+      expect(replaceTarget.clearCalls).toBe(1)
+      expect(replaceTarget.records).toEqual([feedRecord(`legacy-${legacyVersion}`)])
+      // Pre-restore safety snapshot still captures the existing vocab record
+      const snapshotText = await readFile(replaced.snapshotPath!, "utf8")
+      expect(snapshotText).toContain('"entity":"vocab_items"')
+    }
   })
 })

@@ -137,6 +137,7 @@ export class SqliteBackupStorage implements BackupStorage {
 
 class SqliteRestoreTransaction implements BackupRestoreTransaction {
   private finished = false
+  private readonly remappedVocabIds = new Map<string, string>()
 
   constructor(
     private readonly sqlite: SqliteHandle,
@@ -167,6 +168,15 @@ class SqliteRestoreTransaction implements BackupRestoreTransaction {
     ) {
       throw new Error(`Inconsistent columns for ${definition.entity}`)
     }
+
+    const effectiveRecords =
+      this.mode === "merge" && definition.entity === "vocab_items"
+        ? this.resolveVocabItemMergeConflicts(records)
+        : this.mode === "merge" &&
+            definition.entity === "vocab_contexts" &&
+            this.remappedVocabIds.size > 0
+          ? this.remapVocabContextRecords(records)
+          : records
 
     const table = quoteIdentifier(definition.table)
     const quotedColumns = columns.map(quoteIdentifier).join(", ")
@@ -199,15 +209,53 @@ class SqliteRestoreTransaction implements BackupRestoreTransaction {
       : "DO NOTHING"
 
     const rowPlaceholder = `(${columns.map(() => "?").join(", ")})`
-    const values = records.flatMap((record) =>
+    const values = effectiveRecords.flatMap((record) =>
       columns.map((column) => normalizeSqliteValue(record.value[column])),
     )
 
     this.sqlite
       .prepare(
-        `INSERT INTO ${table} (${quotedColumns}) VALUES ${records.map(() => rowPlaceholder).join(", ")} ON CONFLICT (${conflictColumns}) ${conflictAction}`,
+        `INSERT INTO ${table} (${quotedColumns}) VALUES ${effectiveRecords.map(() => rowPlaceholder).join(", ")} ON CONFLICT (${conflictColumns}) ${conflictAction}`,
       )
       .run(...values)
+  }
+
+  private resolveVocabItemMergeConflicts(records: BackupRecord[]): BackupRecord[] {
+    const selectById = this.sqlite.prepare(`SELECT "id" FROM "vocab_items" WHERE "id" = ? LIMIT 1`)
+    const selectByLangLemma = this.sqlite.prepare(
+      `SELECT "id" FROM "vocab_items" WHERE "lang" = ? AND "lemma" = ? LIMIT 1`,
+    )
+
+    return records.map((record) => {
+      const { id, lang, lemma } = record.value
+      if (typeof id !== "string" || typeof lang !== "string" || typeof lemma !== "string") {
+        return record
+      }
+      const byId = selectById.all(id) as Array<{ id: string }>
+      if (byId.length > 0) return record
+      const byLangLemma = selectByLangLemma.all(lang, lemma) as Array<{ id: string }>
+      const existingId = byLangLemma[0]?.id
+      if (!existingId || existingId === id) return record
+      this.remappedVocabIds.set(id, existingId)
+      return {
+        ...record,
+        key: JSON.stringify([existingId]),
+        value: { ...record.value, id: existingId },
+      }
+    })
+  }
+
+  private remapVocabContextRecords(records: BackupRecord[]): BackupRecord[] {
+    return records.map((record) => {
+      const vocabId = record.value.vocab_id
+      if (typeof vocabId !== "string") return record
+      const mapped = this.remappedVocabIds.get(vocabId)
+      if (!mapped) return record
+      return {
+        ...record,
+        value: { ...record.value, vocab_id: mapped },
+      }
+    })
   }
 
   async stageSettings(settings: Record<string, unknown>) {

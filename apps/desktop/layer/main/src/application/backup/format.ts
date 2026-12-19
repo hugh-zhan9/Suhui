@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 
 export const BACKUP_FORMAT = "suhui-backup"
-export const BACKUP_VERSION = 2
+export const BACKUP_VERSION = 3
 export const BACKUP_MAX_LINE_BYTES = 16 * 1024 * 1024
 
 export const backupEntities = [
@@ -30,6 +30,8 @@ export const backupEntities = [
   "entry_notes",
   "entry_highlights",
   "reading_queue",
+  "vocab_items",
+  "vocab_contexts",
 ] as const
 
 export type BackupEntity = (typeof backupEntities)[number]
@@ -37,7 +39,7 @@ export type BackupEntity = (typeof backupEntities)[number]
 export type BackupManifest = {
   type: "manifest"
   format: typeof BACKUP_FORMAT
-  version: 1 | typeof BACKUP_VERSION
+  version: 1 | 2 | typeof BACKUP_VERSION
   createdAt: number
   appVersion?: string
   excludedSettings?: string[]
@@ -197,7 +199,7 @@ function assertBackupManifest(value: unknown): asserts value is BackupManifest {
     !candidate ||
     candidate.type !== "manifest" ||
     candidate.format !== BACKUP_FORMAT ||
-    (candidate.version !== 1 && candidate.version !== BACKUP_VERSION) ||
+    (candidate.version !== 1 && candidate.version !== 2 && candidate.version !== BACKUP_VERSION) ||
     typeof candidate.createdAt !== "number" ||
     (candidate.excludedSettings !== undefined && !Array.isArray(candidate.excludedSettings))
   ) {

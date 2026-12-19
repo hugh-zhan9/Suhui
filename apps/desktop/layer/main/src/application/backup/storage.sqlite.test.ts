@@ -209,6 +209,507 @@ describe("SqliteBackupStorage", () => {
       '["old batch"]',
     )
   })
+
+  it("exports and round-trips vocab_items (with JSON review_state) and vocab_contexts", async () => {
+    raw = openDatabase()
+    raw.exec(`
+      INSERT INTO vocab_items (
+        id, lang, term, lemma, phonetic, dict_summary, ai_note, status,
+        review_count, review_state, due_at, last_reviewed_at, created_at, updated_at, deleted_at
+      ) VALUES
+        (
+          'v1', 'en', 'serendipity', 'serendipity', '/ˌser.ənˈdɪp.ə.ti/', 'happy accident',
+          'Contextual nuance', 'learning', 2,
+          '{"stability":4.2,"difficulty":5.1,"intervalDays":4,"lapses":0,"lastRating":"good"}',
+          1760000000000, 1759654400000, 1759000000000, 1759654400000, NULL
+        ),
+        (
+          'v2', 'en', 'ephemeral', 'ephemeral', NULL, 'short-lived', NULL, 'new',
+          0, NULL, NULL, NULL, 1759000001000, 1759000002000, 1759000002000
+        );
+      INSERT INTO vocab_contexts (
+        id, vocab_id, entry_id, source, sentence, translation, quote,
+        prefix, suffix, start_offset, end_offset, created_at, updated_at, deleted_at
+      ) VALUES (
+        'c1', 'v1', 'entry-1', 'readability', 'Finding it was pure serendipity.',
+        '发现它纯属机缘巧合。', 'serendipity', 'Finding it was pure ', '.', 20, 31,
+        1759000000000, 1759000005000, NULL
+      );
+    `)
+
+    const storage = new SqliteBackupStorage()
+    const records = await collect(storage)
+    const vocabItems = records.filter((record) => record.entity === "vocab_items")
+    const vocabContexts = records.filter((record) => record.entity === "vocab_contexts")
+
+    expect(vocabItems.map((record) => record.key)).toEqual(['["v1"]', '["v2"]'])
+    expect(vocabItems[0]!.value.review_state).toEqual({
+      stability: 4.2,
+      difficulty: 5.1,
+      intervalDays: 4,
+      lapses: 0,
+      lastRating: "good",
+    })
+    expect(vocabItems[1]!.value.review_state).toBeNull()
+    expect(vocabItems[1]!.value.deleted_at).toBe(1759000002000)
+    expect(vocabContexts.map((record) => record.key)).toEqual(['["c1"]'])
+    expect(vocabContexts[0]!.value).toMatchObject({
+      id: "c1",
+      vocab_id: "v1",
+      entry_id: "entry-1",
+      source: "readability",
+      start_offset: 20,
+      end_offset: 31,
+    })
+
+    // Replace clears existing rows and restores verbatim
+    raw.exec(`UPDATE vocab_items SET ai_note = 'mutated' WHERE id = 'v1'`)
+    const replaceTx = await storage.beginRestore("replace")
+    await replaceTx.clear()
+    expect(raw.prepare("SELECT count(*) AS c FROM vocab_items").get()).toMatchObject({ c: 0 })
+    expect(raw.prepare("SELECT count(*) AS c FROM vocab_contexts").get()).toMatchObject({ c: 0 })
+    await replaceTx.upsert(vocabItems)
+    await replaceTx.upsert(vocabContexts)
+    await replaceTx.commit()
+
+    const restoredItem = raw.prepare("SELECT * FROM vocab_items WHERE id = 'v1'").get() as Record<
+      string,
+      unknown
+    >
+    expect(restoredItem.ai_note).toBe("Contextual nuance")
+    expect(JSON.parse(restoredItem.review_state as string)).toEqual({
+      stability: 4.2,
+      difficulty: 5.1,
+      intervalDays: 4,
+      lapses: 0,
+      lastRating: "good",
+    })
+    expect(raw.prepare("SELECT deleted_at FROM vocab_items WHERE id = 'v2'").get()).toMatchObject({
+      deleted_at: 1759000002000,
+    })
+    expect(raw.prepare("SELECT * FROM vocab_contexts WHERE id = 'c1'").get()).toMatchObject({
+      vocab_id: "v1",
+      sentence: "Finding it was pure serendipity.",
+      start_offset: 20,
+      end_offset: 31,
+    })
+  })
+
+  it("merges vocab_items and vocab_contexts with LWW updated_at and soft-delete semantics", async () => {
+    raw = openDatabase()
+    raw.exec(`
+      INSERT INTO vocab_items (
+        id, lang, term, lemma, ai_note, status, review_count, created_at, updated_at, deleted_at
+      ) VALUES
+        ('v-newer-local', 'en', 'resilient', 'resilient', 'local newer', 'mastered', 5, 10, 200, NULL),
+        ('v-older-local', 'en', 'lucid', 'lucid', 'local older', 'new', 0, 10, 100, NULL),
+        ('v-live-local', 'en', 'candid', 'candid', 'keep alive', 'learning', 1, 10, 100, NULL),
+        ('v-deleted-newer', 'en', 'stale', 'stale', 'deleted newer', 'new', 0, 10, 200, 200),
+        ('v-deleted-older', 'en', 'revive', 'revive', 'deleted older', 'new', 0, 10, 100, 100);
+      INSERT INTO vocab_contexts (
+        id, vocab_id, entry_id, source, sentence, translation, quote,
+        prefix, suffix, start_offset, end_offset, created_at, updated_at, deleted_at
+      ) VALUES
+        ('c-newer-local', 'v-newer-local', 'e1', 'rss', 'Local newer sentence', NULL, 'resilient', '', '', NULL, NULL, 10, 200, NULL),
+        ('c-older-local', 'v-older-local', 'e1', 'rss', 'Local older sentence', NULL, 'lucid', '', '', NULL, NULL, 10, 100, NULL),
+        ('c-live-local', 'v-live-local', 'e1', 'rss', 'Live context', NULL, 'candid', '', '', NULL, NULL, 10, 100, NULL),
+        ('c-deleted-newer', 'v-deleted-newer', 'e1', 'rss', 'Deleted context', NULL, 'stale', '', '', NULL, NULL, 10, 200, 200);
+    `)
+
+    const storage = new SqliteBackupStorage()
+    const mergeTx = await storage.beginRestore("merge")
+    await mergeTx.upsert([
+      {
+        type: "record",
+        entity: "vocab_items",
+        key: '["v-newer-local"]',
+        value: {
+          id: "v-newer-local",
+          lang: "en",
+          term: "resilient",
+          lemma: "resilient",
+          ai_note: "backup older",
+          status: "new",
+          review_count: 1,
+          created_at: 10,
+          updated_at: 150,
+          deleted_at: null,
+        },
+      },
+      {
+        type: "record",
+        entity: "vocab_items",
+        key: '["v-older-local"]',
+        value: {
+          id: "v-older-local",
+          lang: "en",
+          term: "lucid",
+          lemma: "lucid",
+          ai_note: "backup newer",
+          status: "learning",
+          review_count: 3,
+          created_at: 10,
+          updated_at: 250,
+          deleted_at: null,
+        },
+      },
+      {
+        type: "record",
+        entity: "vocab_items",
+        key: '["v-live-local"]',
+        value: {
+          id: "v-live-local",
+          lang: "en",
+          term: "candid",
+          lemma: "candid",
+          ai_note: "backup tombstoned",
+          status: "learning",
+          review_count: 1,
+          created_at: 10,
+          updated_at: 250,
+          deleted_at: 250,
+        },
+      },
+      {
+        type: "record",
+        entity: "vocab_items",
+        key: '["v-deleted-newer"]',
+        value: {
+          id: "v-deleted-newer",
+          lang: "en",
+          term: "stale",
+          lemma: "stale",
+          ai_note: "older active backup",
+          status: "new",
+          review_count: 0,
+          created_at: 10,
+          updated_at: 150,
+          deleted_at: null,
+        },
+      },
+      {
+        type: "record",
+        entity: "vocab_items",
+        key: '["v-deleted-older"]',
+        value: {
+          id: "v-deleted-older",
+          lang: "en",
+          term: "revive",
+          lemma: "revive",
+          ai_note: "revived from backup",
+          status: "learning",
+          review_count: 2,
+          created_at: 10,
+          updated_at: 250,
+          deleted_at: null,
+        },
+      },
+      {
+        type: "record",
+        entity: "vocab_items",
+        key: '["v-new-tombstone"]',
+        value: {
+          id: "v-new-tombstone",
+          lang: "en",
+          term: "gone",
+          lemma: "gone",
+          ai_note: null,
+          status: "new",
+          review_count: 0,
+          created_at: 10,
+          updated_at: 180,
+          deleted_at: 180,
+        },
+      },
+    ])
+    await mergeTx.upsert([
+      {
+        type: "record",
+        entity: "vocab_contexts",
+        key: '["c-newer-local"]',
+        value: {
+          id: "c-newer-local",
+          vocab_id: "v-newer-local",
+          entry_id: "e1",
+          source: "rss",
+          sentence: "Backup older sentence",
+          translation: "旧译文",
+          quote: "resilient",
+          prefix: "",
+          suffix: "",
+          start_offset: null,
+          end_offset: null,
+          created_at: 10,
+          updated_at: 150,
+          deleted_at: null,
+        },
+      },
+      {
+        type: "record",
+        entity: "vocab_contexts",
+        key: '["c-older-local"]',
+        value: {
+          id: "c-older-local",
+          vocab_id: "v-older-local",
+          entry_id: "e1",
+          source: "rss",
+          sentence: "Backup newer sentence",
+          translation: "新译文",
+          quote: "lucid",
+          prefix: "",
+          suffix: "",
+          start_offset: 0,
+          end_offset: 5,
+          created_at: 10,
+          updated_at: 250,
+          deleted_at: null,
+        },
+      },
+      {
+        type: "record",
+        entity: "vocab_contexts",
+        key: '["c-live-local"]',
+        value: {
+          id: "c-live-local",
+          vocab_id: "v-live-local",
+          entry_id: "e1",
+          source: "rss",
+          sentence: "Live context",
+          translation: null,
+          quote: "candid",
+          prefix: "",
+          suffix: "",
+          start_offset: null,
+          end_offset: null,
+          created_at: 10,
+          updated_at: 250,
+          deleted_at: 250,
+        },
+      },
+      {
+        type: "record",
+        entity: "vocab_contexts",
+        key: '["c-deleted-newer"]',
+        value: {
+          id: "c-deleted-newer",
+          vocab_id: "v-deleted-newer",
+          entry_id: "e1",
+          source: "rss",
+          sentence: "Older active backup context",
+          translation: null,
+          quote: "stale",
+          prefix: "",
+          suffix: "",
+          start_offset: null,
+          end_offset: null,
+          created_at: 10,
+          updated_at: 150,
+          deleted_at: null,
+        },
+      },
+    ])
+    await mergeTx.commit()
+
+    expect(
+      raw
+        .prepare(
+          "SELECT ai_note, status, updated_at, deleted_at FROM vocab_items WHERE id = 'v-newer-local'",
+        )
+        .get(),
+    ).toMatchObject({
+      ai_note: "local newer",
+      status: "mastered",
+      updated_at: 200,
+      deleted_at: null,
+    })
+    expect(
+      raw
+        .prepare(
+          "SELECT ai_note, status, review_count, updated_at FROM vocab_items WHERE id = 'v-older-local'",
+        )
+        .get(),
+    ).toMatchObject({
+      ai_note: "backup newer",
+      status: "learning",
+      review_count: 3,
+      updated_at: 250,
+    })
+    expect(
+      raw.prepare("SELECT deleted_at FROM vocab_items WHERE id = 'v-live-local'").get(),
+    ).toMatchObject({ deleted_at: null })
+    expect(
+      raw
+        .prepare(
+          "SELECT ai_note, updated_at, deleted_at FROM vocab_items WHERE id = 'v-deleted-newer'",
+        )
+        .get(),
+    ).toMatchObject({ ai_note: "deleted newer", updated_at: 200, deleted_at: 200 })
+    expect(
+      raw
+        .prepare(
+          "SELECT ai_note, status, updated_at, deleted_at FROM vocab_items WHERE id = 'v-deleted-older'",
+        )
+        .get(),
+    ).toMatchObject({
+      ai_note: "revived from backup",
+      status: "learning",
+      updated_at: 250,
+      deleted_at: null,
+    })
+    expect(
+      raw.prepare("SELECT deleted_at FROM vocab_items WHERE id = 'v-new-tombstone'").get(),
+    ).toMatchObject({ deleted_at: 180 })
+
+    expect(
+      raw
+        .prepare(
+          "SELECT sentence, translation, updated_at FROM vocab_contexts WHERE id = 'c-newer-local'",
+        )
+        .get(),
+    ).toMatchObject({ sentence: "Local newer sentence", translation: null, updated_at: 200 })
+    expect(
+      raw
+        .prepare(
+          "SELECT sentence, translation, updated_at FROM vocab_contexts WHERE id = 'c-older-local'",
+        )
+        .get(),
+    ).toMatchObject({ sentence: "Backup newer sentence", translation: "新译文", updated_at: 250 })
+    expect(
+      raw.prepare("SELECT deleted_at FROM vocab_contexts WHERE id = 'c-live-local'").get(),
+    ).toMatchObject({ deleted_at: null })
+    expect(
+      raw
+        .prepare("SELECT sentence, deleted_at FROM vocab_contexts WHERE id = 'c-deleted-newer'")
+        .get(),
+    ).toMatchObject({ sentence: "Deleted context", deleted_at: 200 })
+  })
+
+  it("resolves (lang, lemma) collisions on vocab_items merge without unique constraint errors and remaps vocab_contexts", async () => {
+    raw = openDatabase()
+    raw.exec(`
+      INSERT INTO vocab_items (
+        id, lang, term, lemma, ai_note, status, review_count, created_at, updated_at, deleted_at
+      ) VALUES
+        ('v-local-newer', 'en', 'run', 'run', 'keep local', 'mastered', 4, 10, 300, NULL),
+        ('v-local-older', 'en', 'walk', 'walk', 'old local', 'new', 0, 10, 100, NULL);
+    `)
+
+    const storage = new SqliteBackupStorage()
+    const mergeTx = await storage.beginRestore("merge")
+    await mergeTx.upsert([
+      {
+        type: "record",
+        entity: "vocab_items",
+        key: '["v-backup-older"]',
+        value: {
+          id: "v-backup-older",
+          lang: "en",
+          term: "running",
+          lemma: "run",
+          ai_note: "stale backup",
+          status: "new",
+          review_count: 1,
+          created_at: 10,
+          updated_at: 150,
+          deleted_at: null,
+        },
+      },
+      {
+        type: "record",
+        entity: "vocab_items",
+        key: '["v-backup-newer"]',
+        value: {
+          id: "v-backup-newer",
+          lang: "en",
+          term: "walking",
+          lemma: "walk",
+          ai_note: "fresh backup",
+          status: "learning",
+          review_count: 2,
+          created_at: 10,
+          updated_at: 250,
+          deleted_at: null,
+        },
+      },
+    ])
+    await mergeTx.upsert([
+      {
+        type: "record",
+        entity: "vocab_contexts",
+        key: '["c-from-older"]',
+        value: {
+          id: "c-from-older",
+          vocab_id: "v-backup-older",
+          entry_id: "e1",
+          source: "rss",
+          sentence: "Keep running every morning.",
+          translation: null,
+          quote: "running",
+          prefix: "Keep ",
+          suffix: " every morning.",
+          start_offset: 5,
+          end_offset: 12,
+          created_at: 150,
+          updated_at: 150,
+          deleted_at: null,
+        },
+      },
+      {
+        type: "record",
+        entity: "vocab_contexts",
+        key: '["c-from-newer"]',
+        value: {
+          id: "c-from-newer",
+          vocab_id: "v-backup-newer",
+          entry_id: "e2",
+          source: "x_reply",
+          sentence: "Walking clears the mind.",
+          translation: null,
+          quote: "Walking",
+          prefix: "",
+          suffix: " clears the mind.",
+          start_offset: 0,
+          end_offset: 7,
+          created_at: 250,
+          updated_at: 250,
+          deleted_at: null,
+        },
+      },
+    ])
+    await mergeTx.commit()
+
+    expect(raw.prepare("SELECT count(*) AS c FROM vocab_items").get()).toMatchObject({ c: 2 })
+    expect(
+      raw
+        .prepare(
+          "SELECT id, term, ai_note, status, updated_at FROM vocab_items WHERE lemma = 'run'",
+        )
+        .get(),
+    ).toMatchObject({
+      id: "v-local-newer",
+      term: "run",
+      ai_note: "keep local",
+      status: "mastered",
+      updated_at: 300,
+    })
+    expect(
+      raw
+        .prepare(
+          "SELECT id, term, ai_note, status, updated_at FROM vocab_items WHERE lemma = 'walk'",
+        )
+        .get(),
+    ).toMatchObject({
+      id: "v-local-older",
+      term: "walking",
+      ai_note: "fresh backup",
+      status: "learning",
+      updated_at: 250,
+    })
+    expect(raw.prepare("SELECT id, vocab_id FROM vocab_contexts ORDER BY id").all()).toEqual([
+      { id: "c-from-newer", vocab_id: "v-local-older" },
+      { id: "c-from-older", vocab_id: "v-local-newer" },
+    ])
+  })
 })
 
 describe("normalizeSqliteValue", () => {
