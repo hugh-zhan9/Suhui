@@ -31,6 +31,7 @@ import { AnnotationLibraryLink } from "../annotations/AnnotationLibraryLink"
 import { COMMAND_ID } from "../command/commands/id"
 import { useCommandBinding } from "../command/hooks/use-command-binding"
 import { ArticleSearchButton } from "../panel/ArticleSearchButton"
+import { VocabLibraryLink } from "../vocab/VocabLibraryLink"
 import { getSelectedFeedIds, resetSelectedFeedIds, setSelectedFeedIds } from "./atom"
 import { useShouldFreeUpSpace } from "./hook"
 import { SubscriptionListGuard } from "./subscription-list/SubscriptionListGuard"
@@ -165,6 +166,7 @@ export function SubscriptionColumn({
       </div>
       <ArticleSearchButton />
       <AnnotationLibraryLink />
+      <VocabLibraryLink />
       <div
         className={cn("relative mt-1 flex size-full", !shouldFreeUpSpace && "overflow-hidden")}
         ref={carouselRef}

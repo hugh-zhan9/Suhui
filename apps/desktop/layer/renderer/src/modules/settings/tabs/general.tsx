@@ -41,6 +41,7 @@ import {
 import { toast } from "~/lib/toast"
 import { setTranslationCache } from "~/modules/entry-content/atoms"
 import { formatDisplayList, formatDisplayValue } from "~/modules/settings/utils/db-config-display"
+import { VocabSettingsSection } from "~/modules/vocab/VocabSettingsSection"
 
 import { SettingDescription, SettingSwitch } from "../control"
 import { createSetting } from "../helper/builder"
@@ -125,6 +126,12 @@ export const SettingGeneral = () => {
           TranslationModeSelector,
           ActionLanguageSelector,
           IN_ELECTRON && TranslationProviderSection,
+
+          {
+            type: "title",
+            value: t("general.vocab.title"),
+          },
+          VocabSettingsSection,
 
           {
             type: "title",
