@@ -157,16 +157,17 @@ export function buildVocabTracebackNavigation(context: VocabContextWithEntry): {
   view: FeedViewType
   backPath: string
 } {
-  const subscription = context.feedId ? getSubscriptionByFeedId(context.feedId) : undefined
+  const normalizedFeedId = context.feedId?.trim() || null
+  const subscription = normalizedFeedId ? getSubscriptionByFeedId(normalizedFeedId) : undefined
   const view =
     subscription?.view ??
     (isXVocabContext(context) ? FeedViewType.SocialMedia : FeedViewType.Articles)
-  const quote = context.quote || context.sentence
+  const quote = context.quote?.trim() || context.sentence?.trim() || ""
   const query = `vocabContext=${encodeURIComponent(context.id)}&vocabSource=${encodeURIComponent(context.source)}&vocabQuote=${encodeURIComponent(quote)}`
 
   return {
     entryId: `${encodeURIComponent(context.entryId)}?${query}`,
-    feedId: context.feedId,
+    feedId: normalizedFeedId,
     view,
     backPath: "/vocabulary",
   }

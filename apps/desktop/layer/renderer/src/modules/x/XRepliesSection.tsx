@@ -12,7 +12,10 @@ import { RelativeTime } from "~/components/ui/datetime"
 import { HTML } from "~/components/ui/markdown/HTML"
 import { Media } from "~/components/ui/media/Media"
 import { copyToClipboard } from "~/lib/clipboard"
+import type { TextSelectionEvent } from "~/lib/simple-text-selection"
+import { getArticleSelectionOffsets } from "~/lib/simple-text-selection"
 import { toast } from "~/lib/toast"
+import { extractSurroundingSentence } from "~/lib/vocab-echo"
 
 import {
   buildXProfileUrl,
@@ -22,9 +25,17 @@ import {
   htmlToPlainText,
 } from "./utils"
 
+export interface XReplyVocabLookupRequest {
+  selection: TextSelectionEvent
+  sentence: string
+  paragraph: string
+  translation: string | null
+}
+
 export interface XRepliesSectionProps {
   entryId: string
   className?: string
+  onLookupVocab?: (request: XReplyVocabLookupRequest) => void
 }
 
 interface ReplyTranslationState {
@@ -33,7 +44,37 @@ interface ReplyTranslationState {
   visible: boolean
 }
 
-export const XRepliesSection = ({ entryId, className }: XRepliesSectionProps) => {
+interface ActiveReplySelection {
+  replyId: string
+  request: XReplyVocabLookupRequest
+}
+
+const REPLY_LOOKUP_VIEWPORT_PADDING = 12
+const REPLY_LOOKUP_PILL_WIDTH = 84
+const REPLY_LOOKUP_PILL_HEIGHT = 34
+
+function clampReplyCoord(value: number, min: number, max: number): number {
+  return Math.min(Math.max(value, min), max)
+}
+
+function getReplyViewport() {
+  if (typeof window === "undefined") return { width: 1024, height: 768 }
+  const width =
+    typeof window.innerWidth === "number" &&
+    Number.isFinite(window.innerWidth) &&
+    window.innerWidth > 0
+      ? window.innerWidth
+      : 1024
+  const height =
+    typeof window.innerHeight === "number" &&
+    Number.isFinite(window.innerHeight) &&
+    window.innerHeight > 0
+      ? window.innerHeight
+      : 768
+  return { width, height }
+}
+
+export const XRepliesSection = ({ entryId, className, onLookupVocab }: XRepliesSectionProps) => {
   const actionLanguage = useActionLanguage() as SupportedActionLanguage
   const [replies, setReplies] = useState<XReplyItem[]>([])
   const [hasLoadedCache, setHasLoadedCache] = useState(false)
@@ -42,10 +83,14 @@ export const XRepliesSection = ({ entryId, className }: XRepliesSectionProps) =>
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [translations, setTranslations] = useState<Record<string, ReplyTranslationState>>({})
+  const [activeReplySelection, setActiveReplySelection] = useState<ActiveReplySelection | null>(
+    null,
+  )
 
   const currentEntryIdRef = useRef(entryId)
   currentEntryIdRef.current = entryId
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const lookupPillRef = useRef<HTMLButtonElement | null>(null)
 
   useEffect(() => {
     let active = true
@@ -56,6 +101,7 @@ export const XRepliesSection = ({ entryId, className }: XRepliesSectionProps) =>
     setErrorMessage(null)
     setCopiedId(null)
     setTranslations({})
+    setActiveReplySelection(null)
 
     void runtimeClient.x
       .getCachedReplies(entryId)
@@ -79,6 +125,93 @@ export const XRepliesSection = ({ entryId, className }: XRepliesSectionProps) =>
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
     }
   }, [])
+
+  useEffect(() => {
+    if (!onLookupVocab) {
+      setActiveReplySelection(null)
+    }
+  }, [onLookupVocab])
+
+  useEffect(() => {
+    if (!activeReplySelection) return
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setActiveReplySelection(null)
+    }
+    const handlePointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Node && lookupPillRef.current?.contains(event.target)) return
+      setActiveReplySelection(null)
+    }
+    const handleScroll = () => {
+      setActiveReplySelection(null)
+    }
+    window.addEventListener?.("keydown", handleKeyDown)
+    window.addEventListener?.("pointerdown", handlePointerDown, true)
+    window.addEventListener?.("scroll", handleScroll, true)
+    return () => {
+      window.removeEventListener?.("keydown", handleKeyDown)
+      window.removeEventListener?.("pointerdown", handlePointerDown, true)
+      window.removeEventListener?.("scroll", handleScroll, true)
+    }
+  }, [activeReplySelection])
+
+  const handleReplyMouseUp = useCallback(
+    (reply: XReplyItem, event: React.MouseEvent<HTMLDivElement>) => {
+      if (!onLookupVocab) return
+      const sel = typeof window !== "undefined" ? window.getSelection?.() : null
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+        setActiveReplySelection(null)
+        return
+      }
+      const container = event.currentTarget
+      let range: Range
+      try {
+        range = sel.getRangeAt(0)
+      } catch {
+        setActiveReplySelection(null)
+        return
+      }
+      if (!container.contains(range.startContainer) || !container.contains(range.endContainer)) {
+        return
+      }
+      const selectedText = sel.toString().trim()
+      if (!selectedText) {
+        setActiveReplySelection(null)
+        return
+      }
+      const offsets = getArticleSelectionOffsets(container, range)
+      const extracted = extractSurroundingSentence(container, range)
+      const rawRect = range.getBoundingClientRect()
+      const rect = {
+        top: rawRect.top,
+        right: rawRect.right,
+        bottom: rawRect.bottom,
+        left: rawRect.left,
+        width: rawRect.width,
+        height: rawRect.height,
+      }
+      const replyTranslationState = translations[reply.id]
+      const replyTranslation =
+        replyTranslationState?.visible && replyTranslationState.text
+          ? replyTranslationState.text
+          : extracted.translation
+
+      setActiveReplySelection({
+        replyId: reply.id,
+        request: {
+          selection: {
+            selectedText,
+            ...offsets,
+            timestamp: Date.now(),
+            rect,
+          },
+          sentence: extracted.sentence || selectedText,
+          paragraph: extracted.paragraph || selectedText,
+          translation: replyTranslation,
+        },
+      })
+    },
+    [onLookupVocab, translations],
+  )
 
   const handleFetchReplies = useCallback(
     async (forceRefresh: boolean) => {
@@ -304,12 +437,19 @@ export const XRepliesSection = ({ entryId, className }: XRepliesSectionProps) =>
                 </div>
 
                 {/* Reply HTML body (sanitized through Suhui <HTML>) */}
-                <HTML
-                  as="div"
-                  className="prose prose-sm max-w-none cursor-auto select-text text-sm leading-relaxed text-text dark:prose-invert prose-p:my-1"
+                <div
+                  data-testid="x-reply-body"
+                  onMouseUp={
+                    onLookupVocab ? (event) => handleReplyMouseUp(reply, event) : undefined
+                  }
                 >
-                  {reply.contentHtml}
-                </HTML>
+                  <HTML
+                    as="div"
+                    className="prose prose-sm max-w-none cursor-auto select-text text-sm leading-relaxed text-text dark:prose-invert prose-p:my-1"
+                  >
+                    {reply.contentHtml}
+                  </HTML>
+                </div>
 
                 {/* Inline translation output */}
                 {replyTranslation?.visible && replyTranslation.text && (
@@ -403,6 +543,51 @@ export const XRepliesSection = ({ entryId, className }: XRepliesSectionProps) =>
           })}
         </div>
       )}
+
+      {onLookupVocab &&
+        activeReplySelection &&
+        (() => {
+          const { rect } = activeReplySelection.request.selection
+          const viewport = getReplyViewport()
+          const preferredTop = rect.top - REPLY_LOOKUP_PILL_HEIGHT - 8
+          const top =
+            preferredTop >= REPLY_LOOKUP_VIEWPORT_PADDING
+              ? preferredTop
+              : Math.min(
+                  rect.bottom + 8,
+                  Math.max(
+                    REPLY_LOOKUP_VIEWPORT_PADDING,
+                    viewport.height - REPLY_LOOKUP_PILL_HEIGHT - REPLY_LOOKUP_VIEWPORT_PADDING,
+                  ),
+                )
+          const left = clampReplyCoord(
+            rect.left + rect.width / 2 - REPLY_LOOKUP_PILL_WIDTH / 2,
+            REPLY_LOOKUP_VIEWPORT_PADDING,
+            Math.max(
+              REPLY_LOOKUP_VIEWPORT_PADDING,
+              viewport.width - REPLY_LOOKUP_PILL_WIDTH - REPLY_LOOKUP_VIEWPORT_PADDING,
+            ),
+          )
+          return (
+            <button
+              ref={lookupPillRef}
+              type="button"
+              data-testid="x-reply-vocab-lookup-btn"
+              aria-label="查词"
+              style={{ top, left }}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => {
+                const { request } = activeReplySelection
+                setActiveReplySelection(null)
+                onLookupVocab(request)
+              }}
+              className="fixed z-[70] inline-flex items-center gap-1.5 rounded-full border border-border/60 bg-material-ultra-thick px-3 py-1.5 text-xs font-medium text-text shadow-lg backdrop-blur-background transition-colors hover:bg-fill"
+            >
+              <i className="i-mgc-book-6-cute-re text-sm" />
+              <span>查词</span>
+            </button>
+          )
+        })()}
     </section>
   )
 }

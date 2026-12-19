@@ -710,7 +710,10 @@ function ActiveEntryVocabEchoLayer({ entryId, source }: EntryVocabEchoLayerProps
 
   const handleNavigateContext = useCallback(
     (ctx: RuntimeVocabEchoContext) => {
-      const subscriptionView = ctx.feedId ? getSubscriptionByFeedId(ctx.feedId)?.view : undefined
+      const normalizedFeedId = ctx.feedId?.trim() || null
+      const subscriptionView = normalizedFeedId
+        ? getSubscriptionByFeedId(normalizedFeedId)?.view
+        : undefined
       const isXArticleUrl = Boolean(
         ctx.articleUrl && /^https?:\/\/(?:www\.)?(?:x\.com|twitter\.com)\//i.test(ctx.articleUrl),
       )
@@ -722,11 +725,11 @@ function ActiveEntryVocabEchoLayer({ entryId, source }: EntryVocabEchoLayerProps
       const params = new URLSearchParams()
       params.set(VOCAB_TRACEBACK_PARAM_CONTEXT, ctx.id)
       params.set(VOCAB_TRACEBACK_PARAM_SOURCE, ctx.source)
-      params.set(VOCAB_TRACEBACK_PARAM_QUOTE, ctx.quote)
+      params.set(VOCAB_TRACEBACK_PARAM_QUOTE, ctx.quote?.trim() || ctx.sentence?.trim() || "")
       closeCard()
       navigateEntry({
         entryId: `${encodeURIComponent(ctx.entryId)}?${params.toString()}`,
-        feedId: ctx.feedId,
+        feedId: normalizedFeedId,
         view,
       })
     },

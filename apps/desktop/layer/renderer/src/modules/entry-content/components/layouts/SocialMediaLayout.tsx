@@ -1,25 +1,31 @@
 import { MemoedDangerousHTMLStyle } from "@suhui/components/common/MemoedDangerousHTMLStyle.js"
 import type { SupportedActionLanguage } from "@suhui/shared"
 import { IN_ELECTRON } from "@suhui/shared/constants"
+import type { VocabContextSource } from "@suhui/shared/vocab"
 import { useEntry } from "@suhui/store/entry/hooks"
 import { useFeedById } from "@suhui/store/feed/hooks"
 import { runtimeClient } from "@suhui/store/runtime"
 import { translationSyncService } from "@suhui/store/translation/store"
 import { cn } from "@suhui/utils/utils"
-import { useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 
 import { useEntryIsInReadability } from "~/atoms/readability"
-import { useActionLanguage } from "~/atoms/settings/general"
+import { useActionLanguage, useGeneralSettingKey } from "~/atoms/settings/general"
 import { useUISettingKey } from "~/atoms/settings/ui"
 import { ErrorBoundary } from "~/components/common/ErrorBoundary"
 import { ShadowDOM } from "~/components/common/ShadowDOM"
 import { Media } from "~/components/ui/media/Media"
 import { readableContentMaxWidthClassName } from "~/constants/ui"
+import { locateHighlightRanges } from "~/lib/highlight-range"
 import type { TextSelectionEvent } from "~/lib/simple-text-selection"
 import { toast } from "~/lib/toast"
+import { extractSurroundingSentence } from "~/lib/vocab-echo"
+import { EntryVocabEchoLayer } from "~/modules/vocab/EntryVocabEchoLayer"
+import { VocabLookupPopover } from "~/modules/vocab/VocabLookupPopover"
 import { isXEntry, resolveXExternalUrl } from "~/modules/x/utils"
 import { XAccountBanner } from "~/modules/x/XAccountBanner"
+import type { XReplyVocabLookupRequest } from "~/modules/x/XRepliesSection"
 import { XRepliesSection } from "~/modules/x/XRepliesSection"
 import { WrappedElementProvider } from "~/providers/wrapped-element-provider"
 
@@ -32,6 +38,45 @@ import { AuthorHeader } from "./shared/AuthorHeader"
 import { ContentBody } from "./shared/ContentBody"
 import { shouldDisableInlineMediaInSocialLayout } from "./social-media-layout-utils"
 import type { EntryLayoutProps } from "./types"
+
+type VocabLookupState = {
+  selection: TextSelectionEvent
+  sentence: string
+  paragraph: string
+  translation: string | null
+  source: VocabContextSource
+}
+
+function resolveSelectedRange(
+  root: ParentNode,
+  article: Element,
+  selected: TextSelectionEvent,
+): Range | null {
+  const candidates = [
+    (root as unknown as Document).getSelection?.(),
+    typeof document !== "undefined" ? document.getSelection?.() : null,
+  ]
+  const expected = selected.selectedText.trim().replaceAll(/\s+/g, " ")
+  for (const sel of candidates) {
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) continue
+    try {
+      const range = sel.getRangeAt(0)
+      if (!article.contains(range.startContainer)) continue
+      const rangeText = range.toString().trim().replaceAll(/\s+/g, " ")
+      if (rangeText === expected) return range
+    } catch {
+      // Ignore invalid ranges
+    }
+  }
+  const [located] = locateHighlightRanges(article, [
+    {
+      quote: selected.selectedText,
+      prefix: selected.prefix,
+      suffix: selected.suffix,
+    },
+  ])
+  return located ?? null
+}
 
 export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
   entryId,
@@ -49,9 +94,12 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
 
   const { t } = useTranslation()
   const actionLanguage = useActionLanguage() as SupportedActionLanguage
+  const vocabLearningEnabled = useGeneralSettingKey("vocabLearningEnabled") === true
   const isInReadability = useEntryIsInReadability(entryId)
   const customCSS = useUISettingKey("customCSS")
   const [selection, setSelection] = useState<TextSelectionEvent | null>(null)
+  const [vocabLookup, setVocabLookup] = useState<VocabLookupState | null>(null)
+  const articleAnchorRef = useRef<HTMLSpanElement>(null)
   const { highlights } = useEntryAnnotations(entryId)
   const source = isInReadability ? "readability" : "rss"
 
@@ -63,6 +111,48 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
       .then(() => refreshEntryAnnotations(entryId))
       .catch(() => {})
   }, [entryId])
+
+  useEffect(() => {
+    setVocabLookup(null)
+  }, [entryId, source, vocabLearningEnabled])
+
+  const handleLookupVocab = useCallback(
+    (selected: TextSelectionEvent) => {
+      const anchor = articleAnchorRef.current
+      const root = anchor?.getRootNode() as ParentNode | undefined
+      const article =
+        root && typeof root.querySelector === "function" ? root.querySelector("article") : null
+      const range = root && article ? resolveSelectedRange(root, article, selected) : null
+      const extracted =
+        article && range
+          ? extractSurroundingSentence(article, range)
+          : {
+              sentence: selected.selectedText,
+              paragraph: selected.selectedText,
+              translation: null,
+            }
+      setVocabLookup({
+        selection: selected,
+        sentence: extracted.sentence,
+        paragraph: extracted.paragraph,
+        translation: extracted.translation,
+        source,
+      })
+      setSelection(null)
+    },
+    [source],
+  )
+
+  const handleLookupReplyVocab = useCallback((request: XReplyVocabLookupRequest) => {
+    setVocabLookup({
+      selection: request.selection,
+      sentence: request.sentence,
+      paragraph: request.paragraph,
+      translation: request.translation,
+      source: "x_reply",
+    })
+    setSelection(null)
+  }, [])
 
   const paintedHighlights = useMemo(
     () => highlights.filter((item) => item.status === "active" && item.source === source),
@@ -127,13 +217,18 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
                   noMedia={disableInlineMedia}
                 />
               </article>
+              <span ref={articleAnchorRef} aria-hidden style={{ display: "none" }} />
               <EntryHighlightLayer highlights={paintedHighlights} />
+              {vocabLearningEnabled ? (
+                <EntryVocabEchoLayer entryId={entryId} source={source} />
+              ) : null}
             </ShadowDOM>
 
             <TextSelectionToolbar
               entryId={entryId}
               selection={selection}
               onRequestClose={() => setSelection(null)}
+              onLookupVocab={vocabLearningEnabled ? handleLookupVocab : undefined}
               onTranslate={
                 IN_ELECTRON
                   ? async (selected) => {
@@ -171,6 +266,18 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
                 }
               }}
             />
+            {vocabLearningEnabled && vocabLookup ? (
+              <VocabLookupPopover
+                entryId={entryId}
+                source={vocabLookup.source}
+                selection={vocabLookup.selection}
+                sentence={vocabLookup.sentence}
+                paragraph={vocabLookup.paragraph}
+                translation={vocabLookup.translation}
+                targetLanguage={actionLanguage}
+                onClose={() => setVocabLookup(null)}
+              />
+            ) : null}
           </ErrorBoundary>
         </div>
       </WrappedElementProvider>
@@ -191,7 +298,12 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
         ))}
 
       {/* On-demand Top Replies for X entries */}
-      {xEntry && <XRepliesSection entryId={entryId} />}
+      {xEntry && (
+        <XRepliesSection
+          entryId={entryId}
+          onLookupVocab={vocabLearningEnabled ? handleLookupReplyVocab : undefined}
+        />
+      )}
 
       <DeferredEntryAnnotationsPanel entryId={entryId} key={entryId} />
     </div>

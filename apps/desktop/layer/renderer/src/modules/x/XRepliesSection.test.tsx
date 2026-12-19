@@ -222,4 +222,78 @@ describe("XRepliesSection", () => {
     })
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("X_AUTH_EXPIRED")
   })
+
+  it("shows floating 查词 button when text is selected inside a reply and forwards extracted sentence + inline translation", async () => {
+    getCachedRepliesSpy.mockResolvedValueOnce([sampleReply])
+    const onLookupVocab = vi.fn()
+
+    await act(async () =>
+      root.render(<XRepliesSection entryId="entry-x-1" onLookupVocab={onLookupVocab} />),
+    )
+
+    // Enable inline translation first so lookup captures translated text too
+    await act(async () => {
+      findButton("翻译")!.click()
+    })
+
+    const replyBody = container.querySelector('[data-testid="x-reply-body"]') as HTMLDivElement
+    const htmlDiv = replyBody.querySelector('[data-testid="sanitized-html"]') as HTMLDivElement
+    const textNode = htmlDiv.firstChild as Text
+    expect(textNode).not.toBeNull()
+
+    const start = textNode.data.indexOf("transformer")
+    const range = document.createRange()
+    range.setStart(textNode, start)
+    range.setEnd(textNode, start + "transformer".length)
+    range.getBoundingClientRect = () =>
+      ({
+        top: 120,
+        right: 220,
+        bottom: 140,
+        left: 120,
+        width: 100,
+        height: 20,
+        x: 120,
+        y: 120,
+        toJSON: () => ({}),
+      }) as DOMRect
+
+    const originalGetSelection = window.getSelection
+    window.getSelection = () =>
+      ({
+        isCollapsed: false,
+        rangeCount: 1,
+        getRangeAt: () => range,
+        toString: () => "transformer",
+      }) as unknown as Selection
+
+    try {
+      await act(async () => {
+        replyBody.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }))
+      })
+
+      const lookupBtn = container.querySelector(
+        '[data-testid="x-reply-vocab-lookup-btn"]',
+      ) as HTMLButtonElement | null
+      expect(lookupBtn).not.toBeNull()
+      expect(lookupBtn?.textContent).toContain("查词")
+
+      await act(async () => {
+        lookupBtn!.click()
+      })
+
+      expect(onLookupVocab).toHaveBeenCalledWith(
+        expect.objectContaining({
+          selection: expect.objectContaining({
+            selectedText: "transformer",
+          }),
+          sentence: expect.stringContaining("transformer"),
+          translation: "对 Transformer 注意力的精彩拆解！",
+        }),
+      )
+      expect(container.querySelector('[data-testid="x-reply-vocab-lookup-btn"]')).toBeNull()
+    } finally {
+      window.getSelection = originalGetSelection
+    }
+  })
 })

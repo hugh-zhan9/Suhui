@@ -15,6 +15,8 @@ let mockEntry: {
 } | null = null
 
 let mockFeed: { id: string; url: string; title?: string } | null = null
+let mockVocabLearningEnabled = false
+let mockTweetHtml = "<p>Hello tweet text</p>"
 let mockHighlights: Array<{
   id: string
   quote: string
@@ -26,6 +28,8 @@ let mockHighlights: Array<{
 
 const shadowDomSpy = vi.fn()
 const highlightLayerSpy = vi.fn()
+const echoLayerSpy = vi.fn()
+const vocabLookupPopoverSpy = vi.fn()
 const toolbarSpy = vi.fn()
 const repliesSpy = vi.fn()
 const accountBannerSpy = vi.fn()
@@ -71,6 +75,8 @@ vi.mock("~/atoms/readability", () => ({
 
 vi.mock("~/atoms/settings/general", () => ({
   useActionLanguage: () => "zh-CN",
+  useGeneralSettingKey: (key: string) =>
+    key === "vocabLearningEnabled" ? mockVocabLearningEnabled : false,
 }))
 
 vi.mock("~/atoms/settings/ui", () => ({
@@ -112,6 +118,20 @@ vi.mock("../EntryHighlightLayer", () => ({
   },
 }))
 
+vi.mock("~/modules/vocab/EntryVocabEchoLayer", () => ({
+  EntryVocabEchoLayer: (props: any) => {
+    echoLayerSpy(props)
+    return <div data-testid="vocab-echo-layer" />
+  },
+}))
+
+vi.mock("~/modules/vocab/VocabLookupPopover", () => ({
+  VocabLookupPopover: (props: any) => {
+    vocabLookupPopoverSpy(props)
+    return <div data-testid="vocab-lookup-popover" />
+  },
+}))
+
 vi.mock("../selection/TextSelectionToolbar", () => ({
   TextSelectionToolbar: (props: any) => {
     toolbarSpy(props)
@@ -131,9 +151,11 @@ vi.mock("./shared/AuthorHeader", () => ({
 
 vi.mock("./shared/ContentBody", () => ({
   ContentBody: ({ entryId }: { entryId: string }) => (
-    <div data-testid="content-body" data-entry-id={entryId}>
-      Hello tweet text
-    </div>
+    <div
+      data-testid="content-body"
+      data-entry-id={entryId}
+      dangerouslySetInnerHTML={{ __html: mockTweetHtml }}
+    />
   ),
 }))
 
@@ -163,6 +185,8 @@ describe("SocialMediaLayout", () => {
 
   beforeEach(() => {
     ;(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true
+    mockVocabLearningEnabled = false
+    mockTweetHtml = "<p>Hello tweet text</p>"
     mockEntry = {
       feedId: "feed-x-1",
       url: "https://x.com/karpathy/status/1800000001",
@@ -236,8 +260,10 @@ describe("SocialMediaLayout", () => {
 
     // On-demand replies & warning banner rendered for X entries
     expect(accountBannerSpy).toHaveBeenCalled()
-    expect(repliesSpy).toHaveBeenCalledWith({ entryId: "entry-x-1" })
+    expect(repliesSpy).toHaveBeenCalledWith({ entryId: "entry-x-1", onLookupVocab: undefined })
     expect(container.querySelector('[data-testid="tweet-media"]')).not.toBeNull()
+    expect(echoLayerSpy).not.toHaveBeenCalled()
+    expect(toolbarSpy.mock.calls.at(-1)?.[0]?.onLookupVocab).toBeUndefined()
   })
 
   it("wires TextSelectionToolbar translate and highlight actions with copyable error handling", async () => {
@@ -329,5 +355,77 @@ describe("SocialMediaLayout", () => {
     // Selection toolbar & highlight layer still work for all SocialMedia entries!
     expect(shadowDomSpy).toHaveBeenCalled()
     expect(toolbarSpy).toHaveBeenCalled()
+  })
+
+  it("mounts EntryVocabEchoLayer inside ShadowDOM and wires VocabLookupPopover for tweet body and X replies when vocabLearningEnabled is true", async () => {
+    mockVocabLearningEnabled = true
+    mockTweetHtml =
+      `<p>Shipping fast matters. We built resilient inference pipelines for X threads.</p>` +
+      `<p data-suhui-translation="true">快速发布很重要。我们为 X 讨论串构建了有韧性的推理管线。</p>`
+
+    await act(async () => root.render(<SocialMediaLayout entryId="entry-x-1" />))
+
+    // EntryVocabEchoLayer is mounted inside ShadowDOM with source="rss"
+    const shadow = container.querySelector('[data-testid="shadow-dom"]')
+    expect(shadow?.querySelector('[data-testid="vocab-echo-layer"]')).not.toBeNull()
+    expect(echoLayerSpy).toHaveBeenCalledWith({ entryId: "entry-x-1", source: "rss" })
+
+    // TextSelectionToolbar receives onLookupVocab -> extracts sentence & bilingual translation
+    const onLookupVocab = toolbarSpy.mock.calls.at(-1)?.[0]?.onLookupVocab
+    expect(onLookupVocab).toBeTypeOf("function")
+
+    await act(async () => {
+      onLookupVocab({
+        selectedText: "resilient",
+        prefix: "We built ",
+        suffix: " inference pipelines",
+        startOffset: 31,
+        endOffset: 40,
+        timestamp: 100,
+        rect: { top: 40, right: 120, bottom: 60, left: 40, width: 80, height: 20 },
+      })
+    })
+
+    expect(vocabLookupPopoverSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        entryId: "entry-x-1",
+        source: "rss",
+        sentence: "We built resilient inference pipelines for X threads.",
+        translation: "快速发布很重要。我们为 X 讨论串构建了有韧性的推理管线。",
+        targetLanguage: "zh-CN",
+      }),
+    )
+
+    // XRepliesSection also receives onLookupVocab and opens VocabLookupPopover with source="x_reply"
+    const replyOnLookup = repliesSpy.mock.calls.at(-1)?.[0]?.onLookupVocab
+    expect(replyOnLookup).toBeTypeOf("function")
+
+    await act(async () => {
+      replyOnLookup({
+        selection: {
+          selectedText: "transformer",
+          timestamp: 200,
+          rect: { top: 180, right: 260, bottom: 200, left: 180, width: 80, height: 20 },
+        },
+        sentence: "Great breakdown of transformer attention!",
+        paragraph: "Great breakdown of transformer attention!",
+        translation: "对 Transformer 注意力的精彩拆解！",
+      })
+    })
+
+    expect(vocabLookupPopoverSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        entryId: "entry-x-1",
+        source: "x_reply",
+        sentence: "Great breakdown of transformer attention!",
+        translation: "对 Transformer 注意力的精彩拆解！",
+        targetLanguage: "zh-CN",
+      }),
+    )
+
+    // Closing popover unmounts it
+    const onClose = vocabLookupPopoverSpy.mock.calls.at(-1)?.[0]?.onClose
+    await act(async () => onClose())
+    expect(container.querySelector('[data-testid="vocab-lookup-popover"]')).toBeNull()
   })
 })
