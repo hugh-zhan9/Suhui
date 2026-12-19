@@ -206,8 +206,51 @@ describe("translation provider configuration", () => {
     const persisted = stored.get("translationProviderConfig") as any
     expect(persisted.deepl.encryptedApiKey).not.toContain("deepl-secret")
     expect(persisted.openAICompatible.encryptedApiKey).not.toContain("ai-secret")
+    expect(persisted.deepl.encryptedApiKey).toMatch(/^v1:/)
+    expect(persisted.openAICompatible.encryptedApiKey).toMatch(/^v1:/)
     expect(JSON.stringify(view)).not.toContain("secret")
     expect(purgeAllForMaintenance).not.toHaveBeenCalled()
+  })
+
+  it("auto-migrates a legacy safeStorage API key to local v1 storage on first use without re-querying Keychain", async () => {
+    const decryptSpy = vi.spyOn(safeStorage, "decryptString")
+    stored.set("translationProviderConfig", {
+      provider: "openai-compatible",
+      deepl: { baseUrl: "https://api-free.deepl.com" },
+      openAICompatible: {
+        baseUrl: "https://ai.example.com/v1",
+        encryptedApiKey: Buffer.from("encrypted:migrated-secret").toString("base64"),
+        model: "translation-model",
+      },
+    })
+    translationSessionFetch.mockResolvedValue(
+      new Response(JSON.stringify({ choices: [{ message: { content: "你好" } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    )
+
+    try {
+      await entryTranslationApplicationService.testConfig()
+      expect(decryptSpy).toHaveBeenCalledOnce()
+
+      const migrated = (stored.get("translationProviderConfig") as any).openAICompatible
+        .encryptedApiKey
+      expect(migrated).toMatch(/^v1:/)
+      expect(migrated).not.toContain("migrated-secret")
+
+      translationSessionFetch.mockResolvedValue(
+        new Response(JSON.stringify({ choices: [{ message: { content: "你好2" } }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      await entryTranslationApplicationService.testConfig()
+      // Second call decrypts from local app data and never hits safeStorage again.
+      expect(decryptSpy).toHaveBeenCalledOnce()
+    } finally {
+      decryptSpy.mockRestore()
+    }
   })
 
   it("persists an explicit Responses protocol and returns it to the renderer", async () => {

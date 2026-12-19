@@ -16,6 +16,7 @@ import type {
 import type { StoredTranslationProviderConfig } from "~/lib/store"
 import { store } from "~/lib/store"
 import { DBManager } from "~/manager/db"
+import { isLocalSecretCipher } from "~/runtime/local-secret"
 import { getMainRuntime } from "~/runtime/registry"
 
 import type { TranslationTrace } from "./diagnostics"
@@ -136,6 +137,34 @@ const toView = (config: StoredTranslationProviderConfig): TranslationProviderCon
   },
 })
 
+const decryptAndMigrateApiKey = (
+  provider: "deepl" | "openAICompatible",
+  config: StoredTranslationProviderConfig,
+) => {
+  const cipher = config[provider].encryptedApiKey
+  if (!cipher) return ""
+  const plain = decrypt(cipher)
+  if (plain && !isLocalSecretCipher(cipher)) {
+    try {
+      const migratedCipher = encrypt(plain)
+      const latest = getStoredConfig()
+      if (latest[provider].encryptedApiKey === cipher) {
+        store.set("translationProviderConfig", {
+          ...latest,
+          [provider]: {
+            ...latest[provider],
+            encryptedApiKey: migratedCipher,
+          },
+        })
+        config[provider].encryptedApiKey = migratedCipher
+      }
+    } catch {
+      // Best-effort migration: never break an active translation request.
+    }
+  }
+  return plain
+}
+
 const runtimeConfig = (
   config: StoredTranslationProviderConfig,
 ): TranslationProviderRuntimeConfig =>
@@ -143,12 +172,12 @@ const runtimeConfig = (
     ? {
         provider: "deepl",
         baseUrl: normalizeBaseUrl(config.deepl.baseUrl),
-        apiKey: decrypt(config.deepl.encryptedApiKey),
+        apiKey: decryptAndMigrateApiKey("deepl", config),
       }
     : {
         provider: "openai-compatible",
         baseUrl: normalizeBaseUrl(config.openAICompatible.baseUrl),
-        apiKey: decrypt(config.openAICompatible.encryptedApiKey),
+        apiKey: decryptAndMigrateApiKey("openAICompatible", config),
         model: config.openAICompatible.model,
         apiProtocol: config.openAICompatible.apiProtocol ?? "chat-completions",
       }

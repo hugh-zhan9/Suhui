@@ -10,6 +10,7 @@ it("keeps shared server modules free of Electron imports", () => {
   const files = [
     "runtime/types.ts",
     "runtime/registry.ts",
+    "runtime/local-secret.ts",
     "runtime/node-runtime.ts",
     "runtime/data-dir-lock.ts",
     "lib/store.ts",

@@ -7,6 +7,7 @@ import Store from "electron-store"
 
 import { store } from "../lib/store"
 import { LOCAL_FEED_REFRESH_COMPLETED_CHANNEL } from "../manager/local-feed-refresh-events"
+import { createLocalSecretCipher, isLocalSecretCipher } from "./local-secret"
 import { setMainRuntime } from "./registry"
 import type { MainRuntime, RuntimeLogger, RuntimeStoreData } from "./types"
 
@@ -16,6 +17,12 @@ export function createElectronRuntime(overrides?: {
   const electron = overrides?.electron ?? electronModule
   let electronStore: Store<RuntimeStoreData> | undefined
   const getStore = () => (electronStore ??= new Store<RuntimeStoreData>({ name: "db" }))
+  const localSecretCipher = createLocalSecretCipher({
+    getDataDir: () =>
+      "app" in electron && typeof electron.app?.getPath === "function"
+        ? electron.app.getPath("userData")
+        : undefined,
+  })
 
   let logger: RuntimeLogger | undefined
   let directSessionPromise: Promise<Session> | undefined
@@ -102,9 +109,20 @@ export function createElectronRuntime(overrides?: {
         credentials: "omit",
       })
     },
-    isSecretEncryptionAvailable: () => electron.safeStorage.isEncryptionAvailable(),
-    encryptSecret: (plain) => electron.safeStorage.encryptString(plain).toString("base64"),
-    decryptSecret: (cipher) => electron.safeStorage.decryptString(Buffer.from(cipher, "base64")),
+    isSecretEncryptionAvailable: () => true,
+    encryptSecret: (plain) => localSecretCipher.encryptSecret(plain),
+    decryptSecret(cipher) {
+      if (isLocalSecretCipher(cipher)) {
+        return localSecretCipher.decryptSecret(cipher)
+      }
+      // One-time compatibility fallback for legacy safeStorage ciphertexts stored
+      // before migrating to local app-data encryption; callers immediately re-encrypt
+      // into the local `v1:` format so macOS Keychain is not queried again.
+      if (!("safeStorage" in electron) || !electron.safeStorage?.isEncryptionAvailable()) {
+        throw new Error("无法读取旧版钥匙串中的翻译 API Key，请在翻译设置中重新保存 API Key")
+      }
+      return electron.safeStorage.decryptString(Buffer.from(cipher, "base64"))
+    },
     getAppearance: () => electron.nativeTheme.themeSource,
     setAppearance: (value) => {
       electron.nativeTheme.themeSource = value

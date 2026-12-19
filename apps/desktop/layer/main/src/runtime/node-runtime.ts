@@ -1,8 +1,9 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto"
+import { randomUUID } from "node:crypto"
 import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { format } from "node:util"
 
+import { createLocalSecretCipher } from "./local-secret"
 import type { MainRuntime, RuntimeLogger, RuntimeStore, RuntimeStoreData } from "./types"
 
 export function createNodeRuntime(options?: {
@@ -61,27 +62,10 @@ export function createNodeRuntime(options?: {
     getLogFilePath: () => logFilePath,
   }
 
-  const secretKeyPath = join(dataDir, ".secret-key")
-  const readOrCreateSecret = () => {
-    try {
-      return readFileSync(secretKeyPath, "utf8")
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
-    }
-    const secret = randomBytes(32).toString("hex")
-    try {
-      writeFileSync(secretKeyPath, secret, { mode: 0o600, flag: "wx" })
-      return secret
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
-      return readFileSync(secretKeyPath, "utf8")
-    }
-  }
-  let key: Buffer | undefined
-  const getKey = () =>
-    (key ??= createHash("sha256")
-      .update(options?.secretKey || process.env.SUHUI_SECRET_KEY || readOrCreateSecret())
-      .digest())
+  const localSecretCipher = createLocalSecretCipher({
+    getDataDir: () => dataDir,
+    secretKey: options?.secretKey || process.env.SUHUI_SECRET_KEY,
+  })
 
   return {
     kind: "server",
@@ -99,23 +83,8 @@ export function createNodeRuntime(options?: {
     },
     fetchTranslation: (input, init) => globalThis.fetch(input, { ...init, credentials: "omit" }),
     isSecretEncryptionAvailable: () => true,
-    encryptSecret(plain) {
-      const iv = randomBytes(12)
-      const cipher = createCipheriv("aes-256-gcm", getKey(), iv)
-      const encrypted = Buffer.concat([cipher.update(plain, "utf8"), cipher.final()])
-      return `v1:${Buffer.concat([iv, cipher.getAuthTag(), encrypted]).toString("base64")}`
-    },
-    decryptSecret(cipher) {
-      const encoded = cipher.slice(3)
-      const data = Buffer.from(encoded, "base64")
-      if (!cipher.startsWith("v1:") || data.length < 28 || data.toString("base64") !== encoded) {
-        throw new Error("Invalid encrypted secret")
-      }
-
-      const decipher = createDecipheriv("aes-256-gcm", getKey(), data.subarray(0, 12))
-      decipher.setAuthTag(data.subarray(12, 28))
-      return Buffer.concat([decipher.update(data.subarray(28)), decipher.final()]).toString("utf8")
-    },
+    encryptSecret: (plain) => localSecretCipher.encryptSecret(plain),
+    decryptSecret: (cipher) => localSecretCipher.decryptSecret(cipher),
     getAppearance: () => store.get("appearance") ?? "system",
     setAppearance: (value) => store.set("appearance", value),
     showErrorBox: (title, content) => logger.error(title, content),
