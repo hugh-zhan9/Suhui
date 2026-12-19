@@ -24,10 +24,13 @@ import { feedRepairService } from "~/application/feed/repair-service"
 import { feedApplicationService } from "~/application/feed/service"
 import { localReadingPipeline } from "~/application/local-reading/pipeline"
 import { subscriptionApplicationService } from "~/application/subscription/service"
+import { X_DEFAULT_FEED_VIEW } from "~/application/x/service"
+import { isCanonicalXSourceUrl } from "~/application/x/url"
 import { store } from "~/lib/store"
 import { logger } from "~/logger"
 import { DBManager } from "~/manager/db"
 import type { DbType } from "~/manager/db-config"
+import { FeedRefreshService } from "~/manager/feed-refresh"
 import { broadcastLocalFeedRefreshCompleted } from "~/manager/local-feed-refresh-events"
 import { appendRefreshAuditTrace } from "~/manager/refresh-audit-log"
 import { drainPendingOps } from "~/manager/sync-applier"
@@ -36,7 +39,7 @@ import { debugStartupReadTrace } from "~/startup-read-trace"
 
 import { mapExecuteResult } from "./db-execute-result"
 import { fetchFeedUrl } from "./feed-fetch"
-import { resolveFeedDocument } from "./feed-source-resolver"
+import { parseXSourceInput, resolveFeedDocument } from "./feed-source-resolver"
 import {
   defaultPreviewFeedView,
   feedDiscoveryCandidateMaxRedirects,
@@ -84,16 +87,20 @@ type RefreshInvocationMeta = {
 type BatchRefreshResult = {
   feedId: string
   ok: boolean
+  skipped?: boolean
   entriesCount?: number
   error?: string
 }
+
+const isAutoRefreshSource = (source: RefreshSource) =>
+  source === "startup-auto" || source === "interval-auto"
 
 const collectSuccessfulBatchFeedIds = (results: BatchRefreshResult[]) => {
   const seen = new Set<string>()
   const feedIds: string[] = []
   for (const result of results) {
     const feedId = result.feedId.trim()
-    if (!result.ok || !feedId || seen.has(feedId)) continue
+    if (!result.ok || result.skipped || !feedId || seen.has(feedId)) continue
     seen.add(feedId)
     feedIds.push(feedId)
   }
@@ -507,12 +514,21 @@ export class DbService extends IpcService {
     })
     try {
       await this.waitForDatabase()
+      const resolvedView =
+        typeof form.view === "number" && Number.isFinite(form.view)
+          ? form.view
+          : parseXSourceInput(form.url)
+            ? X_DEFAULT_FEED_VIEW
+            : defaultPreviewFeedView
       refreshLog("info", trace, "add.start", {
-        view: form.view,
+        view: resolvedView,
         category: form.category || null,
         customTitle: form.title || null,
       })
-      const result = await subscriptionApplicationService.createSubscription(form)
+      const result = await subscriptionApplicationService.createSubscription({
+        ...form,
+        view: resolvedView,
+      })
       RemoteServerManager.broadcast(
         "subscriptions.updated",
         createEntryChangeEventV1({
@@ -642,6 +658,47 @@ export class DbService extends IpcService {
         title: existingFeed.title || null,
         ownerUserId: existingFeed.ownerUserId || null,
       })
+
+      if (isCanonicalXSourceUrl(existingFeed.url)) {
+        const mode = isAutoRefreshSource(trace.source) ? "auto" : "manual"
+        const trigger = mode === "auto" ? "background" : "manual"
+        const xResult = await FeedRefreshService.refreshXFeedRecord(
+          existingFeed,
+          feedId,
+          mode,
+          trigger,
+        )
+        if (xResult.skipped) {
+          refreshLog("info", trace, "refresh.x_skipped", {
+            reason: "x_background_poll_policy",
+          })
+          return xResult
+        }
+        refreshLog("info", trace, "refresh.completed", {
+          entriesCount: xResult.entriesCount,
+        })
+        if (meta?.batchTraceId) return xResult
+
+        const changeSet = createEntryChangeEventV1({
+          batchId: trace.traceId,
+          reason: "refresh",
+          source: trace.source,
+          scope: "feeds",
+          feedIds: [feedId],
+          refreshed: 1,
+          failed: 0,
+          completedAt: Date.now(),
+          feedId,
+        })
+        broadcastLocalFeedRefreshCompleted(changeSet)
+        RemoteServerManager.broadcast("entries.updated", changeSet)
+        recordRefreshBatchEventCount(changeSet.batchId, 1)
+        return {
+          ...xResult,
+          batchId: changeSet.batchId,
+          changeSet,
+        }
+      }
 
       const preview = await this.buildPreviewData(existingFeed.url, feedId, false, false, trace, {
         allowDiscovery: false,
@@ -802,7 +859,7 @@ export class DbService extends IpcService {
             updatedAt: true,
           },
         })
-        if (existingFeed) {
+        if (existingFeed && !isCanonicalXSourceUrl(existingFeed.url)) {
           await FeedService.upsertMany([buildFailedFeed(existingFeed as any, reason)] as any)
           refreshLog("warn", trace, "refresh.persist_failure_state", {
             reason,
@@ -918,12 +975,22 @@ export class DbService extends IpcService {
           localFeedRefreshRequestTimeoutMs + 5_000,
           `refreshFeed(${current.id})`,
         )
-        results.push({
-          feedId: current.id,
-          ok: true,
-          entriesCount: result.entriesCount,
-        })
-        refreshLog("info", batchTrace, "batch.feed_completed", {
+        const skipped = "skipped" in result && result.skipped === true
+        results.push(
+          skipped
+            ? {
+                feedId: current.id,
+                ok: true,
+                skipped: true,
+                entriesCount: 0,
+              }
+            : {
+                feedId: current.id,
+                ok: true,
+                entriesCount: result.entriesCount,
+              },
+        )
+        refreshLog("info", batchTrace, skipped ? "batch.feed_skipped" : "batch.feed_completed", {
           targetFeedId: current.id,
           entriesCount: result.entriesCount,
         })
@@ -950,7 +1017,7 @@ export class DbService extends IpcService {
 
     const batchResult = {
       total: localFeeds.length,
-      refreshed: results.filter((result) => result.ok).length,
+      refreshed: results.filter((result) => result.ok && !result.skipped).length,
       failed: results.filter((result) => !result.ok).length,
       results,
     }

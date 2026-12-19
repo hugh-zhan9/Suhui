@@ -1,3 +1,5 @@
+import { isCanonicalXSourceUrl, parseXSourceUrl } from "~/application/x/url"
+
 import { parseSiteScrapeUrl, SITE_SCRAPE_PROTOCOL } from "./site-scrape-url"
 
 type FeedLike = {
@@ -10,17 +12,34 @@ const STANDARD_SITE_FEED_FILENAME = /^(?:feed|rss|rss2|atom|index)(?:\.(?:xml|rs
 
 export const normalizeFeedUrlForDedup = (value?: string | null): string | null => {
   if (!value) return null
+  const trimmed = value.trim()
+  if (!trimmed) return null
 
   // sitescrape: carries an opaque target url, so normalize the target and keep
   // the prefix; a scraped source must never dedup against a real feed url
-  const scrapeTarget = parseSiteScrapeUrl(value)
+  const scrapeTarget = parseSiteScrapeUrl(trimmed)
   if (scrapeTarget) {
     const normalizedTarget = normalizeFeedUrlForDedup(scrapeTarget)
     return normalizedTarget && `${SITE_SCRAPE_PROTOCOL}${normalizedTarget}`
   }
 
+  // Preserve x:// URLs intact as unique canonical dedup keys without collapsing
+  // distinct timelines, lists, bookmarks, or user feeds (or colliding with rsshub://).
+  if (/^x:\/\//i.test(trimmed)) {
+    const parsedX = parseXSourceUrl(trimmed)
+    if (parsedX) return parsedX.canonicalUrl
+    try {
+      const url = new URL(trimmed)
+      url.hash = ""
+      const pathname = url.pathname.replace(/\/+$/, "").toLowerCase()
+      return `x://${url.host.toLowerCase()}${pathname}${url.search}`
+    } catch {
+      return trimmed.replace(/\/+$/, "").toLowerCase()
+    }
+  }
+
   try {
-    const url = new URL(value)
+    const url = new URL(trimmed)
     url.hash = ""
     const pathname = url.pathname.replace(/\/+$/, "")
     if (url.protocol === "rsshub:") {
@@ -31,7 +50,7 @@ export const normalizeFeedUrlForDedup = (value?: string | null): string | null =
     url.search = ""
     return `${url.protocol}//${url.host.toLowerCase()}${pathname}`
   } catch {
-    return value.trim().replace(/\/+$/, "")
+    return trimmed.replace(/\/+$/, "")
   }
 }
 
@@ -58,7 +77,8 @@ const getStandardFeedAliasScope = (
   feedUrl?: string | null,
   siteUrl?: string | null,
 ): string | null => {
-  if (!feedUrl || parseSiteScrapeUrl(feedUrl)) return null
+  if (!feedUrl || parseSiteScrapeUrl(feedUrl) || isCanonicalXSourceUrl(feedUrl)) return null
+  if (/^x:\/\//i.test(feedUrl.trim())) return null
 
   try {
     const parsedFeed = new URL(feedUrl)
