@@ -407,26 +407,28 @@ describe("VocabLibraryPage", () => {
   })
 
   it("supports inline AI note editing, AI Context Explain, status quick-toggle, and delete with suhui:vocab-updated events", async () => {
-    const initial = makeItem()
-    listVocab.mockResolvedValue(makePage([initial]))
-    updateVocab.mockImplementation(async (_id: string, patch: any) => ({
-      ...initial,
-      ...patch,
-    }))
-    explainInContext.mockResolvedValue({
-      explanation: {
-        term: "ran",
-        lang: "en",
-        contextMeaning: "执行了某项基准测试",
-        slangOrNuance: null,
-        grammarNotes: "run 的过去式",
-        examples: ["We ran the tests."],
-        rawMarkdown: "## 语境解析\n执行了某项基准测试",
-      },
-      savedItem: {
-        ...initial,
-        aiNote: "在工程语境中常指执行基准测试或程序。\n\n---\n\n## 语境解析\n执行了某项基准测试",
-      },
+    let currentItem = makeItem()
+    listVocab.mockImplementation(async () => makePage([currentItem]))
+    updateVocab.mockImplementation(async (_id: string, patch: any) => {
+      currentItem = { ...currentItem, ...patch }
+      return currentItem
+    })
+    explainInContext.mockImplementation(async () => {
+      const nextNote =
+        "自定义笔记内容\n\n---\n\n### 语境释义\n执行了某项基准测试\n\n### 例句\n- We **ran** the `benchmark`."
+      currentItem = { ...currentItem, aiNote: nextNote }
+      return {
+        explanation: {
+          term: "ran",
+          lang: "en",
+          contextMeaning: "执行了某项基准测试",
+          slangOrNuance: null,
+          grammarNotes: "run 的过去式",
+          examples: ["We ran the tests."],
+          rawMarkdown: "### 语境释义\n执行了某项基准测试",
+        },
+        savedItem: currentItem,
+      }
     })
     deleteVocab.mockResolvedValue(true)
 
@@ -437,9 +439,26 @@ describe("VocabLibraryPage", () => {
       await render()
       await settle()
 
-      // Edit inline note & save
+      // Default view for saved note: formatted preview + Saved badge + Edit Note (no disabled Save button)
+      expect(container.querySelector("textarea")).toBeNull()
+      expect(
+        container.querySelector('[data-testid="vocab-ai-note-preview"]')?.textContent,
+      ).toContain("在工程语境中常指执行基准测试或程序。")
+      expect(
+        container.querySelector('[data-testid="vocab-ai-note-saved-badge"]')?.textContent,
+      ).toContain("已保存")
+      expect(findButton((text) => text === "保存笔记")).toBeUndefined()
+
+      // Enter edit mode -> edit inline note & save
+      const editBtn = findButton((text) => text === "编辑笔记")
+      expect(editBtn).toBeDefined()
+      await act(async () => editBtn!.click())
+
       const textarea = container.querySelector("textarea") as HTMLTextAreaElement
+      expect(textarea).not.toBeNull()
+      expect(textarea.getAttribute("rows")).toBe("7")
       await act(async () => setNativeValue(textarea, "自定义笔记内容"))
+      expect(container.querySelector('[data-testid="vocab-ai-note-saved-badge"]')).toBeNull()
       const saveNoteBtn = findButton((text) => text === "保存笔记")
       expect(saveNoteBtn?.disabled).toBe(false)
       await act(async () => saveNoteBtn!.click())
@@ -447,6 +466,11 @@ describe("VocabLibraryPage", () => {
 
       expect(updateVocab).toHaveBeenCalledWith("v1", { aiNote: "自定义笔记内容" })
       expect(toastSuccess).toHaveBeenCalledWith("已保存笔记")
+      // Returns to formatted preview with Saved badge
+      expect(container.querySelector("textarea")).toBeNull()
+      expect(
+        container.querySelector('[data-testid="vocab-ai-note-saved-badge"]')?.textContent,
+      ).toContain("已保存")
 
       // Trigger AI Context Explain (uses first context sentence)
       const aiBtn = findButton((text) => text === "AI 语境解析")
@@ -462,6 +486,14 @@ describe("VocabLibraryPage", () => {
         saveNoteMode: "append",
       })
       expect(toastSuccess).toHaveBeenCalledWith("已完成 AI 语境解析并保存到笔记")
+      const previewAfterAi = container.querySelector('[data-testid="vocab-ai-note-preview"]')!
+      expect(previewAfterAi.querySelector("h4")?.textContent).toBe("语境释义")
+      expect(previewAfterAi.querySelector("hr")).not.toBeNull()
+      expect(previewAfterAi.querySelector("strong")?.textContent).toBe("ran")
+      expect(previewAfterAi.querySelector("code")?.textContent).toBe("benchmark")
+      expect(
+        container.querySelector('[data-testid="vocab-ai-note-saved-badge"]')?.textContent,
+      ).toContain("已保存")
 
       // Quick status toggle inside detail pane -> 已掌握
       const statusGroup = container.querySelector('[aria-label="切换掌握度"]')!
@@ -482,6 +514,181 @@ describe("VocabLibraryPage", () => {
     } finally {
       window.removeEventListener("suhui:vocab-updated", updatedSpy)
     }
+  })
+
+  it("renders structured Markdown safely in reading view and supports Cancel in edit mode", async () => {
+    const markdownNote = [
+      "### 语境释义",
+      "表示**执行**某个 `benchmark`（*基准测试*），同时安全转义 <script>alert(1)</script> <img src=x onerror=alert(1)>。",
+      "",
+      "### 例句",
+      "- We **ran** the `distributed` test suite.",
+      "- She ran a fast profiling pass.",
+      "",
+      "> Notes on usage",
+    ].join("\n")
+
+    listVocab.mockResolvedValue(makePage([makeItem({ aiNote: markdownNote })]))
+
+    await render()
+    await settle()
+
+    const preview = container.querySelector('[data-testid="vocab-ai-note-preview"]')!
+    expect(preview).not.toBeNull()
+    expect(container.querySelector("textarea")).toBeNull()
+    expect(
+      container.querySelector('[data-testid="vocab-ai-note-saved-badge"]')?.textContent,
+    ).toContain("已保存")
+    expect(findButton((text) => text === "保存笔记")).toBeUndefined()
+
+    // Structured Markdown elements rendered cleanly (no raw ### prefix)
+    const headings = Array.from(preview.querySelectorAll("h4")).map((el) => el.textContent)
+    expect(headings).toEqual(["语境释义", "例句"])
+    expect(preview.textContent).not.toContain("###")
+    expect(Array.from(preview.querySelectorAll("strong")).map((el) => el.textContent)).toEqual([
+      "执行",
+      "ran",
+    ])
+    expect(Array.from(preview.querySelectorAll("code")).map((el) => el.textContent)).toEqual([
+      "benchmark",
+      "distributed",
+    ])
+    expect(preview.querySelector("em")?.textContent).toBe("基准测试")
+    expect(preview.querySelectorAll("ul > li")).toHaveLength(2)
+    expect(preview.querySelector("blockquote")?.textContent).toBe("Notes on usage")
+
+    // Raw HTML is never injected into DOM
+    expect(preview.querySelector("script")).toBeNull()
+    expect(preview.querySelector("img")).toBeNull()
+    expect(preview.textContent).toContain("<script>alert(1)</script>")
+
+    // Click Edit -> shows rows=7 textarea, Saved badge while clean, Cancel button, no disabled Save button
+    const editBtn = findButton((text) => text === "编辑笔记")!
+    await act(async () => editBtn.click())
+    const textarea = container.querySelector("textarea") as HTMLTextAreaElement
+    expect(textarea).not.toBeNull()
+    expect(textarea.getAttribute("rows")).toBe("7")
+    expect(textarea.value).toBe(markdownNote)
+    expect(
+      container.querySelector('[data-testid="vocab-ai-note-saved-badge"]')?.textContent,
+    ).toContain("已保存")
+    expect(findButton((text) => text === "保存笔记")).toBeUndefined()
+    expect(findButton((text) => text === "取消")).toBeDefined()
+
+    // Modify draft -> Saved badge hides, active Save button appears
+    await act(async () => setNativeValue(textarea, "未保存的草稿"))
+    expect(container.querySelector('[data-testid="vocab-ai-note-saved-badge"]')).toBeNull()
+    expect(findButton((text) => text === "保存笔记")?.disabled).toBe(false)
+
+    // Cancel discards draft and returns cleanly to formatted Markdown preview with Saved badge
+    const cancelBtn = findButton((text) => text === "取消")!
+    await act(async () => cancelBtn.click())
+    expect(container.querySelector("textarea")).toBeNull()
+    expect(container.querySelector('[data-testid="vocab-ai-note-preview"]')?.textContent).toContain(
+      "语境释义",
+    )
+    expect(
+      container.querySelector('[data-testid="vocab-ai-note-saved-badge"]')?.textContent,
+    ).toContain("已保存")
+    expect(updateVocab).not.toHaveBeenCalled()
+  })
+
+  it("shows expanded textarea when note is empty and switches to formatted preview after AI explain", async () => {
+    let currentItem = makeItem({ aiNote: null })
+    listVocab.mockImplementation(async () => makePage([currentItem]))
+    explainInContext.mockImplementation(async () => {
+      const rawMarkdown = "### 语境释义\n运行基准测试\n\n### 例句\n- We ran the benchmark."
+      currentItem = { ...currentItem, aiNote: rawMarkdown }
+      return {
+        explanation: {
+          term: "ran",
+          lang: "en",
+          contextMeaning: "运行基准测试",
+          slangOrNuance: null,
+          grammarNotes: null,
+          examples: ["We ran the benchmark."],
+          rawMarkdown,
+        },
+        savedItem: currentItem,
+      }
+    })
+
+    await render()
+    await settle()
+
+    // Empty note: shows expanded 7-row textarea directly, no Saved badge, no disabled Save button
+    const textarea = container.querySelector("textarea") as HTMLTextAreaElement
+    expect(textarea).not.toBeNull()
+    expect(textarea.getAttribute("rows")).toBe("7")
+    expect(container.querySelector('[data-testid="vocab-ai-note-preview"]')).toBeNull()
+    expect(container.querySelector('[data-testid="vocab-ai-note-saved-badge"]')).toBeNull()
+    expect(findButton((text) => text === "保存笔记")).toBeUndefined()
+
+    // AI Context Explain stays accessible and switches cleanly to formatted preview + Saved badge
+    const aiBtn = findButton((text) => text === "AI 语境解析")!
+    expect(aiBtn).toBeDefined()
+    await act(async () => aiBtn.click())
+    await settle()
+
+    expect(explainInContext).toHaveBeenCalledWith(
+      expect.objectContaining({ saveToVocabId: "v1", saveNoteMode: "replace" }),
+    )
+    expect(container.querySelector("textarea")).toBeNull()
+    const preview = container.querySelector('[data-testid="vocab-ai-note-preview"]')!
+    expect(preview).not.toBeNull()
+    expect(Array.from(preview.querySelectorAll("h4")).map((el) => el.textContent)).toEqual([
+      "语境释义",
+      "例句",
+    ])
+    expect(preview.querySelectorAll("ul > li")).toHaveLength(1)
+    expect(
+      container.querySelector('[data-testid="vocab-ai-note-saved-badge"]')?.textContent,
+    ).toContain("已保存")
+    expect(findButton((text) => text === "编辑笔记")).toBeDefined()
+  })
+
+  it("allows saving a manual note from empty state, clearing it back to empty, and renders ordered lists & code blocks", async () => {
+    let currentItem = makeItem({ aiNote: null })
+    listVocab.mockImplementation(async () => makePage([currentItem]))
+    updateVocab.mockImplementation(async (_id: string, patch: any) => {
+      currentItem = { ...currentItem, ...patch }
+      return currentItem
+    })
+
+    await render()
+    await settle()
+
+    // Empty state: type a note with ordered list + code fence -> save
+    const textarea = container.querySelector("textarea") as HTMLTextAreaElement
+    expect(textarea).not.toBeNull()
+    const manualMarkdown = "1. First step\n2. Second step\n\n```\nconst x = 1\n```"
+    await act(async () => setNativeValue(textarea, manualMarkdown))
+
+    const saveBtn = findButton((text) => text === "保存笔记")!
+    expect(saveBtn).toBeDefined()
+    expect(saveBtn.disabled).toBe(false)
+    await act(async () => saveBtn.click())
+    await settle()
+
+    expect(updateVocab).toHaveBeenCalledWith("v1", { aiNote: manualMarkdown })
+    const preview = container.querySelector('[data-testid="vocab-ai-note-preview"]')!
+    expect(preview.querySelectorAll("ol > li")).toHaveLength(2)
+    expect(preview.querySelector("pre > code")?.textContent).toBe("const x = 1")
+    expect(
+      container.querySelector('[data-testid="vocab-ai-note-saved-badge"]')?.textContent,
+    ).toContain("已保存")
+
+    // Edit and clear note -> saves null and returns to empty textarea without Saved badge
+    await act(async () => findButton((text) => text === "编辑笔记")!.click())
+    const editArea = container.querySelector("textarea") as HTMLTextAreaElement
+    await act(async () => setNativeValue(editArea, "   "))
+    await act(async () => findButton((text) => text === "保存笔记")!.click())
+    await settle()
+
+    expect(updateVocab).toHaveBeenLastCalledWith("v1", { aiNote: null })
+    expect(container.querySelector('[data-testid="vocab-ai-note-preview"]')).toBeNull()
+    expect(container.querySelector('[data-testid="vocab-ai-note-saved-badge"]')).toBeNull()
+    expect(container.querySelector("textarea")).not.toBeNull()
   })
 
   it("exports Anki TSV and Markdown via Blob downloads and opens VocabReviewView", async () => {

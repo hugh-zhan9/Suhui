@@ -7,11 +7,21 @@ import type {
   VocabSourceFilter,
   VocabStatus,
 } from "@suhui/shared/vocab"
-import type { RuntimeVocabExportFormat } from "@suhui/store/runtime"
+import type { RuntimeVocabExportFormat, RuntimeVocabListPageResult } from "@suhui/store/runtime"
 import { runtimeClient } from "@suhui/store/runtime"
 import { cn } from "@suhui/utils/utils"
+import type { InfiniteData } from "@tanstack/react-query"
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query"
-import { useCallback, useDeferredValue, useEffect, useMemo, useState } from "react"
+import type { ReactNode } from "react"
+import {
+  Fragment,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
 import { useTranslation } from "react-i18next"
 
 import { useActionLanguage } from "~/atoms/settings/general"
@@ -94,6 +104,357 @@ function getStatusBadgeClass(status: VocabStatus): string {
   }
 }
 
+interface MarkdownLine {
+  line: number
+  text: string
+}
+
+type MarkdownBlock =
+  | { kind: "heading"; line: number; level: number; text: string }
+  | { kind: "hr"; line: number }
+  | { kind: "code"; line: number; code: string }
+  | { kind: "ul"; line: number; items: MarkdownLine[] }
+  | { kind: "ol"; line: number; items: MarkdownLine[] }
+  | { kind: "blockquote"; line: number; lines: MarkdownLine[] }
+  | { kind: "paragraph"; line: number; lines: MarkdownLine[] }
+
+const HEADING_RE = /^(#{1,6})[ \t]+(\S.*)$/
+const HR_RE = /^(?:-{3,}|\*{3,}|_{3,})[ \t]*$/
+const CODE_FENCE_RE = /^```/
+const UL_ITEM_RE = /^[-*•][ \t]+(\S.*)$/
+const OL_ITEM_RE = /^\d+[.)][ \t]+(\S.*)$/
+const BLOCKQUOTE_RE = /^>[ \t]?(.*)$/
+
+function isMarkdownBlockBoundary(line: string): boolean {
+  const trimmedStart = line.trimStart()
+  return (
+    trimmedStart === "" ||
+    CODE_FENCE_RE.test(trimmedStart) ||
+    HR_RE.test(trimmedStart) ||
+    HEADING_RE.test(trimmedStart) ||
+    UL_ITEM_RE.test(trimmedStart) ||
+    OL_ITEM_RE.test(trimmedStart) ||
+    BLOCKQUOTE_RE.test(trimmedStart)
+  )
+}
+
+function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
+  const lines = markdown.replaceAll("\r\n", "\n").replaceAll("\r", "\n").split("\n")
+  const blocks: MarkdownBlock[] = []
+  let i = 0
+
+  while (i < lines.length) {
+    const line = lines[i]!
+    const trimmedStart = line.trimStart()
+    if (trimmedStart === "") {
+      i += 1
+      continue
+    }
+
+    if (CODE_FENCE_RE.test(trimmedStart)) {
+      const startLine = i
+      i += 1
+      const codeLines: string[] = []
+      while (i < lines.length && !CODE_FENCE_RE.test(lines[i]!.trimStart())) {
+        codeLines.push(lines[i]!)
+        i += 1
+      }
+      if (i < lines.length) {
+        i += 1
+      }
+      blocks.push({ kind: "code", line: startLine, code: codeLines.join("\n") })
+      continue
+    }
+
+    if (HR_RE.test(trimmedStart)) {
+      blocks.push({ kind: "hr", line: i })
+      i += 1
+      continue
+    }
+
+    const headingMatch = HEADING_RE.exec(trimmedStart)
+    if (headingMatch) {
+      const level = headingMatch[1]!.length
+      const text = headingMatch[2]!.replace(/[ \t]+#+[ \t]*$/, "").trim()
+      blocks.push({ kind: "heading", line: i, level, text })
+      i += 1
+      continue
+    }
+
+    if (UL_ITEM_RE.test(trimmedStart)) {
+      const startLine = i
+      const items: MarkdownLine[] = []
+      while (i < lines.length) {
+        const match = UL_ITEM_RE.exec(lines[i]!.trimStart())
+        if (!match) break
+        items.push({ line: i, text: match[1]!.trim() })
+        i += 1
+      }
+      blocks.push({ kind: "ul", line: startLine, items })
+      continue
+    }
+
+    if (OL_ITEM_RE.test(trimmedStart)) {
+      const startLine = i
+      const items: MarkdownLine[] = []
+      while (i < lines.length) {
+        const match = OL_ITEM_RE.exec(lines[i]!.trimStart())
+        if (!match) break
+        items.push({ line: i, text: match[1]!.trim() })
+        i += 1
+      }
+      blocks.push({ kind: "ol", line: startLine, items })
+      continue
+    }
+
+    if (BLOCKQUOTE_RE.test(trimmedStart)) {
+      const startLine = i
+      const quoteLines: MarkdownLine[] = []
+      while (i < lines.length) {
+        const match = BLOCKQUOTE_RE.exec(lines[i]!.trimStart())
+        if (!match) break
+        quoteLines.push({ line: i, text: match[1]! })
+        i += 1
+      }
+      blocks.push({ kind: "blockquote", line: startLine, lines: quoteLines })
+      continue
+    }
+
+    const startLine = i
+    const paragraphLines: MarkdownLine[] = [{ line: i, text: line }]
+    i += 1
+    while (i < lines.length && !isMarkdownBlockBoundary(lines[i]!)) {
+      paragraphLines.push({ line: i, text: lines[i]! })
+      i += 1
+    }
+    blocks.push({ kind: "paragraph", line: startLine, lines: paragraphLines })
+  }
+
+  return blocks
+}
+
+function renderInlineMarkdown(text: string, keyPrefix: string, depth = 0): ReactNode[] {
+  const nodes: ReactNode[] = []
+  let cursor = 0
+  let i = 0
+
+  const flushText = (end: number) => {
+    if (end > cursor) {
+      nodes.push(text.slice(cursor, end))
+    }
+  }
+
+  while (i < text.length) {
+    const ch = text[i]
+
+    if (ch === "`") {
+      const close = text.indexOf("`", i + 1)
+      if (close > i + 1) {
+        flushText(i)
+        nodes.push(
+          <code
+            key={`${keyPrefix}:code:${i}`}
+            className="rounded bg-fill-quaternary px-1.5 py-0.5 font-mono text-[0.85em] text-text"
+          >
+            {text.slice(i + 1, close)}
+          </code>,
+        )
+        i = close + 1
+        cursor = i
+        continue
+      }
+    }
+
+    if (depth < 2 && ch === "*" && text.startsWith("***", i) && text[i + 3] !== " ") {
+      const close = text.indexOf("***", i + 3)
+      if (close > i + 3 && text[close - 1] !== " ") {
+        flushText(i)
+        nodes.push(
+          <strong key={`${keyPrefix}:bi:${i}`} className="font-semibold text-text">
+            <em className="italic">
+              {renderInlineMarkdown(text.slice(i + 3, close), `${keyPrefix}:bi:${i}`, depth + 1)}
+            </em>
+          </strong>,
+        )
+        i = close + 3
+        cursor = i
+        continue
+      }
+    }
+
+    if (depth < 2 && ch === "*" && text.startsWith("**", i) && text[i + 2] !== " ") {
+      const close = text.indexOf("**", i + 2)
+      if (close > i + 2 && text[close - 1] !== " ") {
+        flushText(i)
+        nodes.push(
+          <strong key={`${keyPrefix}:b:${i}`} className="font-semibold text-text">
+            {renderInlineMarkdown(text.slice(i + 2, close), `${keyPrefix}:b:${i}`, depth + 1)}
+          </strong>,
+        )
+        i = close + 2
+        cursor = i
+        continue
+      }
+    }
+
+    if (
+      depth < 2 &&
+      ch === "*" &&
+      !text.startsWith("**", i) &&
+      text[i + 1] !== undefined &&
+      text[i + 1] !== " "
+    ) {
+      let searchFrom = i + 1
+      let close = -1
+      while (searchFrom < text.length) {
+        const candidate = text.indexOf("*", searchFrom)
+        if (candidate === -1) break
+        if (text.startsWith("**", candidate)) {
+          searchFrom = candidate + 2
+          continue
+        }
+        if (candidate > i + 1 && text[candidate - 1] !== " ") {
+          close = candidate
+          break
+        }
+        searchFrom = candidate + 1
+      }
+      if (close !== -1) {
+        flushText(i)
+        nodes.push(
+          <em key={`${keyPrefix}:i:${i}`} className="italic">
+            {renderInlineMarkdown(text.slice(i + 1, close), `${keyPrefix}:i:${i}`, depth + 1)}
+          </em>,
+        )
+        i = close + 1
+        cursor = i
+        continue
+      }
+    }
+
+    i += 1
+  }
+
+  flushText(text.length)
+  return nodes
+}
+
+function AiNoteMarkdownView({ content, ariaLabel }: { content: string; ariaLabel: string }) {
+  const blocks = useMemo(() => parseMarkdownBlocks(content), [content])
+
+  return (
+    <div
+      data-testid="vocab-ai-note-preview"
+      aria-label={ariaLabel}
+      className="max-h-96 select-text space-y-2.5 overflow-y-auto rounded-lg border border-border/70 bg-background/60 p-4 text-sm leading-relaxed text-text"
+    >
+      {blocks.map((block) => {
+        const key = `${block.kind}:${block.line}`
+        switch (block.kind) {
+          case "heading": {
+            if (block.level <= 2) {
+              return (
+                <h4
+                  key={key}
+                  className="border-b border-border/60 py-1 text-sm font-semibold text-text first:pt-0"
+                >
+                  {renderInlineMarkdown(block.text, key)}
+                </h4>
+              )
+            }
+            if (block.level === 3) {
+              return (
+                <h4 key={key} className="pt-1 text-[13px] font-semibold text-text first:pt-0">
+                  {renderInlineMarkdown(block.text, key)}
+                </h4>
+              )
+            }
+            return (
+              <h5 key={key} className="pt-0.5 text-xs font-semibold text-text-secondary first:pt-0">
+                {renderInlineMarkdown(block.text, key)}
+              </h5>
+            )
+          }
+          case "hr": {
+            return <hr key={key} className="my-1 border-border/70" />
+          }
+          case "code": {
+            return (
+              <pre
+                key={key}
+                className="overflow-x-auto rounded-md bg-fill-quaternary/80 p-3 font-mono text-xs leading-relaxed text-text"
+              >
+                <code>{block.code}</code>
+              </pre>
+            )
+          }
+          case "ul": {
+            return (
+              <ul
+                key={key}
+                className="list-disc space-y-1.5 pl-5 text-sm leading-relaxed text-text"
+              >
+                {block.items.map((item) => (
+                  <li key={`li:${item.line}`} className="break-words">
+                    {renderInlineMarkdown(item.text, `${key}:li:${item.line}`)}
+                  </li>
+                ))}
+              </ul>
+            )
+          }
+          case "ol": {
+            return (
+              <ol
+                key={key}
+                className="list-decimal space-y-1.5 pl-5 text-sm leading-relaxed text-text"
+              >
+                {block.items.map((item) => (
+                  <li key={`oli:${item.line}`} className="break-words">
+                    {renderInlineMarkdown(item.text, `${key}:oli:${item.line}`)}
+                  </li>
+                ))}
+              </ol>
+            )
+          }
+          case "blockquote": {
+            return (
+              <blockquote
+                key={key}
+                className="border-l-2 border-accent/60 pl-3 text-sm leading-relaxed text-text-secondary"
+              >
+                {block.lines.map((entry, idx) => (
+                  <Fragment key={`bq:${entry.line}`}>
+                    {idx > 0 && <br />}
+                    {renderInlineMarkdown(entry.text, `${key}:bq:${entry.line}`)}
+                  </Fragment>
+                ))}
+              </blockquote>
+            )
+          }
+          case "paragraph": {
+            return (
+              <p
+                key={key}
+                className="whitespace-pre-wrap break-words text-sm leading-relaxed text-text"
+              >
+                {block.lines.map((entry, idx) => (
+                  <Fragment key={`p:${entry.line}`}>
+                    {idx > 0 && <br />}
+                    {renderInlineMarkdown(entry.text, `${key}:p:${entry.line}`)}
+                  </Fragment>
+                ))}
+              </p>
+            )
+          }
+          default: {
+            return null
+          }
+        }
+      })}
+    </div>
+  )
+}
+
 export function VocabLibraryPage() {
   const { t } = useTranslation("app")
   useSubViewTitle(t("vocab.title"), t("vocab.title"))
@@ -111,11 +472,14 @@ export function VocabLibraryPage() {
 
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [noteDraft, setNoteDraft] = useState("")
+  const [isEditingNote, setIsEditingNote] = useState(false)
   const [isSavingNote, setIsSavingNote] = useState(false)
   const [isExplaining, setIsExplaining] = useState(false)
   const [isUpdatingStatus, setIsUpdatingStatus] = useState(false)
   const [isDeleting, setIsDeleting] = useState(false)
   const [exportingFormat, setExportingFormat] = useState<RuntimeVocabExportFormat | null>(null)
+  const noteTextAreaRef = useRef<HTMLTextAreaElement | null>(null)
+  const selectedIdRef = useRef<string | null>(null)
 
   const listQuery = useInfiniteQuery({
     queryKey: [
@@ -167,6 +531,8 @@ export function VocabLibraryPage() {
     return items[0] ?? null
   }, [items, selectedId])
 
+  selectedIdRef.current = selectedItem?.id ?? null
+
   useEffect(() => {
     if (selectedItem && selectedItem.id !== selectedId) {
       setSelectedId(selectedItem.id)
@@ -177,7 +543,33 @@ export function VocabLibraryPage() {
 
   useEffect(() => {
     setNoteDraft(selectedItem?.aiNote ?? "")
+    setIsEditingNote(false)
   }, [selectedItem?.id, selectedItem?.aiNote])
+
+  useEffect(() => {
+    if (isEditingNote) {
+      noteTextAreaRef.current?.focus()
+    }
+  }, [isEditingNote])
+
+  const patchItemAiNoteInCache = useCallback(
+    (id: string, aiNote: string | null) => {
+      queryClient.setQueriesData<InfiniteData<RuntimeVocabListPageResult>>(
+        { queryKey: VOCAB_LIBRARY_QUERY_KEY },
+        (old) => {
+          if (!old) return old
+          return {
+            ...old,
+            pages: old.pages.map((page) => ({
+              ...page,
+              items: page.items.map((entry) => (entry.id === id ? { ...entry, aiNote } : entry)),
+            })),
+          }
+        },
+      )
+    },
+    [queryClient],
+  )
 
   const refreshAll = useCallback(async () => {
     await Promise.all([listQuery.refetch(), dueQuery.refetch()])
@@ -228,13 +620,28 @@ export function VocabLibraryPage() {
     }
   }
 
+  const handleStartEditNote = () => {
+    setNoteDraft(selectedItem?.aiNote ?? "")
+    setIsEditingNote(true)
+  }
+
+  const handleCancelEditNote = () => {
+    setNoteDraft(selectedItem?.aiNote ?? "")
+    setIsEditingNote(false)
+  }
+
   const handleSaveNote = async (item: VocabItemWithContexts) => {
     if (isSavingNote) return
     setIsSavingNote(true)
     try {
       const normalized = noteDraft.trim() || null
       const updated = await runtimeClient.vocab.update(item.id, { aiNote: normalized })
-      setNoteDraft(updated.aiNote ?? "")
+      const nextNote = updated.aiNote ?? null
+      patchItemAiNoteInCache(item.id, nextNote)
+      if (selectedIdRef.current === item.id) {
+        setNoteDraft(nextNote ?? "")
+        setIsEditingNote(false)
+      }
       dispatchVocabUpdatedEvent()
       await queryClient.invalidateQueries({ queryKey: VOCAB_LIBRARY_QUERY_KEY })
       toast.success(t("vocab.toast.note_saved"))
@@ -261,7 +668,11 @@ export function VocabLibraryPage() {
         saveNoteMode: item.aiNote?.trim() ? "append" : "replace",
       })
       const nextNote = result.savedItem?.aiNote ?? result.explanation.rawMarkdown
-      setNoteDraft(nextNote)
+      patchItemAiNoteInCache(item.id, nextNote)
+      if (selectedIdRef.current === item.id) {
+        setNoteDraft(nextNote)
+        setIsEditingNote(false)
+      }
       dispatchVocabUpdatedEvent()
       await queryClient.invalidateQueries({ queryKey: VOCAB_LIBRARY_QUERY_KEY })
       toast.success(t("vocab.toast.ai_explain_succeeded"))
@@ -342,7 +753,11 @@ export function VocabLibraryPage() {
   }
 
   const hasActiveFilters = Boolean(lang || status || sourceFilter !== "all" || deferredSearch)
-  const noteIsDirty = selectedItem ? noteDraft !== (selectedItem.aiNote ?? "") : false
+  const savedNote = selectedItem?.aiNote ?? ""
+  const hasSavedNote = Boolean(savedNote.trim())
+  const noteIsDirty = selectedItem ? noteDraft.trim() !== savedNote.trim() : false
+  const showNoteEditor = isEditingNote || !hasSavedNote
+  const showSavedBadge = !noteIsDirty && hasSavedNote && !isSavingNote
 
   if (reviewMode) {
     return (
@@ -679,41 +1094,91 @@ export function VocabLibraryPage() {
                   </p>
                 </div>
 
-                {/* AI context note (inline editable + AI Context Explain) */}
+                {/* AI context note (formatted Markdown view + one-click Edit mode + AI Context Explain) */}
                 <div className="space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h3 className="text-xs font-semibold uppercase tracking-wide text-text-tertiary">
-                      {t("vocab.detail.ai_note")}
-                    </h3>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-xs font-semibold uppercase tracking-wide text-text-tertiary">
+                        {t("vocab.detail.ai_note")}
+                      </h3>
+                      {showSavedBadge && (
+                        <span
+                          role="status"
+                          data-testid="vocab-ai-note-saved-badge"
+                          className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300"
+                        >
+                          <i className="i-mgc-check-cute-re size-3" aria-hidden />
+                          <span>{t("vocab.detail.saved")}</span>
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
                       <Button
                         size="sm"
                         variant="outline"
                         disabled={isExplaining}
                         onClick={() => void handleAiExplain(selectedItem)}
                       >
-                        {isExplaining
-                          ? t("vocab.detail.ai_explaining")
-                          : t("vocab.detail.ai_explain")}
+                        <i
+                          className={
+                            isExplaining
+                              ? "i-mgc-loading-3-cute-re mr-1.5 size-3.5 animate-spin"
+                              : "i-mingcute-sparkles-2-line mr-1.5 size-3.5"
+                          }
+                          aria-hidden
+                        />
+                        <span>
+                          {isExplaining
+                            ? t("vocab.detail.ai_explaining")
+                            : t("vocab.detail.ai_explain")}
+                        </span>
                       </Button>
-                      <Button
-                        size="sm"
-                        variant="primary"
-                        disabled={isSavingNote || !noteIsDirty}
-                        onClick={() => void handleSaveNote(selectedItem)}
-                      >
-                        {isSavingNote ? t("vocab.detail.saving") : t("vocab.detail.save_note")}
-                      </Button>
+                      {showNoteEditor ? (
+                        <>
+                          {(isEditingNote || noteIsDirty) && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={isSavingNote}
+                              onClick={handleCancelEditNote}
+                            >
+                              {t("vocab.detail.cancel")}
+                            </Button>
+                          )}
+                          {(noteIsDirty || isSavingNote) && (
+                            <Button
+                              size="sm"
+                              variant="primary"
+                              disabled={isSavingNote}
+                              onClick={() => void handleSaveNote(selectedItem)}
+                            >
+                              {isSavingNote
+                                ? t("vocab.detail.saving")
+                                : t("vocab.detail.save_note")}
+                            </Button>
+                          )}
+                        </>
+                      ) : (
+                        <Button size="sm" variant="outline" onClick={handleStartEditNote}>
+                          <i className="i-mgc-edit-cute-re mr-1.5 size-3.5" aria-hidden />
+                          <span>{t("vocab.detail.edit_note")}</span>
+                        </Button>
+                      )}
                     </div>
                   </div>
-                  <TextArea
-                    aria-label={t("vocab.detail.ai_note")}
-                    rows={4}
-                    value={noteDraft}
-                    onChange={(event) => setNoteDraft(event.target.value)}
-                    placeholder={t("vocab.detail.ai_note_placeholder")}
-                    className="select-text text-sm leading-relaxed"
-                  />
+                  {showNoteEditor ? (
+                    <TextArea
+                      ref={noteTextAreaRef}
+                      aria-label={t("vocab.detail.ai_note")}
+                      rows={7}
+                      value={noteDraft}
+                      onChange={(event) => setNoteDraft(event.target.value)}
+                      placeholder={t("vocab.detail.ai_note_placeholder")}
+                      className="select-text text-sm leading-relaxed"
+                    />
+                  ) : (
+                    <AiNoteMarkdownView content={savedNote} ariaLabel={t("vocab.detail.ai_note")} />
+                  )}
                 </div>
 
                 {/* Saved real-sentence contexts */}
