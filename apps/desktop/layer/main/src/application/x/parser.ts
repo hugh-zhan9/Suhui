@@ -1612,23 +1612,23 @@ function renderQuoteArticlePreviewHtml(article: XArticleData, fallbackUrl: strin
   const coverUrl = sanitizeHttpUrl(article.coverImage?.url)
   if (coverUrl) {
     parts.push(
-      `<figure class="x-article-cover"><img src="${escapeHtml(coverUrl)}" loading="lazy" alt="${escapeHtml(article.coverImage?.altText ?? article.title ?? "")}" /></figure>`,
+      `<figure class="x-quote-article-cover"><img src="${escapeHtml(coverUrl)}" loading="lazy" alt="${escapeHtml(article.coverImage?.altText ?? article.title ?? "")}" /></figure>`,
     )
   }
   const safeUrl = sanitizeHttpUrl(article.url) ?? sanitizeHttpUrl(fallbackUrl)
   if (article.title) {
     parts.push(
       safeUrl
-        ? `<div class="x-article-title"><a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer"><strong>${escapeHtml(article.title)}</strong></a></div>`
-        : `<div class="x-article-title"><strong>${escapeHtml(article.title)}</strong></div>`,
+        ? `<div class="x-quote-article-title"><a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer"><strong>${escapeHtml(article.title)}</strong></a></div>`
+        : `<div class="x-quote-article-title"><strong>${escapeHtml(article.title)}</strong></div>`,
     )
   }
   const excerpt = article.previewText || buildDescription(article.plainText)
   if (excerpt) {
-    parts.push(`<p class="x-article-preview">${escapeHtml(excerpt)}</p>`)
+    parts.push(`<p class="x-quote-article-preview">${escapeHtml(excerpt)}</p>`)
   }
   if (parts.length === 0) return ""
-  const idAttr = article.id ? ` data-x-article-id="${escapeHtml(article.id)}"` : ""
+  const idAttr = article.id ? ` data-x-quote-article-id="${escapeHtml(article.id)}"` : ""
   return `<div class="x-quote-article"${idAttr}>${parts.join("")}</div>`
 }
 

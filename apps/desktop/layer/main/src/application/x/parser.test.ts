@@ -1784,8 +1784,13 @@ describe("X GraphQL response parser", () => {
       expect(entry.contentHtml).toContain('<figure class="x-article-cover">')
       expect(entry.contentHtml).not.toContain('<figure class="x-tweet-media">')
       expect(entry.contentHtml).not.toContain("https://t.co/artMain")
-      // Quoted article renders compact preview card
-      expect(entry.contentHtml).toContain('<div class="x-quote-article" data-x-article-id="77002">')
+      // Quoted article renders compact preview card with quote-scoped attributes & classes
+      expect(entry.contentHtml).toContain(
+        '<div class="x-quote-article" data-x-quote-article-id="77002">',
+      )
+      expect(entry.contentHtml).toContain('<figure class="x-quote-article-cover">')
+      expect(entry.contentHtml).toContain('<div class="x-quote-article-title">')
+      expect(entry.contentHtml).toContain('<p class="x-quote-article-preview">')
       expect(entry.contentHtml).toContain("Quoted Deep Dive")
       expect(entry.contentHtml).toContain("A concise preview of the quoted article.")
       expect(entry.media).toEqual([
@@ -1796,6 +1801,29 @@ describe("X GraphQL response parser", () => {
           height: 900,
         },
       ])
+
+      // A normal photo/video tweet quoting an X Article must NOT emit top-level X Article markers
+      const normalTweetQuotingArticle = normalizeTweetResult(
+        makeTweet({
+          id: "88003",
+          user: alice,
+          fullText: "Great write-up! https://t.co/pic88003",
+          media: [
+            {
+              type: "photo",
+              url: "https://t.co/pic88003",
+              media_url_https: "https://pbs.twimg.com/media/outer-photo.jpg",
+              original_info: { width: 1000, height: 600 },
+            },
+          ],
+          quotedTweet: quotedArticleTweet,
+        }),
+      )!
+      const normalEntry = buildThreadEntry([normalTweetQuotingArticle])
+      expect(normalEntry.contentHtml).toContain('data-x-quote-article-id="77002"')
+      expect(normalEntry.contentHtml).not.toContain("data-x-article-id=")
+      expect(normalEntry.contentHtml).not.toContain("x-article-tweet")
+      expect(normalEntry.contentHtml).not.toContain('class="x-article')
     })
 
     it("parses ArticleByTweetId responses (including TweetWithVisibilityResults & plain_text fallback) and hydrates stub entries preserving commentary", () => {
