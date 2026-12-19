@@ -88,6 +88,7 @@ vi.mock("~/manager/window", () => ({
         toggleDevTools: vi.fn(),
       },
     })),
+    showMainWindow: vi.fn(),
   },
 }))
 

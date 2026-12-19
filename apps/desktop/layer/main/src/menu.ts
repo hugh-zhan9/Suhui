@@ -60,7 +60,7 @@ export const registerAppMenu = () => {
           click: () => {
             const mainWindow = WindowManager.getMainWindow()
             if (!mainWindow) return
-            mainWindow.show()
+            WindowManager.showMainWindow(mainWindow)
             const caller = callWindowExpose(mainWindow)
             caller.quickAdd()
           },
@@ -73,7 +73,7 @@ export const registerAppMenu = () => {
           click: () => {
             const mainWindow = WindowManager.getMainWindow()
             if (!mainWindow) return
-            mainWindow.show()
+            WindowManager.showMainWindow(mainWindow)
 
             const caller = callWindowExpose(mainWindow)
             caller.goToDiscover()

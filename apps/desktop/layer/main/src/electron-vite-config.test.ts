@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 
 import config from "../../../electron.vite.config"
 
@@ -14,5 +14,16 @@ describe("electron-vite main config", () => {
     const dedupe = config.renderer?.resolve?.dedupe
 
     expect(dedupe).toEqual(expect.arrayContaining(["react", "react-dom"]))
+  })
+
+  it("生产 renderer 构建在 CI 下也不应输出 sourcemap", async () => {
+    vi.stubEnv("CI", "1")
+    vi.resetModules()
+    try {
+      const { default: ciConfig } = await import("../../../electron.vite.config")
+      expect(ciConfig.renderer?.build?.sourcemap).toBe(false)
+    } finally {
+      vi.unstubAllEnvs()
+    }
   })
 })

@@ -30,7 +30,7 @@ class LifecycleManagerStatic {
   private onActivate() {
     const activateWindow = () => {
       const mainWindow = WindowManager.getMainWindowOrCreate()
-      mainWindow.show()
+      WindowManager.showMainWindow(mainWindow)
       mainWindow.focus()
     }
 

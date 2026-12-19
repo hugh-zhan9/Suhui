@@ -23,7 +23,6 @@ import { backupApplicationService } from "../application/backup/service"
 import { DbService } from "../ipc/services/db"
 import { migrateAuthCookiesToNewApiDomain } from "../lib/auth-cookie-migration"
 import { handleUrlRouting } from "../lib/router"
-import { store } from "../lib/store"
 import { updateNotificationsToken } from "../lib/user"
 import { logger } from "../logger"
 import { initializeRemoteAccess, shutdownRemoteAccess } from "../remote/lifecycle"
@@ -209,7 +208,7 @@ export class BootstrapManager {
       const mainWindow = WindowManager.getMainWindow()
       if (mainWindow) {
         if (mainWindow.isMinimized()) mainWindow.restore()
-        mainWindow.show()
+        WindowManager.showMainWindow(mainWindow)
       }
 
       const url = commandLine.pop()
@@ -329,7 +328,7 @@ export class BootstrapManager {
       try {
         const window = WindowManager.getMainWindow()
         if (window && !window.isDestroyed()) {
-          store.set(WindowManager.windowStateStoreKey, window.getBounds())
+          WindowManager.saveMainWindowState(window)
         }
         BrowserWindow.getAllWindows().forEach((window) => window.destroy())
         await remoteStarting

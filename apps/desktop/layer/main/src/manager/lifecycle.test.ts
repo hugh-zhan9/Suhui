@@ -29,6 +29,7 @@ const loadLifecycleWithMocks = (isReadyValue: boolean) => {
   vi.doMock("~/manager/window", () => ({
     WindowManager: {
       getMainWindowOrCreate,
+      showMainWindow: (window: { show: () => void }) => window.show(),
     },
   }))
 

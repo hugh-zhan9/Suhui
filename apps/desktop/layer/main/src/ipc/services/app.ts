@@ -3,14 +3,15 @@ import { fileURLToPath } from "node:url"
 
 import { callWindowExpose } from "@suhui/shared/bridge"
 import { DEV } from "@suhui/shared/constants"
-import { app, BrowserWindow, clipboard, dialog, shell } from "electron"
+import { app, BrowserWindow, clipboard, dialog, session, shell } from "electron"
 import type { IpcContext } from "electron-ipc-decorator"
 import { IpcMethod, IpcService } from "electron-ipc-decorator"
 import path from "pathe"
 
 import { START_IN_TRAY_ARGS } from "~/constants/app"
 import { pdfApplicationService } from "~/application/pdf/service"
-import { getCacheSize } from "~/lib/cleaner"
+import { getCacheDir, getCacheSize } from "~/lib/cleaner"
+import { getDownloadFileName } from "~/lib/download-file-name"
 import { i18n } from "~/lib/i18n"
 import { store, StoreKey } from "~/lib/store"
 import { registerAppTray } from "~/lib/tray"
@@ -207,23 +208,26 @@ export class AppService extends IpcService {
 
   @IpcMethod()
   async download(context: IpcContext, input: string): Promise<void> {
-    const result = await dialog.showSaveDialog({
-      defaultPath: input.split("/").pop(),
-    })
+    const senderWindow = (context.sender as Sender).getOwnerBrowserWindow()
+    const dialogOptions: Electron.SaveDialogOptions = {
+      defaultPath: getDownloadFileName(input),
+    }
+    // Attached to the window it was asked from, like the PDF export
+    const result = senderWindow
+      ? await dialog.showSaveDialog(senderWindow, dialogOptions)
+      : await dialog.showSaveDialog(dialogOptions)
     if (result.canceled) return
 
     try {
       await downloadFile(input, result.filePath)
 
-      const senderWindow = (context.sender as Sender).getOwnerBrowserWindow()
-      if (senderWindow) {
+      if (senderWindow && !senderWindow.isDestroyed()) {
         callWindowExpose(senderWindow).toast.success("Download success!", {
           duration: 1000,
         })
       }
     } catch (err) {
-      const senderWindow = (context.sender as Sender).getOwnerBrowserWindow()
-      if (senderWindow) {
+      if (senderWindow && !senderWindow.isDestroyed()) {
         callWindowExpose(senderWindow).toast.error("Download failed!", {
           duration: 1000,
         })
@@ -260,15 +264,14 @@ export class AppService extends IpcService {
     })
 
     if (shouldShowWindow && window && !window.isDestroyed()) {
-      window.show()
+      WindowManager.showMainWindow(window)
     }
     this.hasHandledReadyToShowMainWindow = true
   }
 
   @IpcMethod()
   openCacheFolder(_context: IpcContext): void {
-    const dir = path.join(app.getPath("userData"), "cache")
-    shell.openPath(dir)
+    shell.openPath(getCacheDir())
   }
 
   @IpcMethod()
@@ -278,24 +281,10 @@ export class AppService extends IpcService {
 
   @IpcMethod()
   async clearCache(_context: IpcContext): Promise<void> {
-    const cachePath = path.join(app.getPath("userData"), "cache", "Cache_Data")
-    if (process.platform === "win32") {
-      // Request elevation on Windows
-
-      try {
-        // Create a bat file to delete cache with elevated privileges
-        const batPath = path.join(app.getPath("temp"), "clear_cache.bat")
-        await fsp.writeFile(batPath, `@echo off\nrd /s /q "${cachePath}"\ndel "%~f0"`, "utf-8")
-
-        // Execute the bat file with admin privileges
-        await shell.openPath(batPath)
-        return
-      } catch (err) {
-        logger.error("Failed to clear cache with elevation", { error: err })
-      }
-    }
-    await fsp.rm(cachePath, { recursive: true, force: true }).catch(() => {
-      logger.error("Failed to clear cache")
+    // Through Chromium, which owns the cache files while the app runs, instead of deleting them
+    // under it or, on Windows, running a batch file in a console window
+    await session.defaultSession.clearCache().catch((error) => {
+      logger.error("Failed to clear cache", error)
     })
   }
 
