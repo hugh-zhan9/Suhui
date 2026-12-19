@@ -1226,6 +1226,21 @@ function renderSafeMarkdownBlockToHtml(markdown: string): string {
   return out.join("")
 }
 
+function renderImageDimensionAttrs(width?: number | null, height?: number | null): string {
+  if (
+    typeof width !== "number" ||
+    typeof height !== "number" ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height)
+  ) {
+    return ""
+  }
+  const w = Math.trunc(width)
+  const h = Math.trunc(height)
+  if (w <= 0 || h <= 0) return ""
+  return ` width="${w}" height="${h}"`
+}
+
 function renderArticleMediaFigureHtml(items: XMediaItem[], caption?: string): string {
   const mediaParts: string[] = []
   for (const item of items) {
@@ -1242,7 +1257,10 @@ function renderArticleMediaFigureHtml(items: XMediaItem[], caption?: string): st
       )
     } else {
       const altAttr = escapeHtml(item.altText ?? caption ?? "")
-      mediaParts.push(`<img src="${escapeHtml(safeUrl)}" loading="lazy" alt="${altAttr}" />`)
+      const dimAttrs = renderImageDimensionAttrs(item.width, item.height)
+      mediaParts.push(
+        `<img src="${escapeHtml(safeUrl)}"${dimAttrs} loading="lazy" alt="${altAttr}" />`,
+      )
     }
   }
   if (mediaParts.length === 0) return ""
@@ -1576,8 +1594,12 @@ function renderArticleSectionHtml(article: XArticleData, fallbackUrl?: string | 
   const parts: string[] = []
   const coverUrl = sanitizeHttpUrl(article.coverImage?.url)
   if (coverUrl) {
+    const dimAttrs = renderImageDimensionAttrs(
+      article.coverImage?.width,
+      article.coverImage?.height,
+    )
     parts.push(
-      `<figure class="x-article-cover"><img src="${escapeHtml(coverUrl)}" loading="lazy" alt="${escapeHtml(article.coverImage?.altText ?? article.title ?? "")}" /></figure>`,
+      `<figure class="x-article-cover"><img src="${escapeHtml(coverUrl)}"${dimAttrs} loading="lazy" alt="${escapeHtml(article.coverImage?.altText ?? article.title ?? "")}" /></figure>`,
     )
   }
   if (article.title) {
@@ -1611,8 +1633,12 @@ function renderQuoteArticlePreviewHtml(article: XArticleData, fallbackUrl: strin
   const parts: string[] = []
   const coverUrl = sanitizeHttpUrl(article.coverImage?.url)
   if (coverUrl) {
+    const dimAttrs = renderImageDimensionAttrs(
+      article.coverImage?.width,
+      article.coverImage?.height,
+    )
     parts.push(
-      `<figure class="x-quote-article-cover"><img src="${escapeHtml(coverUrl)}" loading="lazy" alt="${escapeHtml(article.coverImage?.altText ?? article.title ?? "")}" /></figure>`,
+      `<figure class="x-quote-article-cover"><img src="${escapeHtml(coverUrl)}"${dimAttrs} loading="lazy" alt="${escapeHtml(article.coverImage?.altText ?? article.title ?? "")}" /></figure>`,
     )
   }
   const safeUrl = sanitizeHttpUrl(article.url) ?? sanitizeHttpUrl(fallbackUrl)
@@ -1670,7 +1696,8 @@ function renderTweetMediaHtml(media: XMediaItem[]): string {
       )
     } else {
       const altAttr = escapeHtml(item.altText ?? "")
-      parts.push(`<img src="${escapeHtml(safeUrl)}" loading="lazy" alt="${altAttr}" />`)
+      const dimAttrs = renderImageDimensionAttrs(item.width, item.height)
+      parts.push(`<img src="${escapeHtml(safeUrl)}"${dimAttrs} loading="lazy" alt="${altAttr}" />`)
     }
   }
   if (parts.length === 0) return ""

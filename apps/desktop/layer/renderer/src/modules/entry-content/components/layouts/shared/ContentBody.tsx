@@ -1,16 +1,19 @@
 import { useEntry } from "@suhui/store/entry/hooks"
 import { cn } from "@suhui/utils/utils"
 
+import { useEntryIsInReadability } from "~/atoms/readability"
+import { useGeneralSettingKey } from "~/atoms/settings/general"
 import { HTML } from "~/components/ui/markdown/HTML"
 import { readableContentMaxWidthClassName } from "~/constants/ui"
-import { useEntryIsInReadability } from "~/atoms/readability"
 import { useRenderStyle } from "~/hooks/biz/useRenderStyle"
-import { useGeneralSettingKey } from "~/atoms/settings/general"
 import { resolveTranslationHtml } from "~/lib/bilingual-html"
 import { normalizeRssContentForRender } from "~/lib/rss-content-normalize"
 
+import { useEntryContent, useEntryMediaInfo } from "../../../hooks"
+
 interface ContentBodyProps {
   entryId: string
+  content?: string | null
   className?: string
   compact?: boolean
   noMedia?: boolean
@@ -22,6 +25,7 @@ interface ContentBodyProps {
 
 export const ContentBody: React.FC<ContentBodyProps> = ({
   entryId,
+  content: propContent,
   className,
   compact = false,
   noMedia = false,
@@ -31,7 +35,10 @@ export const ContentBody: React.FC<ContentBodyProps> = ({
     content: state.content,
     description: state.description,
     readabilityContent: state.readabilityContent,
+    recordKind: state.recordKind,
   }))
+  const { content: fetchedContent, isPending: isContentPending } = useEntryContent(entryId)
+  const mediaInfo = useEntryMediaInfo(entryId)
 
   const renderStyle = useRenderStyle({
     baseFontSize: compact ? 14 : 16,
@@ -43,8 +50,13 @@ export const ContentBody: React.FC<ContentBodyProps> = ({
 
   if (!entry) return null
 
-  const sourceContent =
-    (isInReadabilityMode ? entry.readabilityContent : entry.content) || entry.description || ""
+  const resolvedContent =
+    propContent !== undefined
+      ? propContent
+      : (fetchedContent ?? (isInReadabilityMode ? entry.readabilityContent : entry.content))
+  const isDetailPending =
+    isContentPending || (entry.recordKind === "summary" && resolvedContent == null)
+  const sourceContent = resolvedContent || (!isDetailPending ? entry.description || "" : "")
 
   const content = normalizeRssContentForRender(
     resolveTranslationHtml({
@@ -68,6 +80,8 @@ export const ContentBody: React.FC<ContentBodyProps> = ({
         compact ? "text-sm leading-relaxed" : "text-base leading-relaxed",
         className,
       )}
+      contentIdentity={isInReadabilityMode ? `${entryId}:readability` : entryId}
+      mediaInfo={mediaInfo}
       noMedia={noMedia}
       style={renderStyle}
     >

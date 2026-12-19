@@ -18,6 +18,21 @@ import {
   X_ACCOUNT_UPDATED_EVENT,
 } from "./utils"
 
+let cachedXAccountStatus: RuntimeXAccountStatus | null = null
+const xAccountStatusListeners = new Set<(status: RuntimeXAccountStatus | null) => void>()
+
+function updateCachedXAccountStatus(next: RuntimeXAccountStatus | null): void {
+  cachedXAccountStatus = next
+  for (const listener of xAccountStatusListeners) {
+    listener(next)
+  }
+}
+
+/** Test-only helper to clear the module-level X account status cache between test cases. */
+export function __resetXAccountStatusCacheForTest(): void {
+  cachedXAccountStatus = null
+}
+
 export interface XUnfollowButtonProps {
   entryUrl?: string | null
   author?: string | null
@@ -34,7 +49,9 @@ export const XUnfollowButton = ({
   accountStatus: controlledStatus,
   className,
 }: XUnfollowButtonProps) => {
-  const [fetchedStatus, setFetchedStatus] = useState<RuntimeXAccountStatus | null>(null)
+  const [fetchedStatus, setFetchedStatus] = useState<RuntimeXAccountStatus | null>(
+    () => cachedXAccountStatus,
+  )
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const submittingRef = useRef(false)
@@ -66,6 +83,7 @@ export const XUnfollowButton = ({
   const loadStatus = useCallback(async () => {
     try {
       const next = await runtimeClient.x.getAccountStatus()
+      updateCachedXAccountStatus(next)
       if (mountedRef.current) setFetchedStatus(next)
     } catch {
       // Non-blocking: hide button gracefully if status check fails transiently.
@@ -76,9 +94,19 @@ export const XUnfollowButton = ({
     if (isControlled || !handle) return
 
     let active = true
+    const handleCacheUpdate = (next: RuntimeXAccountStatus | null) => {
+      if (active) setFetchedStatus(next)
+    }
+    xAccountStatusListeners.add(handleCacheUpdate)
+
+    if (cachedXAccountStatus !== null) {
+      setFetchedStatus(cachedXAccountStatus)
+    }
+
     void runtimeClient.x
       .getAccountStatus()
       .then((next) => {
+        updateCachedXAccountStatus(next)
         if (active) setFetchedStatus(next)
       })
       .catch(() => {})
@@ -86,7 +114,7 @@ export const XUnfollowButton = ({
     const handleUpdated = (event: Event) => {
       const { detail } = event as CustomEvent<RuntimeXAccountStatus | null>
       if (detail) {
-        setFetchedStatus(detail)
+        updateCachedXAccountStatus(detail)
       } else {
         void loadStatus()
       }
@@ -101,6 +129,7 @@ export const XUnfollowButton = ({
 
     return () => {
       active = false
+      xAccountStatusListeners.delete(handleCacheUpdate)
       if (canListen) {
         window.removeEventListener(X_ACCOUNT_UPDATED_EVENT, handleUpdated)
       }
@@ -133,6 +162,7 @@ export const XUnfollowButton = ({
       void runtimeClient.x
         .getAccountStatus()
         .then((fresh) => {
+          updateCachedXAccountStatus(fresh)
           if (mountedRef.current && !isControlled) setFetchedStatus(fresh)
           dispatchXAccountUpdated(fresh)
         })

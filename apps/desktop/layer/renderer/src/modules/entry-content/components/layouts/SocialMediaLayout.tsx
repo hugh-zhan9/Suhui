@@ -5,11 +5,13 @@ import type { VocabContextSource } from "@suhui/shared/vocab"
 import { useEntry } from "@suhui/store/entry/hooks"
 import { useFeedById } from "@suhui/store/feed/hooks"
 import { runtimeClient } from "@suhui/store/runtime"
+import { useSubscriptionByFeedId } from "@suhui/store/subscription/hooks"
 import { translationSyncService } from "@suhui/store/translation/store"
 import { cn } from "@suhui/utils/utils"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 
+import { useShowAITranslation } from "~/atoms/ai-translation"
 import { useEntryIsInReadability } from "~/atoms/readability"
 import { useActionLanguage, useGeneralSettingKey } from "~/atoms/settings/general"
 import { useUISettingKey } from "~/atoms/settings/ui"
@@ -17,6 +19,8 @@ import { ErrorBoundary } from "~/components/common/ErrorBoundary"
 import { ShadowDOM } from "~/components/common/ShadowDOM"
 import { Media } from "~/components/ui/media/Media"
 import { VideoPlayer } from "~/components/ui/media/VideoPlayer"
+import { PlainModal } from "~/components/ui/modal/stacked/custom-modal"
+import { useModalStack } from "~/components/ui/modal/stacked/hooks"
 import { readableContentMaxWidthClassName } from "~/constants/ui"
 import { locateHighlightRanges } from "~/lib/highlight-range"
 import type { TextSelectionEvent } from "~/lib/simple-text-selection"
@@ -37,11 +41,14 @@ import { XRepliesSection } from "~/modules/x/XRepliesSection"
 import { XUnfollowButton } from "~/modules/x/XUnfollowButton"
 import { WrappedElementProvider } from "~/providers/wrapped-element-provider"
 
+import { useEntryContent } from "../../hooks"
 import { refreshEntryAnnotations, useEntryAnnotations } from "../../hooks/useEntryAnnotations"
 import { DeferredEntryAnnotationsPanel } from "../DeferredEntryAnnotationsPanel"
 import { EntryRenderError } from "../entry-content/EntryRenderError"
 import { EntryHighlightLayer } from "../EntryHighlightLayer"
+import { EntryTitleTranslationActions } from "../EntryTitle"
 import { TextSelectionToolbar } from "../selection/TextSelectionToolbar"
+import { TranslationGlossaryModal } from "../selection/TranslationGlossaryModal"
 import { AuthorHeader } from "./shared/AuthorHeader"
 import { ContentBody } from "./shared/ContentBody"
 import { shouldDisableInlineMediaInSocialLayout } from "./social-media-layout-utils"
@@ -101,12 +108,18 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
     authorUrl: state.authorUrl,
     content: state.content,
     title: state.title,
+    translation: state.settings?.translation,
   }))
   const feed = useFeedById(entry?.feedId)
+  const subscription = useSubscriptionByFeedId(entry?.feedId)
 
   const { t } = useTranslation()
+  const { present } = useModalStack()
   const actionLanguage = useActionLanguage() as SupportedActionLanguage
+  const translationEnabled = useGeneralSettingKey("translation")
+  const enableTranslation = useShowAITranslation(entryId, !!entry?.translation)
   const vocabLearningEnabled = useGeneralSettingKey("vocabLearningEnabled") === true
+  const { content: resolvedContent } = useEntryContent(entryId)
   const isInReadability = useEntryIsInReadability(entryId)
   const customCSS = useUISettingKey("customCSS")
   const [selection, setSelection] = useState<TextSelectionEvent | null>(null)
@@ -179,8 +192,9 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
     feedUrl: feed.url,
   })
   const xExternalUrl = xEntry ? resolveXExternalUrl(entry) : null
-  const isArticle = xEntry && isXArticleContent(entry.content)
-  const articleState = xEntry ? getXArticleContentState(entry.content, entry.title) : null
+  const effectiveContent = resolvedContent ?? entry.content
+  const isArticle = xEntry && isXArticleContent(effectiveContent)
+  const articleState = xEntry ? getXArticleContentState(effectiveContent, entry.title) : null
 
   const disableInlineMedia = shouldDisableInlineMediaInSocialLayout({
     noMedia: !!noMedia,
@@ -192,29 +206,39 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
     <div className={cn(readableContentMaxWidthClassName, "mx-auto space-y-5 pb-20 pt-12")}>
       {xEntry && <XAccountBanner />}
 
-      {/* Author header + X actions (manual confirmed unfollow & external X link) */}
+      {/* Author header + actions (translation, and for X: manual confirmed unfollow & external X link) */}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <AuthorHeader entryId={entryId} className="min-w-0 flex-1" />
 
-        {xEntry && (
+        {(IN_ELECTRON || xEntry) && (
           <div className="flex shrink-0 flex-wrap items-center gap-2">
-            <XUnfollowButton
-              entryUrl={entry.url}
-              author={entry.author}
-              authorUrl={entry.authorUrl}
-            />
-            {xExternalUrl && (
-              <a
-                href={xExternalUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                data-testid="open-in-x-link"
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-border bg-background px-3 py-1.5 text-xs font-medium text-text-secondary transition-colors hover:border-border/80 hover:bg-fill-tertiary hover:text-text"
-              >
-                <i className="i-mgc-social-x-cute-re size-3.5" />
-                <span>在 X 中打开</span>
-                <i className="i-mgc-external-link-cute-re size-3 text-text-tertiary" />
-              </a>
+            {IN_ELECTRON && (
+              <EntryTitleTranslationActions
+                entryId={entryId}
+                translationEnabled={enableTranslation}
+              />
+            )}
+            {xEntry && (
+              <>
+                <XUnfollowButton
+                  entryUrl={entry.url}
+                  author={entry.author}
+                  authorUrl={entry.authorUrl}
+                />
+                {xExternalUrl && (
+                  <a
+                    href={xExternalUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-testid="open-in-x-link"
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-border bg-background px-3 py-1.5 text-xs font-medium text-text-secondary transition-colors hover:border-border/80 hover:bg-fill-tertiary hover:text-text"
+                  >
+                    <i className="i-mgc-social-x-cute-re size-3.5" />
+                    <span>在 X 中打开</span>
+                    <i className="i-mgc-external-link-cute-re size-3 text-text-tertiary" />
+                  </a>
+                )}
+              </>
             )}
           </div>
         )}
@@ -223,7 +247,7 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
       {xEntry && (
         <XArticleStatusBar
           entryId={entryId}
-          content={entry.content}
+          content={effectiveContent}
           title={entry.title}
           externalUrl={xExternalUrl}
         />
@@ -244,6 +268,7 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
               <article data-x-article-state={articleState ?? undefined}>
                 <ContentBody
                   entryId={entryId}
+                  content={resolvedContent}
                   translation={translation}
                   compact={compact}
                   className={cn(
@@ -272,9 +297,37 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
                       const result = await translationSyncService.translateText({
                         text: selected.selectedText,
                         language: actionLanguage,
+                        entryId,
+                        articleTitle: entry.title ?? undefined,
+                        feedId: feed?.id,
+                        category: subscription?.category ?? undefined,
                       })
                       return result.translatedText
                     }
+                  : undefined
+              }
+              onCorrectTranslation={
+                IN_ELECTRON &&
+                (translationEnabled || Boolean(translation?.content || translation?.title))
+                  ? (selected) =>
+                      present({
+                        CustomModalComponent: PlainModal,
+                        title: t("entry_content.translation_glossary.title"),
+                        id: "translation-glossary-correction",
+                        content: ({ dismiss }) => (
+                          <TranslationGlossaryModal
+                            entryId={entryId}
+                            language={actionLanguage}
+                            target={isInReadability ? "readabilityContent" : "content"}
+                            selection={selected}
+                            feedId={feed?.id}
+                            feedTitle={feed?.title ?? undefined}
+                            category={subscription?.category ?? undefined}
+                            dismiss={dismiss}
+                          />
+                        ),
+                        clickOutsideToDismiss: true,
+                      })
                   : undefined
               }
               onHighlight={async (selected) => {

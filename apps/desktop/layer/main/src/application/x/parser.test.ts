@@ -850,11 +850,11 @@ describe("X GraphQL response parser", () => {
 
     // Root/thread media rendered inline for iOS & Remote Web readers.
     expect(entry!.contentHtml).toContain(
-      '<figure class="x-tweet-media"><img src="https://pbs.twimg.com/media/root-photo.jpg" loading="lazy" alt="" /><video controls playsinline poster="https://pbs.twimg.com/ext_tw_video_thumb/demo-poster.jpg"><source src="https://video.twimg.com/ext_tw_video/80001/high.mp4" type="video/mp4" /></video></figure>',
+      '<figure class="x-tweet-media"><img src="https://pbs.twimg.com/media/root-photo.jpg" width="1200" height="800" loading="lazy" alt="" /><video controls playsinline poster="https://pbs.twimg.com/ext_tw_video_thumb/demo-poster.jpg"><source src="https://video.twimg.com/ext_tw_video/80001/high.mp4" type="video/mp4" /></video></figure>',
     )
     // Quoted tweet media rendered inline inside blockquote.
     expect(entry!.contentHtml).toContain(
-      '<figure class="x-tweet-media"><img src="https://pbs.twimg.com/media/quoted-chart.jpg" loading="lazy" alt="Quarterly chart" /></figure></blockquote>',
+      '<figure class="x-tweet-media"><img src="https://pbs.twimg.com/media/quoted-chart.jpg" width="1000" height="600" loading="lazy" alt="Quarterly chart" /></figure></blockquote>',
     )
     // Entry media array remains strictly unchanged for Desktop gallery (`noMedia={mediaCount > 0}`).
     expect(entry!.media).toEqual([
@@ -1600,7 +1600,7 @@ describe("X GraphQL response parser", () => {
       expect(html).toContain("<ol><li>Step 1</li><li>Step 2</li></ol>")
       expect(html).toContain("<pre><code>const x = 1 &lt; 2;\nconsole.log(x);</code></pre>")
       expect(html).toContain(
-        '<figure class="x-article-media"><img src="https://pbs.twimg.com/media/article-diagram.png" loading="lazy" alt="Arch &quot;v2&quot;" /><figcaption>Diagram &lt;1&gt; &quot;alpha&quot;</figcaption></figure>',
+        '<figure class="x-article-media"><img src="https://pbs.twimg.com/media/article-diagram.png" width="1600" height="900" loading="lazy" alt="Arch &quot;v2&quot;" /><figcaption>Diagram &lt;1&gt; &quot;alpha&quot;</figcaption></figure>',
       )
       expect(html).toContain(
         '<figure class="x-article-media"><video controls playsinline poster="https://pbs.twimg.com/media/video-poster.jpg"><source src="https://video.twimg.com/high.mp4" type="video/mp4" /></video><figcaption>Demo clip</figcaption></figure>',
@@ -1781,14 +1781,18 @@ describe("X GraphQL response parser", () => {
       )
       expect(entry.contentHtml).toContain("在 X 查看完整文章")
       // Cover renders inside x-article-cover, NOT duplicated in x-tweet-media
-      expect(entry.contentHtml).toContain('<figure class="x-article-cover">')
+      expect(entry.contentHtml).toContain(
+        '<figure class="x-article-cover"><img src="https://pbs.twimg.com/media/main-cover.jpg" width="1600" height="900" loading="lazy" alt="Cover banner" /></figure>',
+      )
       expect(entry.contentHtml).not.toContain('<figure class="x-tweet-media">')
       expect(entry.contentHtml).not.toContain("https://t.co/artMain")
       // Quoted article renders compact preview card with quote-scoped attributes & classes
       expect(entry.contentHtml).toContain(
         '<div class="x-quote-article" data-x-quote-article-id="77002">',
       )
-      expect(entry.contentHtml).toContain('<figure class="x-quote-article-cover">')
+      expect(entry.contentHtml).toContain(
+        '<figure class="x-quote-article-cover"><img src="https://pbs.twimg.com/media/quoted-cover.jpg" width="1200" height="630" loading="lazy" alt="Quoted Deep Dive" /></figure>',
+      )
       expect(entry.contentHtml).toContain('<div class="x-quote-article-title">')
       expect(entry.contentHtml).toContain('<p class="x-quote-article-preview">')
       expect(entry.contentHtml).toContain("Quoted Deep Dive")
@@ -1931,6 +1935,53 @@ describe("X GraphQL response parser", () => {
       expect(bareOnly).not.toContain("x-tweet-body")
       expect(bareOnly).toContain(
         '<section class="x-article" data-x-article-id="55001" data-x-article-state="full">',
+      )
+    })
+
+    it("omits width/height attributes on img tags when dimensions are missing, zero, or negative and truncates positive floats", () => {
+      const tweetWithMixedDims = makeTweet({
+        id: "99100",
+        user: alice,
+        fullText: "Images with edge dimensions https://t.co/dims",
+        media: [
+          {
+            type: "photo",
+            url: "https://t.co/dims",
+            media_url_https: "https://pbs.twimg.com/media/no-dims.jpg",
+          },
+          {
+            type: "photo",
+            url: "https://t.co/dims",
+            media_url_https: "https://pbs.twimg.com/media/zero-dims.jpg",
+            original_info: { width: 0, height: 600 },
+          },
+          {
+            type: "photo",
+            url: "https://t.co/dims",
+            media_url_https: "https://pbs.twimg.com/media/neg-dims.jpg",
+            original_info: { width: -100, height: 400 },
+          },
+          {
+            type: "photo",
+            url: "https://t.co/dims",
+            media_url_https: "https://pbs.twimg.com/media/float-dims.jpg",
+            original_info: { width: 1080.9, height: 720.4 },
+          },
+        ],
+      })
+
+      const entry = buildThreadEntry([normalizeTweetResult(tweetWithMixedDims)!])
+      expect(entry.contentHtml).toContain(
+        '<img src="https://pbs.twimg.com/media/no-dims.jpg" loading="lazy" alt="" />',
+      )
+      expect(entry.contentHtml).toContain(
+        '<img src="https://pbs.twimg.com/media/zero-dims.jpg" loading="lazy" alt="" />',
+      )
+      expect(entry.contentHtml).toContain(
+        '<img src="https://pbs.twimg.com/media/neg-dims.jpg" loading="lazy" alt="" />',
+      )
+      expect(entry.contentHtml).toContain(
+        '<img src="https://pbs.twimg.com/media/float-dims.jpg" width="1080" height="720" loading="lazy" alt="" />',
       )
     })
   })

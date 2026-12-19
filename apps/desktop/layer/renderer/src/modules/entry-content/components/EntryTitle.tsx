@@ -342,7 +342,7 @@ export const EntryTitle = ({
   )
 }
 
-function EntryTitleTranslationActions({
+export function EntryTitleTranslationActions({
   entryId,
   translationEnabled,
 }: {

@@ -6,8 +6,8 @@ import type { Root } from "react-dom/client"
 import { createRoot } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-import { __resetUnfollowedXHandlesForTest } from "./utils"
-import { XUnfollowButton } from "./XUnfollowButton"
+import { __resetUnfollowedXHandlesForTest, dispatchXAccountUpdated } from "./utils"
+import { __resetXAccountStatusCacheForTest, XUnfollowButton } from "./XUnfollowButton"
 
 const getAccountStatusSpy = vi.fn()
 const unfollowUserSpy = vi.fn()
@@ -71,6 +71,7 @@ describe("XUnfollowButton", () => {
     document.body.append(container)
     root = createRoot(container)
     __resetUnfollowedXHandlesForTest()
+    __resetXAccountStatusCacheForTest()
   })
 
   afterEach(async () => {
@@ -78,6 +79,7 @@ describe("XUnfollowButton", () => {
     document.body.innerHTML = ""
     ;(globalThis as any).window = originalWindow
     __resetUnfollowedXHandlesForTest()
+    __resetXAccountStatusCacheForTest()
     vi.clearAllMocks()
   })
 
@@ -281,5 +283,55 @@ describe("XUnfollowButton", () => {
     expect(
       (container.querySelector('[data-testid="x-unfollow-button"]') as HTMLButtonElement).disabled,
     ).toBe(false)
+  })
+
+  it("caches account status at module level so subsequent tweet views render synchronously on frame 0 without header pop-in", async () => {
+    getAccountStatusSpy.mockResolvedValueOnce(connectedStatus)
+
+    // First tweet mount resolves and warms module-level cache
+    await act(async () =>
+      root.render(<XUnfollowButton entryUrl="https://x.com/karpathy/status/1800000001" />),
+    )
+    expect(container.querySelector('[data-testid="x-unfollow-button"]')).not.toBeNull()
+
+    // Unmount first tweet
+    await act(async () => root.render(null))
+
+    // Second tweet mount with an unresolved background status fetch must STILL render synchronously from cache
+    let resolveBackgroundRefresh!: (value: RuntimeXAccountStatus) => void
+    getAccountStatusSpy.mockImplementationOnce(
+      () =>
+        new Promise<RuntimeXAccountStatus>((resolve) => {
+          resolveBackgroundRefresh = resolve
+        }),
+    )
+
+    await act(async () =>
+      root.render(<XUnfollowButton entryUrl="https://x.com/yetone/status/1800000002" />),
+    )
+    const immediateBtn = container.querySelector(
+      '[data-testid="x-unfollow-button"]',
+    ) as HTMLButtonElement
+    expect(immediateBtn).not.toBeNull()
+    expect(immediateBtn.textContent).toContain("取消关注")
+
+    // Background refresh still reconciles if account later disconnects
+    await act(async () => {
+      resolveBackgroundRefresh(disconnectedStatus)
+    })
+    expect(container.querySelector('[data-testid="x-unfollow-button"]')).toBeNull()
+
+    // X_ACCOUNT_UPDATED_EVENT updates cache for future mounts too
+    await act(async () => {
+      dispatchXAccountUpdated(connectedStatus)
+    })
+    expect(container.querySelector('[data-testid="x-unfollow-button"]')).not.toBeNull()
+
+    await act(async () => root.render(null))
+    getAccountStatusSpy.mockImplementationOnce(() => new Promise(() => {}))
+    await act(async () =>
+      root.render(<XUnfollowButton entryUrl="https://x.com/paulg/status/1800000003" />),
+    )
+    expect(container.querySelector('[data-testid="x-unfollow-button"]')).not.toBeNull()
   })
 })
