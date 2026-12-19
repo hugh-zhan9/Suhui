@@ -1,9 +1,15 @@
+import type { EntryMedia } from "@follow-app/client-sdk"
 import { Spring } from "@suhui/components/constants/spring.js"
 import { MotionButtonBase } from "@suhui/components/ui/button/index.js"
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipPortal,
+  TooltipTrigger,
+} from "@suhui/components/ui/tooltip/index.js"
 import { IN_ELECTRON } from "@suhui/shared/constants"
 import { stopPropagation } from "@suhui/utils/dom"
 import { cn } from "@suhui/utils/utils"
-import type { EntryMedia } from "@follow-app/client-sdk"
 import useEmblaCarousel from "embla-carousel-react"
 import { WheelGesturesPlugin } from "embla-carousel-wheel-gestures"
 import { useAnimationControls } from "motion/react"
@@ -78,6 +84,8 @@ const Wrapper: FC<{
   const [isDragging, setIsDragging] = useState(false)
   const [lastDragEndAt, setLastDragEndAt] = useState(0)
   const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 })
+  const isDraggingRef = useRef(false)
+  const lastDragEndAtRef = useRef(0)
 
   // Combined zoom change callback
   const handleZoomChange = useCallback(
@@ -134,8 +142,11 @@ const Wrapper: FC<{
         dismiss()
       } else {
         // Reset to normal state
+        const now = performance.now()
+        isDraggingRef.current = false
+        lastDragEndAtRef.current = now
         setIsDragging(false)
-        setLastDragEndAt(performance.now())
+        setLastDragEndAt(now)
         setDragOffset({ x: 0, y: 0 })
         controls.start("visible", {
           ...Spring.presets.snappy,
@@ -146,8 +157,27 @@ const Wrapper: FC<{
   )
 
   const handleDragStart = useCallback(() => {
+    isDraggingRef.current = true
     setIsDragging(true)
   }, [])
+
+  const handleBackdropClick = useCallback(
+    (e: React.MouseEvent) => {
+      if (
+        e.detail >= 2 ||
+        isDraggingRef.current ||
+        performance.now() - lastDragEndAtRef.current < 150
+      ) {
+        return
+      }
+      const target = e.target as HTMLElement
+      if (target.closest("[data-image-container]")) {
+        return
+      }
+      dismiss()
+    },
+    [dismiss],
+  )
 
   // Initialize the animation
   useEffect(() => {
@@ -159,7 +189,12 @@ const Wrapper: FC<{
   const dragCtxValue = useMemo(() => ({ isDragging, lastDragEndAt }), [isDragging, lastDragEndAt])
   return (
     <PreviewWrapperDragContext value={dragCtxValue}>
-      <div ref={containerRef} className="fixed inset-0">
+      <div
+        ref={containerRef}
+        className="fixed inset-0 bg-black/80 backdrop-blur-md"
+        data-lightbox-backdrop
+        onClick={handleBackdropClick}
+      >
         <HeaderActions src={src} />
         <m.div
           variants={modalVariants}
@@ -167,7 +202,7 @@ const Wrapper: FC<{
           animate={controls}
           exit="exit"
           custom={dragOffset}
-          className="flex size-full bg-material-medium-dark pt-[var(--fo-window-padding-top)] backdrop-blur"
+          className="flex size-full"
           drag={enableDragClose}
           dragConstraints={{ top: 0, bottom: 300, left: -200, right: 200 }}
           dragElastic={{ top: 0, bottom: 0.3, left: 0.2, right: 0.2 }}
@@ -180,15 +215,17 @@ const Wrapper: FC<{
         >
           <div
             className={cn(
-              "group/left relative flex h-full w-0 grow overflow-hidden",
-              hasSideContent ? "min-w-96 items-center justify-center" : "",
+              "group/left relative flex h-full w-0 grow items-center justify-center overflow-hidden",
+              "px-8 pb-8 pt-14 sm:px-12 sm:pb-10",
+              hasSideContent && "min-w-96",
             )}
+            data-lightbox-stage
           >
             {isArray ? renderedChildren[0] : renderedChildren}
           </div>
           {hasSideContent ? (
             <div
-              className="box-border flex h-full w-[400px] min-w-0 shrink-0 flex-col bg-background px-2 pt-1"
+              className="box-border flex h-full w-[400px] min-w-0 shrink-0 flex-col bg-background px-2 pt-14"
               onClick={stopPropagation}
             >
               {isArray ? renderedChildren[1] : null}
@@ -205,54 +242,96 @@ const headerActionsVariants = {
   animate: { opacity: 1, translateY: "0px" },
   exit: { opacity: 0, translateY: "-20px" },
 }
-const GLASS_BUTTON_CLASS = tw`group-hover/left:opacity-100 opacity-0`
+
+const HEADER_ACTION_BUTTON_CLASS =
+  "no-drag-region pointer-events-auto relative flex size-9 items-center justify-center rounded-full border border-white/15 bg-white/10 text-base text-white opacity-85 shadow-sm backdrop-blur-md transition-all duration-200 ease-out hover:border-white/30 hover:bg-white/20 hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60"
+
+const HEADER_CLOSE_BUTTON_CLASS =
+  "no-drag-region pointer-events-auto relative ml-2 flex size-9 items-center justify-center rounded-full border border-white/25 bg-white/20 text-lg text-white opacity-95 shadow-lg backdrop-blur-md transition-all duration-200 ease-out hover:border-red-400/50 hover:bg-red-500/75 hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
+
+const NO_DRAG_STYLE = { WebkitAppRegion: "no-drag" } as React.CSSProperties
+
+const LightboxHeaderButton: FC<{
+  description: string
+  onClick: () => void
+  className: string
+  children: React.ReactNode
+}> = ({ description, onClick, className, children }) => (
+  <Tooltip>
+    <TooltipTrigger asChild>
+      <m.button
+        type="button"
+        aria-label={description}
+        style={NO_DRAG_STYLE}
+        className={className}
+        whileTap={{ scale: 0.94 }}
+        transition={Spring.presets.snappy}
+        onClick={(e) => {
+          e.stopPropagation()
+          onClick()
+        }}
+      >
+        <span className="center relative z-10 flex">{children}</span>
+      </m.button>
+    </TooltipTrigger>
+    <TooltipPortal>
+      <TooltipContent>{description}</TooltipContent>
+    </TooltipPortal>
+  </Tooltip>
+)
+
 const HeaderActions: FC<{
   src: string
 }> = ({ src }) => {
   const { t } = useTranslation(["shortcuts", "common"])
-
   const { dismiss } = useCurrentModal()
+  const openInBrowserLabel = t(COPY_MAP.OpenInBrowser())
+  const downloadLabel = t("common:words.download")
+  const closeLabel = `${t("common:words.close")} (Esc)`
+
   return (
     <m.div
-      className="pointer-events-none absolute inset-x-0 top-0 z-[100] flex h-16 items-center justify-end gap-2 px-3"
+      className="pointer-events-none absolute inset-x-0 top-0 z-[100] flex h-14 items-center justify-end px-4"
       variants={headerActionsVariants}
       initial="initial"
       animate="animate"
       exit="exit"
       transition={Spring.presets.smooth}
+      data-lightbox-header
     >
-      <GlassButton
-        theme="dark"
-        className={GLASS_BUTTON_CLASS}
-        description={t(COPY_MAP.OpenInBrowser())}
-        onClick={() => window.open(src)}
+      <div
+        className="no-drag-region pointer-events-auto flex items-center gap-2"
+        style={NO_DRAG_STYLE}
+        onClick={stopPropagation}
+        data-lightbox-actions
       >
-        <i className="i-mgc-external-link-cute-re" />
-      </GlassButton>
-      {IN_ELECTRON && (
-        <GlassButton
-          theme="dark"
-          className={GLASS_BUTTON_CLASS}
-          description={t("common:words.download")}
-          onClick={() => {
-            ipcServices?.app.download(src)
-          }}
+        <LightboxHeaderButton
+          className={HEADER_ACTION_BUTTON_CLASS}
+          description={openInBrowserLabel}
+          onClick={() => window.open(src)}
         >
-          <i className="i-mgc-download-2-cute-re" />
-        </GlassButton>
-      )}
-
-      <GlassButton
-        theme="dark"
-        description={t("common:words.close")}
-        className={cn(
-          GLASS_BUTTON_CLASS,
-          "ml-3 !border-red-500/20 !bg-red-600/30 !opacity-100 hover:!bg-red-600/50",
+          <i className="i-mgc-external-link-cute-re" />
+        </LightboxHeaderButton>
+        {IN_ELECTRON && (
+          <LightboxHeaderButton
+            className={HEADER_ACTION_BUTTON_CLASS}
+            description={downloadLabel}
+            onClick={() => {
+              ipcServices?.app.download(src)
+            }}
+          >
+            <i className="i-mgc-download-2-cute-re" />
+          </LightboxHeaderButton>
         )}
-        onClick={dismiss}
-      >
-        <i className="i-mgc-close-cute-re" />
-      </GlassButton>
+
+        <LightboxHeaderButton
+          className={HEADER_CLOSE_BUTTON_CLASS}
+          description={closeLabel}
+          onClick={dismiss}
+        >
+          <i className="i-mgc-close-cute-re" />
+        </LightboxHeaderButton>
+      </div>
     </m.div>
   )
 }
@@ -317,6 +396,8 @@ export const PreviewMediaContent: FC<{
     }
   }, [autoPlayVideo, currentSlideIndex])
 
+  const hasSideContent = Boolean(children)
+
   if (media.length === 0) return null
   if (media.length === 1) {
     const src = media[0]!.url!
@@ -332,18 +413,21 @@ export const PreviewMediaContent: FC<{
                 controls
                 autoPlay={autoPlayVideo}
                 muted
-                className={cn("h-full w-auto object-contain", !!children && "rounded-l-xl")}
+                className={cn(
+                  "max-h-[calc(100vh-7rem)] rounded-lg object-contain shadow-2xl",
+                  hasSideContent ? "max-w-full" : "max-w-[calc(100vw-6rem)]",
+                )}
                 onClick={stopPropagation}
               />
             ) : (
               <FallbackableImage
                 fallbackUrl={media[0]!.fallbackUrl}
-                className="h-full w-auto object-contain"
                 alt="cover"
                 src={src}
                 height={media[0]!.height}
                 width={media[0]!.width}
                 blurhash={media[0]!.blurhash}
+                hasSideContent={hasSideContent}
                 onZoomChange={handleZoomChange}
               />
             )}
@@ -353,32 +437,39 @@ export const PreviewMediaContent: FC<{
       </Wrapper>
     )
   }
+  const currentSrc = currentMedia?.url ?? media[0]!.url!
   return (
-    <Wrapper src={currentMedia!.url} onZoomChange={onZoomChange} canDragClose={false}>
+    <Wrapper src={currentSrc} onZoomChange={onZoomChange} canDragClose={false}>
       {(handleZoomChange) => [
         <div key={"left"} className="group size-full overflow-hidden" ref={emblaRef}>
           <div className="flex size-full">
             {media.map((med, i) => (
-              <div className="mr-2 flex w-full flex-none items-center justify-center" key={med.url}>
+              <div
+                className="mr-2 flex size-full flex-none items-center justify-center"
+                key={med.url}
+              >
                 {med.type === "video" ? (
                   <VideoPlayer
                     ref={(el) => setVideoRef(el, i)}
                     src={med.url}
                     muted
                     controls
-                    className="size-full object-contain"
-                    onClick={(e) => e.stopPropagation()}
+                    className={cn(
+                      "max-h-[calc(100vh-7rem)] rounded-lg object-contain shadow-2xl",
+                      hasSideContent ? "max-w-full" : "max-w-[calc(100vw-6rem)]",
+                    )}
+                    onClick={stopPropagation}
                   />
                 ) : (
                   <FallbackableImage
                     fallbackUrl={med.fallbackUrl}
-                    className="size-full object-contain"
                     alt="cover"
                     src={med.url}
                     loading="lazy"
                     height={med.height}
                     width={med.width}
                     blurhash={med.blurhash}
+                    hasSideContent={hasSideContent}
                     onZoomChange={handleZoomChange}
                   />
                 )}
@@ -388,23 +479,23 @@ export const PreviewMediaContent: FC<{
 
           {currentSlideIndex > 0 && (
             <GlassButton
-              className={`absolute left-2 top-1/2 z-[100] flex size-8 -translate-y-1/2 items-center justify-center rounded-full text-white opacity-0 backdrop-blur-sm duration-200 hover:bg-black/40 group-hover:opacity-100 lg:left-4 lg:size-10`}
+              className="absolute left-2 top-1/2 z-[100] flex size-8 -translate-y-1/2 items-center justify-center rounded-full border-white/15 bg-black/45 text-white opacity-75 backdrop-blur-sm duration-200 hover:bg-black/70 hover:opacity-100 group-hover:opacity-100 lg:left-4 lg:size-10"
               onClick={() => {
                 emblaApi?.scrollPrev()
               }}
             >
-              <i className={`i-mingcute-left-line text-lg lg:text-xl`} />
+              <i className="i-mingcute-left-line text-lg lg:text-xl" />
             </GlassButton>
           )}
 
           {currentSlideIndex < media.length - 1 && (
             <GlassButton
-              className={`absolute right-2 top-1/2 z-[100] flex size-8 -translate-y-1/2 items-center justify-center rounded-full text-white opacity-0 backdrop-blur-sm duration-200 hover:bg-black/40 group-hover:opacity-100 lg:right-4 lg:size-10`}
+              className="absolute right-2 top-1/2 z-[100] flex size-8 -translate-y-1/2 items-center justify-center rounded-full border-white/15 bg-black/45 text-white opacity-75 backdrop-blur-sm duration-200 hover:bg-black/70 hover:opacity-100 group-hover:opacity-100 lg:right-4 lg:size-10"
               onClick={() => {
                 emblaApi?.scrollNext()
               }}
             >
-              <i className={`i-mingcute-right-line text-lg lg:text-xl`} />
+              <i className="i-mingcute-right-line text-lg lg:text-xl" />
             </GlassButton>
           )}
         </div>,
@@ -420,9 +511,18 @@ const FallbackableImage: FC<
     containerClassName?: string
     fallbackUrl?: string
     blurhash?: string
+    hasSideContent?: boolean
     onZoomChange?: (isZoomed: boolean) => void
   }
-> = ({ src, fallbackUrl, containerClassName, onZoomChange, loading }) => {
+> = ({
+  src,
+  fallbackUrl,
+  containerClassName,
+  hasSideContent = false,
+  onZoomChange,
+  loading,
+  alt,
+}) => {
   const replaceImgUrlIfNeed = useReplaceImgUrlIfNeed()
   const [currentSrc, setCurrentSrc] = useState(() => replaceImgUrlIfNeed(src))
   const [isAllError, setIsAllError] = useState(false)
@@ -464,54 +564,60 @@ const FallbackableImage: FC<
   }, [currentSrc, currentState, fallbackUrl, src])
 
   return (
-    <div className={cn("relative size-full", containerClassName)}>
+    <div className={cn("relative flex size-full items-center justify-center", containerClassName)}>
       {!isAllError && currentSrc && (
         <DOMImageViewer
           minZoom={1}
           maxZoom={2}
           src={currentSrc}
-          alt="preview"
+          alt={alt ?? "preview"}
           loading={loading}
           highResLoaded={!isLoading}
+          hasSideContent={hasSideContent}
           onLoad={() => setIsLoading(false)}
           onError={handleError}
           onZoomChange={onZoomChange}
         />
       )}
       {isAllError && (
-        <div
-          className="center pointer-events-none absolute inset-0 flex-col gap-3"
-          onClick={stopPropagation}
-          tabIndex={-1}
-        >
-          <i className="i-mgc-close-cute-re text-[60px] text-red-400" />
+        <div className="center pointer-events-none absolute inset-0">
+          <div
+            className="center pointer-events-auto flex-col gap-3 rounded-xl bg-black/50 px-6 py-5 text-white backdrop-blur-sm"
+            onClick={stopPropagation}
+            tabIndex={-1}
+          >
+            <i className="i-mgc-close-cute-re text-[60px] text-red-400" />
 
-          <span>Failed to load image</span>
-          <div className="center gap-2">
-            <MotionButtonBase
-              className="pointer-events-auto underline underline-offset-4"
-              onClick={() => {
-                setCurrentSrc(replaceImgUrlIfNeed(src))
-                setIsAllError(false)
-              }}
-            >
-              Retry
-            </MotionButtonBase>
-            or
-            <a
-              className="pointer-events-auto underline underline-offset-4"
-              href={src}
-              target="_blank"
-              rel="noreferrer"
-            >
-              Visit Original
-            </a>
+            <span>Failed to load image</span>
+            <div className="center gap-2">
+              <MotionButtonBase
+                className="pointer-events-auto underline underline-offset-4"
+                onClick={() => {
+                  setCurrentSrc(replaceImgUrlIfNeed(src))
+                  setIsAllError(false)
+                }}
+              >
+                Retry
+              </MotionButtonBase>
+              or
+              <a
+                className="pointer-events-auto underline underline-offset-4"
+                href={src}
+                target="_blank"
+                rel="noreferrer"
+              >
+                Visit Original
+              </a>
+            </div>
           </div>
         </div>
       )}
 
       {currentState === "fallback" && (
-        <div className="absolute bottom-8 left-1/2 mt-4 -translate-x-1/2 rounded-lg bg-material-thick px-3 py-2 text-center text-xs text-text opacity-70 backdrop-blur-background">
+        <div
+          className="absolute bottom-8 left-1/2 mt-4 -translate-x-1/2 rounded-lg bg-material-thick px-3 py-2 text-center text-xs text-text opacity-70 backdrop-blur-background"
+          onClick={stopPropagation}
+        >
           <span>
             This image is preview in low quality, because the original image is not available.
           </span>
@@ -543,6 +649,7 @@ const DOMImageViewer: FC<{
   src: string
   alt: string
   highResLoaded: boolean
+  hasSideContent?: boolean
   loading?: "lazy" | "eager"
   onLoad?: () => void
   onError?: () => void
@@ -555,6 +662,7 @@ const DOMImageViewer: FC<{
   src,
   alt,
   highResLoaded,
+  hasSideContent = false,
   loading = "eager",
   onLoad,
   onError,
@@ -625,6 +733,7 @@ const DOMImageViewer: FC<{
               const target = e.target as HTMLElement
               // If click is not on the image container, treat it as overlay click and dismiss
               if (!target.closest("[data-image-container]")) {
+                stopPropagation(e)
                 dismiss()
                 return
               }
@@ -635,7 +744,7 @@ const DOMImageViewer: FC<{
           contentClass="!w-full !h-full flex items-center justify-center"
         >
           <div
-            className="relative inline-block h-full cursor-grab overflow-hidden"
+            className="relative flex max-h-full max-w-full cursor-grab items-center justify-center overflow-hidden rounded-lg shadow-2xl"
             onClick={stopPropagation}
             tabIndex={-1}
             data-image-container
@@ -646,7 +755,8 @@ const DOMImageViewer: FC<{
               src={src || undefined}
               alt={alt}
               className={cn(
-                "mx-auto h-full object-contain",
+                "block size-auto max-h-[calc(100vh-7rem)] object-contain transition-opacity duration-150",
+                hasSideContent ? "max-w-full" : "max-w-[calc(100vw-6rem)]",
                 highResLoaded ? "opacity-100" : "opacity-0",
               )}
               draggable={false}
