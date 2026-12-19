@@ -11,6 +11,7 @@ import {
 } from "@suhui/components/ui/form/index.jsx"
 import { Input } from "@suhui/components/ui/input/index.js"
 import { FeedViewType } from "@suhui/constants"
+import { normalizeXSourceInput } from "@suhui/shared/x"
 import { cn } from "@suhui/utils/utils"
 import { useMutation } from "@tanstack/react-query"
 import { produce } from "immer"
@@ -40,10 +41,13 @@ import { DiscoverTransform } from "./DiscoverTransform"
 import { FeedForm } from "./FeedForm"
 
 // Auto-detect input type
-function detectInputType(value: string): "rss" | "rsshub" | "search" {
+export function detectInputType(value: string): "rss" | "rsshub" | "x" | "search" {
   const trimmed = value.trim()
   if (trimmed.startsWith("rsshub://")) {
     return "rsshub"
+  }
+  if (normalizeXSourceInput(trimmed) !== null) {
+    return "x"
   }
   if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
     return "rss"
@@ -102,14 +106,6 @@ export function UnifiedDiscoverForm() {
   const { present, dismissAll } = useModalStack()
 
   // Auto-detect input type based on current value
-  const detectedType = useMemo(() => {
-    if (keywordFromSearch) {
-      return detectInputType(keywordFromSearch)
-    }
-    return "search"
-  }, [keywordFromSearch])
-
-  // Use search form by default, but validate based on detected type
   const form = useForm<SearchFormData>({
     resolver: zodResolver(searchSchema),
     defaultValues: {
@@ -121,6 +117,14 @@ export function UnifiedDiscoverForm() {
   const { watch, trigger } = form
   const keyword = watch("keyword")
   const atomKey = useRef(keywordFromSearch || keyword || "")
+
+  const detectedType = useMemo(() => {
+    const active = keyword || keywordFromSearch
+    if (active) {
+      return detectInputType(active)
+    }
+    return "search"
+  }, [keyword, keywordFromSearch])
 
   // Validate default value from search params
   useEffect(() => {
@@ -135,6 +139,25 @@ export function UnifiedDiscoverForm() {
   const mutation = useMutation({
     mutationFn: async ({ keyword }: { keyword: string }) => {
       const inputType = detectInputType(keyword)
+
+      // For X sources (@handle, https://x.com/<handle>, x://...), normalize and open FeedForm in SocialMedia view
+      if (inputType === "x") {
+        const parsedX = normalizeXSourceInput(keyword)
+        if (!parsedX) {
+          throw new Error("无效的 X 内容源地址")
+        }
+        present({
+          title: t("feed_form.add_feed"),
+          content: () => (
+            <FeedForm
+              url={parsedX.url}
+              onSuccess={dismissAll}
+              defaultValues={{ view: FeedViewType.SocialMedia.toString() }}
+            />
+          ),
+        })
+        return []
+      }
 
       // For RSS/RSSHub, validate and show feed form modal directly
       if (inputType === "rss") {
@@ -237,10 +260,10 @@ export function UnifiedDiscoverForm() {
         return []
       }
 
-      // 本地版没有全网搜索索引：能处理的是「网页/订阅源地址」与 rsshub:// 路由。
+      // 本地版没有全网搜索索引：能处理的是「网页/订阅源地址」、X 源（@handle / x.com / x://...）与 rsshub:// 路由。
       // 给地址时上面的分支已经走本地发现＋抓取，这里只需说清楚要输入什么。
       throw new Error(
-        "本地版没有全网搜索索引。请直接粘贴网页地址或订阅源地址（http/https），或使用 rsshub:// 路由。",
+        "本地版没有全网搜索索引。请直接粘贴网页/订阅源地址（http/https）、X 博主（@handle / https://x.com/<handle> / x://...）或 rsshub:// 路由。",
       )
     },
     onError: (error) => {
@@ -374,17 +397,23 @@ export function UnifiedDiscoverForm() {
                       value={field.value || ""}
                       onChange={handleKeywordChange}
                       onCompositionEnd={handleCompositionEnd}
-                      placeholder="Enter URL, RSSHub route, or keyword..."
+                      placeholder="粘贴网页/订阅源地址、@handle、https://x.com/<handle>、x://... 或 rsshub:// 路由"
                       className="h-12 text-base"
                     />
                   </FormControl>
                   <FormMessage />
                   <div className="mt-2 flex flex-wrap gap-2 text-xs text-text-tertiary">
-                    <span>💡 {t("discover.tips.auto_detect")}</span>
-                    {detectedType === "search" && (
+                    <span>
+                      💡 支持 RSS/Atom、网页地址、X 博主（@handle / https://x.com/&lt;handle&gt; /
+                      x://...）与 rsshub:// 路由
+                    </span>
+                    {detectedType === "x" && (
                       <>
                         <span>•</span>
-                        <span>{t("discover.tips.search_keyword")}</span>
+                        <span className="inline-flex items-center gap-1 rounded-full border border-accent px-2 py-px text-accent">
+                          <i className="i-mgc-social-x-cute-re" />
+                          <span>X 内容源（将归入社交媒体视图）</span>
+                        </span>
                       </>
                     )}
                     {detectedType === "rsshub" && (

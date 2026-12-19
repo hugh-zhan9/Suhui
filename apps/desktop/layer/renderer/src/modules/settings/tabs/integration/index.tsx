@@ -22,6 +22,7 @@ import {
 } from "~/atoms/settings/integration"
 import { downloadJsonFile, selectJsonFile } from "~/lib/export"
 import { toast } from "~/lib/toast"
+import { XSettingsSection } from "~/modules/x/XSettingsSection"
 
 import { createSetting } from "../../helper/builder"
 import { useSetSettingCanSync } from "../../modal/hooks"
@@ -357,6 +358,11 @@ export const SettingIntegration = () => {
 
   return (
     <div className="mt-4 space-y-8">
+      {/* X Read-only Client Section */}
+      <XSettingsSection />
+
+      <Divider />
+
       {/* Search Bar */}
       <div className="max-w-md">
         <InputV2
