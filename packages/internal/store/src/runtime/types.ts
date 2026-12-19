@@ -224,6 +224,19 @@ export interface RuntimeXFetchEntryRepliesOptions {
   cacheTtlMs?: number
 }
 
+export interface RuntimeXUnfollowUserInput {
+  userId?: string
+  screenName?: string
+}
+
+export interface RuntimeXUnfollowResult {
+  ok: true
+  userId: string
+  screenName: string
+  name: string
+  alreadyUnfollowed: boolean
+}
+
 export interface RuntimeXPreviewSourceResult {
   descriptor: {
     kind: "following" | "for_you" | "bookmarks" | "list" | "user"

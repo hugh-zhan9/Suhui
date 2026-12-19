@@ -1358,4 +1358,59 @@ describe("X GraphQL response parser", () => {
       ],
     )
   })
+
+  it("extracts optional following relationship state from UserByScreenName responses", () => {
+    const relayProfile = extractUserProfileFromResponse({
+      data: {
+        user_result_by_screen_name: {
+          result: {
+            __typename: "User",
+            rest_id: "44196397",
+            core: { screen_name: "karpathy", name: "Andrej Karpathy" },
+            relationship_perspectives: { following: true },
+          },
+        },
+      },
+    })
+    expect(relayProfile).toMatchObject({
+      id: "44196397",
+      handle: "karpathy",
+      name: "Andrej Karpathy",
+      following: true,
+    })
+
+    const legacyProfile = extractUserProfileFromResponse({
+      data: {
+        user: {
+          result: {
+            __typename: "User",
+            rest_id: "999",
+            legacy: {
+              screen_name: "not_followed",
+              name: "Not Followed",
+              following: false,
+            },
+          },
+        },
+      },
+    })
+    expect(legacyProfile).toMatchObject({
+      id: "999",
+      handle: "not_followed",
+      following: false,
+    })
+
+    const unknownFollowing = extractUserProfileFromResponse({
+      data: {
+        user: {
+          result: {
+            __typename: "User",
+            rest_id: "1000",
+            legacy: { screen_name: "plain_user", name: "Plain User" },
+          },
+        },
+      },
+    })
+    expect(unknownFollowing?.following).toBeUndefined()
+  })
 })

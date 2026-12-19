@@ -20,10 +20,17 @@ import {
   createXApplicationService,
   extractTweetIdFromEntry,
   X_DEFAULT_FEED_VIEW,
+  X_MIN_UNFOLLOW_INTERVAL_MS,
   X_REPLIES_CACHE_TTL_MS,
 } from "./service"
 import { createXSessionStore } from "./session"
-import { XClientError, XPollThrottledError } from "./types"
+import {
+  XAuthExpiredError,
+  XClientError,
+  XNotConnectedError,
+  XPollThrottledError,
+  XVerificationRequiredError,
+} from "./types"
 import {
   X_BOOKMARKS_URL,
   X_FOLLOWING_URL,
@@ -666,6 +673,165 @@ describe("XApplicationService", () => {
       // Rejects missing entry or non-X entry cleanly.
       await expect(service.fetchEntryReplies("missing-entry")).rejects.toThrow(/Entry not found/)
       await expect(service.fetchEntryReplies("entry-rss-1")).rejects.toThrow(XClientError)
+    })
+  })
+
+  describe("manual single-user unfollowUser", () => {
+    it("resolves screenName profile first, skips write POST when already unfollowed, and preserves local SQLite entries", async () => {
+      await EntryService.upsertMany([
+        {
+          id: "entry-keep-1",
+          feedId: "feed-x-following",
+          title: "Saved tweet to keep",
+          url: "https://x.com/karpathy/status/1800000101",
+          content: "<p>Important note</p>",
+          description: "Important note",
+          guid: "x:tweet:1800000101",
+          author: "Andrej Karpathy",
+          authorUrl: "https://x.com/karpathy",
+          authorAvatar: null,
+          publishedAt: nowMs - 10_000,
+          insertedAt: nowMs - 10_000,
+          media: null,
+          categories: null,
+          attachments: null,
+          extra: null,
+          language: "en",
+          inboxHandle: null,
+          readabilityContent: null,
+          readabilityUpdatedAt: null,
+          sources: null,
+          settings: null,
+          read: false,
+        },
+      ])
+
+      const calls: Array<{ url: string; method?: string; body?: string }> = []
+      const fetchMock = vi.fn<XFetch>(async (url, init) => {
+        calls.push({
+          url,
+          method: init.method,
+          body: typeof init.body === "string" ? init.body : undefined,
+        })
+        if (url.includes("/UserByScreenName")) {
+          if (url.includes("already_off")) {
+            return jsonResponse({
+              data: {
+                user: {
+                  result: {
+                    __typename: "User",
+                    rest_id: "9001",
+                    core: { screen_name: "already_off", name: "Already Off" },
+                    relationship_perspectives: { following: false },
+                  },
+                },
+              },
+            })
+          }
+          return jsonResponse({
+            data: {
+              user: {
+                result: {
+                  __typename: "User",
+                  rest_id: "44196397",
+                  core: { screen_name: "karpathy", name: "Andrej Karpathy" },
+                  relationship_perspectives: { following: true },
+                },
+              },
+            },
+          })
+        }
+        if (url.endsWith("/i/api/1.1/friendships/destroy.json")) {
+          return jsonResponse({
+            id_str: "44196397",
+            screen_name: "karpathy",
+            name: "Andrej Karpathy",
+            following: false,
+          })
+        }
+        return new Response("Not Found", { status: 404 })
+      })
+
+      const { service } = setupService(fetchMock)
+      await service.saveSession({ authToken: "tok", ct0: "ct0", verify: false })
+
+      // 1. User currently followed -> resolves profile then POSTs friendships/destroy.json with user_id
+      const result = await service.unfollowUser({ screenName: "@Karpathy" })
+      expect(result).toEqual({
+        ok: true,
+        userId: "44196397",
+        screenName: "karpathy",
+        name: "Andrej Karpathy",
+        alreadyUnfollowed: false,
+      })
+      expect(calls.map((c) => c.method)).toEqual(["GET", "POST"])
+      expect(calls[1]!.body).toBe("user_id=44196397")
+
+      // Local SQLite entries MUST remain untouched.
+      const kept = await EntryService.getEntryMany(["entry-keep-1"])
+      expect(kept).toHaveLength(1)
+      expect(kept[0]!.id).toBe("entry-keep-1")
+
+      // 2. Rapid second call within 3000ms cooldown -> throttled with zero extra network calls
+      nowMs += X_MIN_UNFOLLOW_INTERVAL_MS - 500
+      const throttled = await service
+        .unfollowUser({ screenName: "already_off" })
+        .catch((err) => err)
+      expect(throttled).toBeInstanceOf(XPollThrottledError)
+      expect(throttled.message).toContain("操作过于频繁，请稍后再试")
+      expect(calls).toHaveLength(2)
+
+      // 3. After cooldown passes, profile.following === false returns alreadyUnfollowed: true with NO POST
+      nowMs += 500
+      const already = await service.unfollowUser({ screenName: "already_off" })
+      expect(already).toEqual({
+        ok: true,
+        userId: "9001",
+        screenName: "already_off",
+        name: "Already Off",
+        alreadyUnfollowed: true,
+      })
+      expect(calls).toHaveLength(3)
+      expect(calls[2]!.method).toBe("GET")
+    })
+
+    it("rejects disconnected sessions, invalid inputs, and updates session status on auth/challenge errors", async () => {
+      const fetchMock = vi.fn<XFetch>()
+      const { service, sessionStore } = setupService(fetchMock)
+
+      // Disconnected
+      await expect(service.unfollowUser({ screenName: "karpathy" })).rejects.toThrow(
+        XNotConnectedError,
+      )
+      expect(fetchMock).not.toHaveBeenCalled()
+
+      // Invalid / empty / batch
+      await service.saveSession({ authToken: "secret_tok", ct0: "secret_ct0", verify: false })
+      await expect(service.unfollowUser({})).rejects.toThrow(XClientError)
+      await expect(service.unfollowUser({ screenName: "not valid!" })).rejects.toThrow(XClientError)
+      await expect(service.unfollowUser(["a", "b"] as any)).rejects.toThrow(XClientError)
+      expect(fetchMock).not.toHaveBeenCalled()
+
+      // 401 -> marks session expired
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse({ errors: [{ code: 32, message: "Bad auth" }] }, { status: 401 }),
+      )
+      await expect(service.unfollowUser({ userId: "44196397" })).rejects.toThrow(XAuthExpiredError)
+      expect(sessionStore.getStatus().status).toBe("expired")
+
+      // Challenge -> marks session verification_required
+      nowMs += X_MIN_UNFOLLOW_INTERVAL_MS
+      await service.saveSession({ authToken: "secret_tok", ct0: "secret_ct0", verify: false })
+      fetchMock.mockResolvedValueOnce(
+        new Response("<html><body>challenge_required</body></html>", {
+          status: 403,
+          headers: { "content-type": "text/html" },
+        }),
+      )
+      await expect(service.unfollowUser({ userId: "44196397" })).rejects.toThrow(
+        XVerificationRequiredError,
+      )
+      expect(sessionStore.getStatus().status).toBe("verification_required")
     })
   })
 })

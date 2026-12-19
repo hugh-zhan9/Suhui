@@ -16,6 +16,8 @@ import type {
   XSessionCredentials,
   XTimelinePage,
   XTweetDetailResult,
+  XUnfollowResult,
+  XUnfollowUserInput,
   XUserProfile,
 } from "./types"
 import {
@@ -1053,6 +1055,35 @@ export class XClient {
     }
   }
 
+  /**
+   * Narrowly scoped manual-only POST helper strictly limited to X's REST v1.1
+   * `friendships/destroy.json` endpoint for single-account confirmed unfollow.
+   * GraphQL timeline/query operations remain strictly read-only GET.
+   */
+  private async executeManualUnfollowPost(
+    headers: Headers,
+    body: URLSearchParams,
+    options?: XRequestOptions,
+  ): Promise<Response> {
+    const url = `${this.webOrigin}/i/api/1.1/friendships/destroy.json`
+    const fetchImpl = this.customFetch ?? getDefaultRuntimeFetch()
+    const timeoutMs = options?.timeoutMs ?? this.requestTimeoutMs
+    const { signal, cleanup } = combineAbortSignals(timeoutMs, options?.signal)
+
+    try {
+      return await fetchImpl(url, {
+        method: "POST",
+        headers,
+        body: body.toString(),
+        redirect: "manual",
+        credentials: "omit",
+        signal,
+      })
+    } finally {
+      cleanup()
+    }
+  }
+
   private buildAuthenticatedHeaders(credentials: XSessionCredentials): Headers {
     return new Headers({
       Authorization: `Bearer ${this.bearerToken}`,
@@ -1832,6 +1863,130 @@ export class XClient {
       fieldToggles: { ...DEFAULT_X_FIELD_TOGGLES },
     })
     return parseTweetDetailResponse(payload, { focalTweetId: tweetId, fetchedAt: this.now() })
+  }
+
+  /**
+   * Manual-only, single-target write action to unfollow one X user via REST v1.1
+   * `POST /i/api/1.1/friendships/destroy.json`.
+   * Never invoked by background sync/pollers; GraphQL queries remain strictly read-only.
+   */
+  async unfollowUser(
+    target: XUnfollowUserInput,
+    options: XRequestOptions = {},
+  ): Promise<XUnfollowResult> {
+    if (!target || typeof target !== "object" || Array.isArray(target)) {
+      throw new XClientError("X_INVALID_SOURCE", "请指定单个要取消关注的 X 用户")
+    }
+    if (
+      (target.userId !== undefined && typeof target.userId !== "string") ||
+      (target.screenName !== undefined && typeof target.screenName !== "string")
+    ) {
+      throw new XClientError("X_INVALID_SOURCE", "请指定单个要取消关注的 X 用户")
+    }
+
+    const rawUserId = target.userId?.trim() ?? ""
+    const rawScreenName = target.screenName?.trim() ?? ""
+
+    if (rawUserId && !/^\d{1,32}$/.test(rawUserId)) {
+      throw new XClientError("X_INVALID_SOURCE", `无效的 X 用户 ID：${rawUserId}`)
+    }
+    const normalizedScreenName = rawScreenName ? normalizeXHandle(rawScreenName) : null
+    if (rawScreenName && !normalizedScreenName) {
+      throw new XClientError("X_INVALID_SOURCE", `无效的 X 用户名：${rawScreenName}`)
+    }
+    if (!rawUserId && !normalizedScreenName) {
+      throw new XClientError("X_INVALID_SOURCE", "请提供有效的 X 用户名或用户 ID")
+    }
+
+    const credentials = this.assertSessionReady()
+    const headers = this.buildAuthenticatedHeaders(credentials)
+    headers.set("Origin", this.webOrigin)
+    headers.set("Content-Type", "application/x-www-form-urlencoded")
+
+    const body = new URLSearchParams()
+    if (rawUserId) {
+      body.set("user_id", rawUserId)
+    } else if (normalizedScreenName) {
+      body.set("screen_name", normalizedScreenName)
+    }
+
+    const response = await this.executeManualUnfollowPost(headers, body, options)
+    const bodyText = await response.text()
+
+    let parsedBody: unknown = null
+    if (bodyText.trim()) {
+      try {
+        parsedBody = JSON.parse(bodyText) as unknown
+      } catch {
+        parsedBody = null
+      }
+    }
+
+    if (!response.ok) {
+      this.classifyAndPauseOnErrorResponse(
+        response,
+        bodyText,
+        parsedBody,
+        credentials,
+        "friendships/destroy",
+      )
+    }
+
+    if (parsedBody === null || typeof parsedBody !== "object" || Array.isArray(parsedBody)) {
+      if (this.isNonJsonChallengeOrLogin(response, bodyText)) {
+        this.classifyAndPauseOnErrorResponse(
+          response,
+          bodyText,
+          null,
+          credentials,
+          "friendships/destroy",
+        )
+      }
+      const contentType = response.headers.get("content-type")?.toLowerCase() ?? ""
+      if (contentType.includes("text/html") || /^\s*<(?:!doctype|html)\b/i.test(bodyText)) {
+        const msg = "X 账号触发安全验证或风控拦截，已暂停自动刷新，请前往 X 官网完成验证后重新登录"
+        this.sessionStore.markStatus("verification_required", {
+          lastError: msg,
+          secretsToRedact: credentials,
+        })
+        throw new XVerificationRequiredError(msg, { statusCode: response.status })
+      }
+      throw new XClientError("X_PARSE_ERROR", "X 返回了非 JSON 响应")
+    }
+
+    const userObj = parsedBody as Record<string, unknown>
+    const errors = extractGraphQLErrors(parsedBody)
+    if (errors.length > 0 && !userObj.id_str && !userObj.screen_name) {
+      this.classifyAndPauseOnErrorResponse(
+        response,
+        bodyText,
+        parsedBody,
+        credentials,
+        "friendships/destroy",
+      )
+    }
+
+    const userId =
+      (typeof userObj.id_str === "string" && userObj.id_str.trim()) ||
+      (typeof userObj.id === "number" && Number.isFinite(userObj.id) ? String(userObj.id) : "") ||
+      rawUserId
+    const screenName =
+      (typeof userObj.screen_name === "string" && userObj.screen_name.trim()) ||
+      normalizedScreenName ||
+      ""
+    const name = (typeof userObj.name === "string" && userObj.name.trim()) || screenName
+
+    if (!userId && !screenName) {
+      throw new XClientError("X_PARSE_ERROR", "X 取消关注响应缺少用户信息")
+    }
+
+    return {
+      ok: true,
+      userId,
+      screenName,
+      name,
+      alreadyUnfollowed: false,
+    }
   }
 
   async fetchSource(

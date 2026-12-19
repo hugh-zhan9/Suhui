@@ -21,15 +21,19 @@ import type {
   XSourceDescriptor,
   XThreadEntry,
   XTimelineCursors,
+  XUnfollowResult,
+  XUnfollowUserInput,
   XUserProfile,
 } from "./types"
 import {
   XAuthExpiredError,
   XClientError,
+  XNotConnectedError,
+  XPollThrottledError,
   XRateLimitedError,
   XVerificationRequiredError,
 } from "./types"
-import { buildXSourceTitle, parseXSourceUrl, parseXTweetUrl } from "./url"
+import { buildXSourceTitle, normalizeXHandle, parseXSourceUrl, parseXTweetUrl } from "./url"
 
 /**
  * Matches `FeedViewType.SocialMedia` (`1`) without importing `@follow-app/client-sdk`
@@ -39,6 +43,9 @@ export const X_DEFAULT_FEED_VIEW = 1 as const
 
 /** Cached on-demand replies remain fresh for 5 minutes unless force-refreshed. */
 export const X_REPLIES_CACHE_TTL_MS = 5 * 60 * 1000
+
+/** Minimum cooldown between manual single-account unfollow actions. */
+export const X_MIN_UNFOLLOW_INTERVAL_MS = 3_000
 
 const X_TWEET_GUID_PATTERN = /^x:tweet:(\d{1,32})$/i
 
@@ -120,6 +127,7 @@ export type XApplicationServiceDeps = {
   sessionStore?: XSessionStore
   now?: () => number
   repliesCacheTtlMs?: number
+  minUnfollowIntervalMs?: number
   entryService?: Pick<typeof EntryService, "getEntryMany">
   replyService?: Pick<
     typeof XReplyService,
@@ -295,6 +303,9 @@ export class XApplicationService {
   private readonly client: XClient
   private readonly now: () => number
   private readonly repliesCacheTtlMs: number
+  private readonly minUnfollowIntervalMs: number
+  private lastUnfollowAt: number | null = null
+  private unfollowInFlight = false
   private readonly entryService: Pick<typeof EntryService, "getEntryMany">
   private readonly replyService: Pick<
     typeof XReplyService,
@@ -311,6 +322,10 @@ export class XApplicationService {
         ? createXClient({ sessionStore: this.sessionStore, now: this.now })
         : xClient)
     this.repliesCacheTtlMs = deps.repliesCacheTtlMs ?? X_REPLIES_CACHE_TTL_MS
+    this.minUnfollowIntervalMs = Math.max(
+      0,
+      deps.minUnfollowIntervalMs ?? X_MIN_UNFOLLOW_INTERVAL_MS,
+    )
     this.entryService = deps.entryService ?? EntryService
     this.replyService = deps.replyService ?? XReplyService
     this.runTrackedOperation =
@@ -549,6 +564,164 @@ export class XApplicationService {
       return this.replyService.getByEntryId(normalizedEntryId, { orderBy: options.orderBy })
     }
     return saved
+  }
+
+  /**
+   * Manual-only, confirmed single-account unfollow action.
+   * Enforces single-target validation, per-service cooldown throttling, and leaves
+   * all locally stored entries/notes intact. Never called from background sync.
+   */
+  async unfollowUser(input: XUnfollowUserInput): Promise<XUnfollowResult> {
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      throw new XClientError("X_INVALID_SOURCE", "请指定单个要取消关注的 X 用户")
+    }
+    if (
+      (input.userId !== undefined && typeof input.userId !== "string") ||
+      (input.screenName !== undefined && typeof input.screenName !== "string")
+    ) {
+      throw new XClientError("X_INVALID_SOURCE", "请指定单个要取消关注的 X 用户")
+    }
+
+    const rawUserId = input.userId?.trim() ?? ""
+    const rawScreenName = input.screenName?.trim() ?? ""
+
+    if (rawUserId && !/^\d{1,32}$/.test(rawUserId)) {
+      throw new XClientError("X_INVALID_SOURCE", `无效的 X 用户 ID：${rawUserId}`)
+    }
+    const normalizedHandle = rawScreenName ? normalizeXHandle(rawScreenName) : null
+    if (rawScreenName && !normalizedHandle) {
+      throw new XClientError("X_INVALID_SOURCE", `无效的 X 用户名：${rawScreenName}`)
+    }
+    if (!rawUserId && !normalizedHandle) {
+      throw new XClientError("X_INVALID_SOURCE", "请提供有效的 X 用户名或用户 ID")
+    }
+
+    const status = this.sessionStore.getStatus()
+    if (status.status === "disconnected") {
+      throw new XNotConnectedError()
+    }
+    if (status.status === "expired") {
+      throw new XAuthExpiredError(status.lastError || "X 登录态已失效，请重新登录")
+    }
+    if (status.status === "verification_required") {
+      throw new XVerificationRequiredError(
+        status.lastError || "X 账号需要人工安全验证，已暂停自动刷新，请重新登录或在 X 官网完成验证",
+      )
+    }
+
+    const nowMs = this.now()
+    if (
+      status.status === "rate_limited" &&
+      status.rateLimitResetAt &&
+      nowMs < status.rateLimitResetAt
+    ) {
+      const remainingMs = Math.max(1000, status.rateLimitResetAt - nowMs)
+      throw new XRateLimitedError(
+        status.lastError || `X 接口限流冷却中，请在 ${Math.ceil(remainingMs / 1000)} 秒后重试`,
+        {
+          statusCode: 429,
+          retryAfterMs: remainingMs,
+          resetAt: status.rateLimitResetAt,
+        },
+      )
+    }
+
+    const session = this.sessionStore.getSession()
+    if (!session) {
+      throw new XNotConnectedError()
+    }
+
+    if (this.unfollowInFlight) {
+      const nextAllowedAt = nowMs + this.minUnfollowIntervalMs
+      throw new XPollThrottledError(
+        "操作过于频繁，请稍后再试",
+        nextAllowedAt,
+        this.minUnfollowIntervalMs,
+      )
+    }
+    if (this.lastUnfollowAt !== null && this.minUnfollowIntervalMs > 0) {
+      const nextAllowedAt = this.lastUnfollowAt + this.minUnfollowIntervalMs
+      if (nowMs < nextAllowedAt) {
+        throw new XPollThrottledError(
+          "操作过于频繁，请稍后再试",
+          nextAllowedAt,
+          nextAllowedAt - nowMs,
+        )
+      }
+    }
+
+    this.unfollowInFlight = true
+    this.lastUnfollowAt = nowMs
+
+    const markHealthyIfNeeded = () => {
+      const current = this.sessionStore.getStatus()
+      if (
+        current.status !== "connected" ||
+        current.lastError !== null ||
+        current.rateLimitResetAt !== null
+      ) {
+        this.sessionStore.markStatus("connected")
+      }
+    }
+
+    try {
+      let targetUserId = rawUserId
+      let targetScreenName = normalizedHandle ?? ""
+      let resolvedProfile: XUserProfile | null = null
+
+      if (!targetUserId && targetScreenName) {
+        resolvedProfile = await this.client.fetchUserByScreenName(targetScreenName)
+        if (resolvedProfile.following === false) {
+          markHealthyIfNeeded()
+          return {
+            ok: true,
+            userId: resolvedProfile.id,
+            screenName: resolvedProfile.handle,
+            name: resolvedProfile.name,
+            alreadyUnfollowed: true,
+          }
+        }
+        targetUserId = /^\d{1,32}$/.test(resolvedProfile.id) ? resolvedProfile.id : ""
+        targetScreenName = normalizeXHandle(resolvedProfile.handle) ?? targetScreenName
+      }
+
+      const result = await this.client.unfollowUser({
+        ...(targetUserId ? { userId: targetUserId } : {}),
+        ...(targetScreenName ? { screenName: targetScreenName } : {}),
+      })
+      markHealthyIfNeeded()
+      return {
+        ok: true,
+        userId: result.userId || targetUserId,
+        screenName: result.screenName || targetScreenName,
+        name: result.name || resolvedProfile?.name || result.screenName || targetScreenName,
+        alreadyUnfollowed: result.alreadyUnfollowed,
+      }
+    } catch (error) {
+      if (
+        error instanceof XAuthExpiredError ||
+        error instanceof XVerificationRequiredError ||
+        error instanceof XRateLimitedError
+      ) {
+        const current = this.sessionStore.getStatus()
+        if (current.status === "connected") {
+          const nextStatus =
+            error instanceof XAuthExpiredError
+              ? "expired"
+              : error instanceof XVerificationRequiredError
+                ? "verification_required"
+                : "rate_limited"
+          this.sessionStore.markStatus(nextStatus, {
+            lastError: error.message,
+            rateLimitResetAt: error.resetAt ?? null,
+            secretsToRedact: { authToken: session.authToken, ct0: session.ct0 },
+          })
+        }
+      }
+      throw error
+    } finally {
+      this.unfollowInFlight = false
+    }
   }
 }
 

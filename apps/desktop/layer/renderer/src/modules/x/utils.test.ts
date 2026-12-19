@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest"
 import {
   buildXProfileUrl,
   buildXReplyPermalink,
+  extractXAuthorHandle,
   formatCompactCount,
   formatXRateLimitReset,
   getXConnectionState,
@@ -113,5 +114,62 @@ describe("modules/x/utils", () => {
     expect(isXAccountWarningState({ ...base, state: "rate_limited", status: "rate_limited" })).toBe(
       false,
     )
+  })
+
+  it("extracts X author handles from tweet URL, authorUrl, or author text while rejecting reserved paths", () => {
+    expect(
+      extractXAuthorHandle({
+        url: "https://x.com/karpathy/status/1800000001?s=20",
+        authorUrl: "https://x.com/other",
+        author: "Other (@other)",
+      }),
+    ).toBe("karpathy")
+
+    expect(
+      extractXAuthorHandle({
+        url: "https://twitter.com/OpenAI/status/1800000002",
+      }),
+    ).toBe("OpenAI")
+
+    expect(
+      extractXAuthorHandle({
+        url: "https://x.com/i/web/status/1800000003",
+        authorUrl: "https://mobile.x.com/sama/",
+      }),
+    ).toBe("sama")
+
+    expect(
+      extractXAuthorHandle({
+        url: "https://x.com/i/status/1800000004",
+        authorUrl: "https://x.com/home",
+        author: "Andrej Karpathy (@karpathy)",
+      }),
+    ).toBe("karpathy")
+
+    expect(extractXAuthorHandle({ author: "@paulg" })).toBe("paulg")
+    expect(extractXAuthorHandle({ author: "  @sama  " })).toBe("sama")
+
+    // Rejects reserved X paths, emails, non-X hosts, and plain display names.
+    for (const reserved of [
+      "i",
+      "home",
+      "explore",
+      "search",
+      "notifications",
+      "messages",
+      "settings",
+      "compose",
+      "intent",
+    ]) {
+      expect(extractXAuthorHandle({ authorUrl: `https://x.com/${reserved}` })).toBeNull()
+      expect(extractXAuthorHandle({ author: `@${reserved}` })).toBeNull()
+      expect(
+        extractXAuthorHandle({ url: `https://x.com/${reserved}/status/1800000005` }),
+      ).toBeNull()
+    }
+
+    expect(extractXAuthorHandle({ author: "alice@example.com" })).toBeNull()
+    expect(extractXAuthorHandle({ author: "Just Display Name" })).toBeNull()
+    expect(extractXAuthorHandle({ url: "https://example.com/karpathy/status/123" })).toBeNull()
   })
 })

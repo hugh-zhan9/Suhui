@@ -283,6 +283,7 @@ type RemoteServerDependencies = {
   listXLists: typeof xApplicationService.listUserLists
   getXCachedReplies: typeof xApplicationService.getCachedReplies
   fetchXEntryReplies: typeof xApplicationService.fetchEntryReplies
+  unfollowXUser: typeof xApplicationService.unfollowUser
   getRemoteIndexHtml: () => Promise<string | null>
   getRemoteAsset: (
     pathname: string,
@@ -2619,7 +2620,7 @@ ${renderQrSvg(pairUri)}
     }
 
     // -------------------------------------------------------------------------
-    // X Reader API (strictly read-only + session management; guarded above)
+    // X Reader API (read-only queries, session management & manual single-user unfollow; guarded above)
     // -------------------------------------------------------------------------
 
     if (url.pathname.startsWith("/api/x/")) {
@@ -2628,6 +2629,50 @@ ${renderQrSvg(pairUri)}
         if (method === "GET" && url.pathname === "/api/x/status") {
           response.setHeader("Cache-Control", "no-store")
           json(response, 200, { data: await deps.getXStatus() })
+          return
+        }
+
+        if (method === "POST" && url.pathname === "/api/x/unfollow") {
+          const payload = await readJsonBody<unknown>(request)
+          if (!isPlainObject(payload)) {
+            json(response, 400, {
+              error: {
+                code: "INVALID_X_UNFOLLOW_PAYLOAD",
+                message: "Unfollow payload must be a JSON object",
+              },
+            })
+            return
+          }
+          if (
+            (payload.userId !== undefined && typeof payload.userId !== "string") ||
+            (payload.screenName !== undefined && typeof payload.screenName !== "string")
+          ) {
+            json(response, 400, {
+              error: {
+                code: "INVALID_X_UNFOLLOW_PAYLOAD",
+                message: "userId and screenName must be strings",
+              },
+            })
+            return
+          }
+          const userId = typeof payload.userId === "string" ? payload.userId.trim() : undefined
+          const screenName =
+            typeof payload.screenName === "string" ? payload.screenName.trim() : undefined
+          if (!userId && !screenName) {
+            json(response, 400, {
+              error: {
+                code: "INVALID_X_UNFOLLOW_PAYLOAD",
+                message: "userId or screenName is required",
+              },
+            })
+            return
+          }
+          response.setHeader("Cache-Control", "no-store")
+          const data = await deps.unfollowXUser({
+            ...(userId ? { userId } : {}),
+            ...(screenName ? { screenName } : {}),
+          })
+          json(response, 200, { data })
           return
         }
 
@@ -2993,6 +3038,7 @@ class RemoteServerManagerStatic {
         xApplicationService.getCachedReplies(entryId, options),
       fetchXEntryReplies: (entryId, options) =>
         xApplicationService.fetchEntryReplies(entryId, options),
+      unfollowXUser: (input) => xApplicationService.unfollowUser(input),
       getRemoteIndexHtml: () => getRemoteClientHtml(),
       getRemoteAsset: (pathname) => getRemoteClientAsset(pathname),
     }
@@ -3155,6 +3201,7 @@ class RemoteServerManagerStatic {
       ...(options?.listXLists ? { listXLists: options.listXLists } : {}),
       ...(options?.getXCachedReplies ? { getXCachedReplies: options.getXCachedReplies } : {}),
       ...(options?.fetchXEntryReplies ? { fetchXEntryReplies: options.fetchXEntryReplies } : {}),
+      ...(options?.unfollowXUser ? { unfollowXUser: options.unfollowXUser } : {}),
       ...(options?.getRemoteIndexHtml ? { getRemoteIndexHtml: options.getRemoteIndexHtml } : {}),
       ...(options?.getRemoteAsset ? { getRemoteAsset: options.getRemoteAsset } : {}),
     }

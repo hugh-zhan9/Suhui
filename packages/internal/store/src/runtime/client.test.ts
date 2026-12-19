@@ -258,6 +258,15 @@ describe("runtimeClient", () => {
         return { status: "authenticated", account: { connected: true, state: "connected" } }
       }
       if (channel === "x.fetchEntryReplies") return [{ id: "r1" }]
+      if (channel === "x.unfollowUser") {
+        return {
+          ok: true,
+          userId: "44196397",
+          screenName: "karpathy",
+          name: "Andrej Karpathy",
+          alreadyUnfollowed: false,
+        }
+      }
       return
     })
     setIpc(invoke)
@@ -271,6 +280,13 @@ describe("runtimeClient", () => {
     await runtimeClient.x.getAccountStatus()
     await runtimeClient.x.openLoginWindow({ clearExistingCookies: true })
     await runtimeClient.x.fetchEntryReplies("e1", { forceRefresh: true })
+    await expect(runtimeClient.x.unfollowUser({ screenName: "karpathy" })).resolves.toEqual({
+      ok: true,
+      userId: "44196397",
+      screenName: "karpathy",
+      name: "Andrej Karpathy",
+      alreadyUnfollowed: false,
+    })
 
     expect(invoke).toHaveBeenCalledWith("vocab.listDictionaryPacks")
     expect(invoke).toHaveBeenCalledWith("vocab.lookupWord", "running", "en")
@@ -279,6 +295,7 @@ describe("runtimeClient", () => {
     expect(invoke).toHaveBeenCalledWith("x.getAccountStatus")
     expect(invoke).toHaveBeenCalledWith("x.openLoginWindow", { clearExistingCookies: true })
     expect(invoke).toHaveBeenCalledWith("x.fetchEntryReplies", "e1", { forceRefresh: true })
+    expect(invoke).toHaveBeenCalledWith("x.unfollowUser", { screenName: "karpathy" })
   })
 
   it("routes vocab, dictionary, and x operations through HTTP in remote mode", async () => {
@@ -316,6 +333,17 @@ describe("runtimeClient", () => {
       if (url === "/api/x/entries/e-1/replies" && init?.method === "POST") {
         return jsonResponse({ data: [{ id: "r1" }] })
       }
+      if (url === "/api/x/unfollow" && init?.method === "POST") {
+        return jsonResponse({
+          data: {
+            ok: true,
+            userId: "44196397",
+            screenName: "karpathy",
+            name: "Andrej Karpathy",
+            alreadyUnfollowed: false,
+          },
+        })
+      }
       if (url === "/api/x/session" && init?.method === "DELETE") {
         return jsonResponse({ ok: true })
       }
@@ -349,6 +377,13 @@ describe("runtimeClient", () => {
     await expect(runtimeClient.x.openLoginWindow()).rejects.toThrow("only available on Desktop")
     await runtimeClient.x.getAccountStatus()
     await runtimeClient.x.fetchEntryReplies("e-1", { forceRefresh: true })
+    await expect(runtimeClient.x.unfollowUser({ screenName: "karpathy" })).resolves.toEqual({
+      ok: true,
+      userId: "44196397",
+      screenName: "karpathy",
+      name: "Andrej Karpathy",
+      alreadyUnfollowed: false,
+    })
     await expect(runtimeClient.x.clearSession()).resolves.toMatchObject({
       connected: false,
       state: "disconnected",
@@ -363,6 +398,13 @@ describe("runtimeClient", () => {
       expect.objectContaining({
         method: "POST",
         body: JSON.stringify({ force: true, forceRefresh: true }),
+      }),
+    )
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/x/unfollow",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ screenName: "karpathy" }),
       }),
     )
   })

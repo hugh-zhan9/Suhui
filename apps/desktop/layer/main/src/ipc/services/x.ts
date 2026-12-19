@@ -13,7 +13,7 @@ import type {
 } from "~/application/x/service"
 import { xApplicationService } from "~/application/x/service"
 import { xSessionStore } from "~/application/x/session"
-import type { XListSummary } from "~/application/x/types"
+import type { XListSummary, XUnfollowResult, XUnfollowUserInput } from "~/application/x/types"
 import { DBManager } from "~/manager/db"
 import { openXLoginWindow } from "~/window/x-login"
 
@@ -111,5 +111,10 @@ export class XIpcService extends IpcService {
   ): Promise<SharedXReplyItem[]> {
     await DBManager.waitUntilUsable()
     return xApplicationService.fetchEntryReplies(entryId, options)
+  }
+
+  @IpcMethod()
+  unfollowUser(_context: IpcContext, input: XUnfollowUserInput): Promise<XUnfollowResult> {
+    return xApplicationService.unfollowUser(input)
   }
 }

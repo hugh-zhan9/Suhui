@@ -896,4 +896,151 @@ describe("X read-only GraphQL client", () => {
     })
     expect(fetchFeedSpy).toHaveBeenCalledTimes(2)
   })
+
+  describe("manual single-user unfollowUser", () => {
+    it("posts to REST v1.1 friendships/destroy.json with proper auth headers and prefers user_id", async () => {
+      const calls: Array<{ url: string; method?: string; headers: Headers; body: string }> = []
+      const fetchMock = vi.fn<XFetch>(async (url, init) => {
+        calls.push({
+          url,
+          method: init.method,
+          headers: new Headers(init.headers),
+          body: typeof init.body === "string" ? init.body : "",
+        })
+        return jsonResponse({
+          id_str: "44196397",
+          screen_name: "karpathy",
+          name: "Andrej Karpathy",
+          following: false,
+        })
+      })
+
+      const { client } = setupConnectedClient(fetchMock)
+
+      const byId = await client.unfollowUser({ userId: "44196397", screenName: "@karpathy" })
+      expect(byId).toEqual({
+        ok: true,
+        userId: "44196397",
+        screenName: "karpathy",
+        name: "Andrej Karpathy",
+        alreadyUnfollowed: false,
+      })
+
+      const byHandle = await client.unfollowUser({ screenName: "@Karpathy" })
+      expect(byHandle.screenName).toBe("karpathy")
+
+      expect(calls).toHaveLength(2)
+      expect(calls[0]!.url).toBe("https://x.com/i/api/1.1/friendships/destroy.json")
+      expect(calls[0]!.method).toBe("POST")
+      expect(calls[0]!.headers.get("content-type")).toBe("application/x-www-form-urlencoded")
+      expect(calls[0]!.headers.get("origin")).toBe("https://x.com")
+      expect(calls[0]!.headers.get("referer")).toBe("https://x.com/")
+      expect(calls[0]!.headers.get("x-csrf-token")).toBe("secret_ct0_token_value")
+      expect(calls[0]!.headers.get("x-twitter-auth-type")).toBe("OAuth2Session")
+      expect(calls[0]!.headers.get("x-twitter-active-user")).toBe("yes")
+      expect(calls[0]!.headers.get("cookie")).toBe(
+        "auth_token=secret_auth_token_value; ct0=secret_ct0_token_value",
+      )
+      expect(calls[0]!.body).toBe("user_id=44196397")
+      expect(calls[1]!.body).toBe("screen_name=karpathy")
+
+      // GraphQL mutations MUST remain strictly rejected.
+      expect(ALLOWED_READ_ONLY_OPERATIONS).not.toContain("UnfollowUser")
+      await expect(client.requestGraphQL("UnfollowUser", {})).rejects.toThrow(
+        XReadOnlyViolationError,
+      )
+    })
+
+    it("rejects empty, invalid, or batch-like targets with zero network calls", async () => {
+      const fetchMock = vi.fn<XFetch>()
+      const { client } = setupConnectedClient(fetchMock)
+
+      await expect(client.unfollowUser({})).rejects.toThrow(XClientError)
+      await expect(client.unfollowUser({ userId: "not-a-number" })).rejects.toThrow(XClientError)
+      await expect(client.unfollowUser({ screenName: "bad-handle!" })).rejects.toThrow(XClientError)
+      await expect(client.unfollowUser(["a", "b"] as any)).rejects.toThrow(XClientError)
+      await expect(client.unfollowUser({ screenName: ["a", "b"] as any })).rejects.toThrow(
+        XClientError,
+      )
+      expect(fetchMock).not.toHaveBeenCalled()
+    })
+
+    it("classifies challenge HTML, 401/403, 429, and 404 errors and redacts secrets", async () => {
+      const fetchMock = vi.fn<XFetch>()
+      const { client, sessionStore } = setupConnectedClient(fetchMock)
+
+      // 1. HTML challenge -> XVerificationRequiredError + verification_required status
+      fetchMock.mockResolvedValueOnce(
+        new Response("<html><title>Just a moment...</title><body>cf-challenge</body></html>", {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        }),
+      )
+      await expect(client.unfollowUser({ screenName: "karpathy" })).rejects.toThrow(
+        XVerificationRequiredError,
+      )
+      expect(sessionStore.getStatus().status).toBe("verification_required")
+
+      // 2. 401 -> XAuthExpiredError + expired status
+      sessionStore.saveSession({
+        authToken: "secret_auth_token_value",
+        ct0: "secret_ct0_token_value",
+      })
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse(
+          { errors: [{ code: 32, message: "Could not authenticate you." }] },
+          { status: 401 },
+        ),
+      )
+      await expect(client.unfollowUser({ screenName: "karpathy" })).rejects.toThrow(
+        XAuthExpiredError,
+      )
+      expect(sessionStore.getStatus().status).toBe("expired")
+
+      // 3. 429 -> XRateLimitedError + rate_limited status
+      sessionStore.saveSession({
+        authToken: "secret_auth_token_value",
+        ct0: "secret_ct0_token_value",
+      })
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse(
+          { errors: [{ code: 88, message: "Rate limit exceeded" }] },
+          {
+            status: 429,
+            headers: { "retry-after": "120" },
+          },
+        ),
+      )
+      await expect(client.unfollowUser({ screenName: "karpathy" })).rejects.toThrow(
+        XRateLimitedError,
+      )
+      expect(sessionStore.getStatus().status).toBe("rate_limited")
+
+      // 4. 404 -> XClientError with redacted secrets
+      sessionStore.saveSession({
+        authToken: "secret_auth_token_value",
+        ct0: "secret_ct0_token_value",
+      })
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse(
+          {
+            errors: [
+              {
+                code: 50,
+                message:
+                  "User not found auth_token=secret_auth_token_value ct0=secret_ct0_token_value",
+              },
+            ],
+          },
+          { status: 404 },
+        ),
+      )
+      const err = await client.unfollowUser({ screenName: "ghost" }).catch((e) => e)
+      expect(err).toBeInstanceOf(XClientError)
+      expect(err.code).toBe("X_HTTP_ERROR")
+      expect(err.statusCode).toBe(404)
+      expect(err.message).not.toContain("secret_auth_token_value")
+      expect(err.message).not.toContain("secret_ct0_token_value")
+    })
+  })
 })

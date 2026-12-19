@@ -35,6 +35,8 @@ import type {
   RuntimeXPreviewSourceResult,
   RuntimeXReplyOrderBy,
   RuntimeXSaveSessionInput,
+  RuntimeXUnfollowResult,
+  RuntimeXUnfollowUserInput,
   VocabContextWithEntry,
   VocabDueQuery,
   VocabItemWithContexts,
@@ -133,6 +135,7 @@ export type XIpc = {
     entryId: string,
     options?: RuntimeXFetchEntryRepliesOptions,
   ) => Promise<XReplyItem[]>
+  unfollowUser: (input: RuntimeXUnfollowUserInput) => Promise<RuntimeXUnfollowResult>
 }
 
 export const DICTIONARY_DOWNLOAD_PROGRESS_CHANNEL = "vocab:dictionary-download-progress"

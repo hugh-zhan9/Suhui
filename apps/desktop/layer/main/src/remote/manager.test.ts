@@ -296,6 +296,7 @@ import {
 } from "~/application/vocab/ai-explain"
 import {
   XAuthExpiredError,
+  XPollThrottledError,
   XRateLimitedError,
   XVerificationRequiredError,
 } from "~/application/x/types"
@@ -3145,6 +3146,13 @@ describe("Phase 2B remote routes", () => {
     ])
     const getXCachedReplies = vi.fn().mockResolvedValue([sampleReply])
     const fetchXEntryReplies = vi.fn().mockResolvedValue([sampleReply])
+    const unfollowXUser = vi.fn().mockResolvedValue({
+      ok: true,
+      userId: "44196397",
+      screenName: "karpathy",
+      name: "Andrej Karpathy",
+      alreadyUnfollowed: false,
+    })
     const broadcast = vi.spyOn(RemoteServerManager, "broadcast")
 
     const { baseUrl } = await RemoteServerManager.start({
@@ -3170,6 +3178,7 @@ describe("Phase 2B remote routes", () => {
       listXLists,
       getXCachedReplies,
       fetchXEntryReplies,
+      unfollowXUser,
     })
 
     // Vocab routes
@@ -3333,6 +3342,23 @@ describe("Phase 2B remote routes", () => {
     expect(fetchRepliesRes.status).toBe(200)
     expect(fetchXEntryReplies).toHaveBeenCalledWith("e-1", { forceRefresh: true })
 
+    const unfollowRes = await fetch(`${baseUrl}/api/x/unfollow`, {
+      method: "POST",
+      body: JSON.stringify({ screenName: "karpathy" }),
+    })
+    expect(unfollowRes.status).toBe(200)
+    expect(unfollowRes.headers.get("cache-control")).toBe("no-store")
+    expect(await unfollowRes.json()).toEqual({
+      data: {
+        ok: true,
+        userId: "44196397",
+        screenName: "karpathy",
+        name: "Andrej Karpathy",
+        alreadyUnfollowed: false,
+      },
+    })
+    expect(unfollowXUser).toHaveBeenCalledWith({ screenName: "karpathy" })
+
     const delSessionRes = await fetch(`${baseUrl}/api/x/session`, { method: "DELETE" })
     expect(delSessionRes.status).toBe(200)
     expect(await delSessionRes.json()).toMatchObject({ ok: true, data: { connected: false } })
@@ -3372,6 +3398,7 @@ describe("Phase 2B remote routes", () => {
     const listXLists = vi.fn()
     const getXCachedReplies = vi.fn()
     const fetchXEntryReplies = vi.fn()
+    const unfollowXUser = vi.fn()
     const downloadDictionaryPack = vi.fn().mockResolvedValue({ lang: "en", installed: true })
     const removeDictionaryPack = vi.fn().mockReturnValue(true)
 
@@ -3384,6 +3411,7 @@ describe("Phase 2B remote routes", () => {
       listXLists,
       getXCachedReplies,
       fetchXEntryReplies,
+      unfollowXUser,
       downloadDictionaryPack,
       removeDictionaryPack,
     })
@@ -3402,6 +3430,7 @@ describe("Phase 2B remote routes", () => {
       ["GET", "/api/x/lists", undefined, "REMOTE_AUTH_REQUIRED_FOR_X"],
       ["GET", "/api/x/entries/e1/replies", undefined, "REMOTE_AUTH_REQUIRED_FOR_X"],
       ["POST", "/api/x/entries/e1/replies", { force: true }, "REMOTE_AUTH_REQUIRED_FOR_X"],
+      ["POST", "/api/x/unfollow", { screenName: "karpathy" }, "REMOTE_AUTH_REQUIRED_FOR_X"],
       [
         "POST",
         "/api/dictionary/packs/en/download",
@@ -3443,6 +3472,7 @@ describe("Phase 2B remote routes", () => {
     expect(listXLists).not.toHaveBeenCalled()
     expect(getXCachedReplies).not.toHaveBeenCalled()
     expect(fetchXEntryReplies).not.toHaveBeenCalled()
+    expect(unfollowXUser).not.toHaveBeenCalled()
     expect(downloadDictionaryPack).not.toHaveBeenCalled()
     expect(removeDictionaryPack).not.toHaveBeenCalled()
 
@@ -3496,6 +3526,11 @@ describe("Phase 2B remote routes", () => {
           new XRateLimitedError("限流", { retryAfterMs: 60_000, resetAt: 1_700_000_000 }),
         ),
       fetchXEntryReplies: vi.fn().mockRejectedValue(new Error("Entry not found: missing-id")),
+      unfollowXUser: vi
+        .fn()
+        .mockRejectedValueOnce(
+          new XPollThrottledError("操作过于频繁，请稍后再试", 1_700_000_003, 3000),
+        ),
     })
 
     // Validation 400s
@@ -3516,6 +3551,18 @@ describe("Phase 2B remote routes", () => {
       (await fetch(`${baseUrl}/api/x/session`, { method: "PUT", body: JSON.stringify({}) })).status,
     ).toBe(400)
     expect((await fetch(`${baseUrl}/api/x/entries/e1/replies?orderBy=bad`)).status).toBe(400)
+    expect(
+      (await fetch(`${baseUrl}/api/x/unfollow`, { method: "POST", body: JSON.stringify({}) }))
+        .status,
+    ).toBe(400)
+    expect(
+      (
+        await fetch(`${baseUrl}/api/x/unfollow`, {
+          method: "POST",
+          body: JSON.stringify({ screenName: ["a", "b"] }),
+        })
+      ).status,
+    ).toBe(400)
 
     // AI explain errors
     const unconfigured = await fetch(`${baseUrl}/api/vocab/ai-explain`, {
@@ -3565,5 +3612,14 @@ describe("Phase 2B remote routes", () => {
     })
     expect(missingEntry.status).toBe(404)
     expect(await missingEntry.json()).toMatchObject({ error: { code: "ENTRY_NOT_FOUND" } })
+
+    const throttledUnfollow = await fetch(`${baseUrl}/api/x/unfollow`, {
+      method: "POST",
+      body: JSON.stringify({ screenName: "karpathy" }),
+    })
+    expect(throttledUnfollow.status).toBe(429)
+    expect(await throttledUnfollow.json()).toMatchObject({
+      error: { code: "X_POLL_THROTTLED", retryAfter: 1_700_000_003 },
+    })
   })
 })

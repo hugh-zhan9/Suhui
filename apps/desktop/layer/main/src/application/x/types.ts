@@ -113,6 +113,20 @@ export type XUserProfile = {
   bio?: string | null
   followersCount?: number
   followingCount?: number
+  following?: boolean
+}
+
+export type XUnfollowUserInput = {
+  userId?: string
+  screenName?: string
+}
+
+export type XUnfollowResult = {
+  ok: true
+  userId: string
+  screenName: string
+  name: string
+  alreadyUnfollowed: boolean
 }
 
 export type XLinkEntity = {

@@ -160,6 +160,7 @@ function parseUserProfile(rawResult: unknown): XUserProfile | null {
   const verification = asRecord(user.verification)
   const profileBio = asRecord(user.profile_bio)
   const relationshipCounts = asRecord(user.relationship_counts)
+  const relationshipPerspectives = asRecord(user.relationship_perspectives)
 
   const id = asString(user.rest_id) ?? asString(user.id) ?? ""
   const handle =
@@ -171,6 +172,14 @@ function parseUserProfile(rawResult: unknown): XUserProfile | null {
     asString(legacy?.profile_image_url_https) ??
     asString(user.profile_image_url_https) ??
     null
+  const following =
+    typeof relationshipPerspectives?.following === "boolean"
+      ? relationshipPerspectives.following
+      : typeof legacy?.following === "boolean"
+        ? legacy.following
+        : typeof user.following === "boolean"
+          ? user.following
+          : undefined
 
   if (!handle && !id) return null
 
@@ -185,6 +194,7 @@ function parseUserProfile(rawResult: unknown): XUserProfile | null {
       asNumber(relationshipCounts?.followers) ?? asNumber(legacy?.followers_count) ?? undefined,
     followingCount:
       asNumber(relationshipCounts?.following) ?? asNumber(legacy?.friends_count) ?? undefined,
+    ...(following !== undefined ? { following } : {}),
   }
 }
 

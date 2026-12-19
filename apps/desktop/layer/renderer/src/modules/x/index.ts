@@ -2,6 +2,7 @@ export {
   buildXProfileUrl,
   buildXReplyPermalink,
   dispatchXAccountUpdated,
+  extractXAuthorHandle,
   formatCompactCount,
   formatXRateLimitReset,
   getXConnectionState,
@@ -15,3 +16,4 @@ export {
 export { XAccountBanner, type XAccountBannerProps } from "./XAccountBanner"
 export { XRepliesSection, type XRepliesSectionProps } from "./XRepliesSection"
 export { XSettingsSection, type XSettingsSectionProps } from "./XSettingsSection"
+export { XUnfollowButton, type XUnfollowButtonProps } from "./XUnfollowButton"

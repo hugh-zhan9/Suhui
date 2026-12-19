@@ -37,6 +37,8 @@ import type {
   RuntimeXPreviewSourceResult,
   RuntimeXReplyOrderBy,
   RuntimeXSaveSessionInput,
+  RuntimeXUnfollowResult,
+  RuntimeXUnfollowUserInput,
 } from "./types"
 
 import { dbStoreMorph } from "../morph/db-store"
@@ -1508,6 +1510,17 @@ export const runtimeClient = {
         return data ?? []
       }
       return (await requireIpc().invoke("x.fetchEntryReplies", entryId, options)) as XReplyItem[]
+    },
+
+    async unfollowUser(input: RuntimeXUnfollowUserInput): Promise<RuntimeXUnfollowResult> {
+      if (getRuntimeEnv().isRemote) {
+        const { data } = await apiJsonRequest<{ data: RuntimeXUnfollowResult }>("/api/x/unfollow", {
+          method: "POST",
+          body: JSON.stringify(input),
+        })
+        return data
+      }
+      return (await requireIpc().invoke("x.unfollowUser", input)) as RuntimeXUnfollowResult
     },
   },
 
