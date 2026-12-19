@@ -3,13 +3,19 @@ import { randomUUID } from "node:crypto"
 import type { EntryHighlightSchema } from "@suhui/database/schemas/types"
 import { EntryService } from "@suhui/database/services/entry"
 import { EntryAnnotationService } from "@suhui/database/services/entry-annotation"
+import { TranslationService } from "@suhui/database/services/translation"
 import type { AnnotationLibraryQuery } from "@suhui/shared/annotations"
 
 import { DBManager } from "~/manager/db"
 
+import { createHtmlTranslationPlan } from "../translation/html"
+import { TRANSLATION_PLAN_VERSION } from "../translation/reader-session"
+import { computeTranslationSourceHash } from "../translation/source-hash"
 import { articleText, createHighlightAnchor, relocateHighlightAnchor } from "./anchor"
 
 const annotationIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+const isQuoteNotFoundError = (error: unknown) =>
+  error instanceof Error && error.message === "Highlight quote cannot be located"
 
 export class AnnotationApplicationService {
   listLibrary(input: AnnotationLibraryQuery = {}) {
@@ -128,7 +134,13 @@ export class AnnotationApplicationService {
     }
     const entry = await this.getEntry(input.entryId)
     const text = this.getSourceText(entry, input.source)
-    const anchor = createHighlightAnchor(text, input)
+    let anchor: ReturnType<typeof createHighlightAnchor>
+    try {
+      anchor = createHighlightAnchor(text, input)
+    } catch (error) {
+      if (!isQuoteNotFoundError(error)) throw error
+      anchor = await this.createTranslatedHighlightAnchor(entry, input)
+    }
     const now = Date.now()
     const highlight = {
       id: input.id ?? randomUUID(),
@@ -159,17 +171,136 @@ export class AnnotationApplicationService {
   private async relocateUnlocked(entryId: string) {
     const entry = await this.getEntry(entryId)
     const highlights = await EntryAnnotationService.getHighlights([entryId])
+    const translatedCandidates = new Map<"rss" | "readability", string[]>()
+    const getCandidates = async (source: "rss" | "readability") => {
+      const cached = translatedCandidates.get(source)
+      if (cached) return cached
+      const loaded = await this.getTranslatedCandidateTexts(entry, source)
+      translatedCandidates.set(source, loaded)
+      return loaded
+    }
     const relocated: EntryHighlightSchema[] = []
     for (const highlight of highlights) {
       const text = this.getSourceTextOrNull(entry, highlight.source)
-      const next = text
+      let next = text
         ? relocateHighlightAnchor(text, highlight)
         : { ...highlight, startOffset: null, endOffset: null, status: "orphaned" as const }
+      if (next.status === "orphaned" && text) {
+        for (const candidate of await getCandidates(highlight.source)) {
+          const candidateAnchor = relocateHighlightAnchor(candidate, highlight)
+          if (candidateAnchor.status === "active") {
+            next = candidateAnchor
+            break
+          }
+        }
+      }
       const updated = { ...highlight, ...next, updatedAt: Date.now() }
       await EntryAnnotationService.upsertHighlight(updated)
       relocated.push(updated)
     }
     return relocated
+  }
+
+  private async createTranslatedHighlightAnchor(
+    entry: Awaited<ReturnType<typeof EntryService.getEntryMany>>[number],
+    input: {
+      source: "rss" | "readability"
+      quote: string
+      prefix?: string
+      suffix?: string
+      startOffset?: number | null
+      endOffset?: number | null
+    },
+  ) {
+    const candidates = await this.getTranslatedCandidateTexts(entry, input.source)
+    for (const candidate of candidates) {
+      try {
+        return createHighlightAnchor(candidate, input)
+      } catch (error) {
+        if (!isQuoteNotFoundError(error)) throw error
+      }
+    }
+    throw new Error("Highlight quote cannot be located")
+  }
+
+  private async getTranslatedCandidateTexts(
+    entry: Awaited<ReturnType<typeof EntryService.getEntryMany>>[number],
+    source: "rss" | "readability",
+  ): Promise<string[]> {
+    const target = source === "readability" ? "readabilityContent" : "content"
+    const sourceHtml = entry[target]
+    if (!sourceHtml) return []
+
+    const currentSourceHash = computeTranslationSourceHash(entry)
+    const rows = await TranslationService.getTranslationsByEntryId(entry.id)
+    const candidates: string[] = []
+    const coveredLanguages = new Set<string>()
+
+    const orderedRows = [...rows].sort((left, right) => {
+      const leftCurrent = left.sourceHash === currentSourceHash ? 0 : 1
+      const rightCurrent = right.sourceHash === currentSourceHash ? 0 : 1
+      return leftCurrent - rightCurrent
+    })
+
+    for (const row of orderedRows) {
+      const html = row[target]
+      if (!html) continue
+      if (row.sourceHash === currentSourceHash) coveredLanguages.add(row.language)
+      const text = articleText(html)
+      if (text && !candidates.includes(text)) candidates.push(text)
+    }
+
+    const savedBatches = await TranslationService.getBatchesByEntryId(entry.id)
+    const batchesByLanguage = new Map<string, typeof savedBatches>()
+    for (const batch of savedBatches) {
+      if (
+        batch.target !== target ||
+        batch.sourceHash !== currentSourceHash ||
+        batch.planVersion !== TRANSLATION_PLAN_VERSION ||
+        coveredLanguages.has(batch.language)
+      ) {
+        continue
+      }
+      const list = batchesByLanguage.get(batch.language) ?? []
+      list.push(batch)
+      batchesByLanguage.set(batch.language, list)
+    }
+
+    if (batchesByLanguage.size > 0) {
+      const plan = createHtmlTranslationPlan(sourceHtml)
+      const batchOffsets = new Map<string, { offset: number; length: number }>()
+      let offset = 0
+      plan.batches.forEach((texts, index) => {
+        batchOffsets.set(`${target}:${index + 1}`, { offset, length: texts.length })
+        offset += texts.length
+      })
+
+      for (const batches of batchesByLanguage.values()) {
+        const translated = Array.from<string | undefined>({ length: plan.units.length })
+        let applied = 0
+        for (const batch of batches) {
+          const slot = batchOffsets.get(batch.batchId)
+          if (
+            !slot ||
+            !Array.isArray(batch.values) ||
+            batch.values.length !== slot.length ||
+            batch.values.some((value) => typeof value !== "string" || !value.trim())
+          ) {
+            continue
+          }
+          batch.values.forEach((value, idx) => {
+            translated[slot.offset + idx] = value
+          })
+          applied += 1
+        }
+        if (applied > 0) {
+          const partialText = articleText(plan.rebuildPartial(translated))
+          if (partialText && !candidates.includes(partialText)) candidates.push(partialText)
+        }
+      }
+    }
+
+    return candidates
   }
 
   private async getEntry(entryId: string) {

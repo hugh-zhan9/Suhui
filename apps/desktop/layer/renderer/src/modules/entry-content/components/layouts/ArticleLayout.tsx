@@ -125,6 +125,12 @@ export const ArticleLayout: React.FC<EntryLayoutProps> = ({
                   : undefined
               }
               onHighlight={async (selected) => {
+                if (selected.crossesTranslationBoundary) {
+                  toast.error(t("entry_content.selection_toolbar.highlight_failed"), {
+                    description: t("entry_content.selection_toolbar.highlight_mixed_translation"),
+                  })
+                  return
+                }
                 try {
                   await runtimeClient.annotations.createHighlight({
                     entryId,

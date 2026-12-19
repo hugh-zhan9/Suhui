@@ -114,4 +114,46 @@ describe("locateHighlightRanges", () => {
       "必须建立三层模型：Level 1",
     ])
   })
+
+  it("paints both original and translated highlights in bilingual mode without bleeding across layers", async () => {
+    const { articleText, createHighlightAnchor } = await loadMainAnchor()
+    const sourceHtml =
+      "<p>As the title says: start today.</p><p>I first came across this idea in <em>Murakami</em>. Start today.</p>"
+    const translatedHtml =
+      "<p>正如标题所说：今天开始。</p><p>我首次在<em>村上春树</em>的作品中接触到了这个想法。今天开始。</p>"
+    const bilingualHtml =
+      "<p>As the title says: start today.</p>" +
+      '<p class="suhui-bilingual-translation" data-suhui-translation="true" lang="zh-CN">正如标题所说：今天开始。</p>' +
+      "<p>I first came across this idea in <em>Murakami</em>. Start today.</p>" +
+      '<p class="suhui-bilingual-translation" data-suhui-translation="true" lang="zh-CN">我首次在<em>村上春树</em>的作品中接触到了这个想法。今天开始。</p>'
+
+    const originalCrossParagraph = createHighlightAnchor(articleText(sourceHtml), {
+      quote: "start today.\nI first came across",
+    })
+    const translatedParagraph = createHighlightAnchor(articleText(translatedHtml), {
+      quote: "我首次在村上春树的作品中接触到了这个想法。今天开始。",
+    })
+    const repeatedTranslation = createHighlightAnchor(articleText(translatedHtml), {
+      quote: "今天开始",
+      prefix: "这个想法。",
+      suffix: "。",
+    })
+
+    const article = renderArticle(bilingualHtml)
+
+    const crossRanges = locateHighlightRanges(article, [originalCrossParagraph])
+    expect(crossRanges.map((range) => range.toString())).toEqual([
+      "start today.",
+      "I first came across",
+    ])
+
+    const translatedRanges = locateHighlightRanges(article, [translatedParagraph])
+    expect(translatedRanges.map((range) => range.toString())).toEqual([
+      "我首次在村上春树的作品中接触到了这个想法。今天开始。",
+    ])
+
+    const disambiguatedRanges = locateHighlightRanges(article, [repeatedTranslation])
+    expect(disambiguatedRanges).toHaveLength(1)
+    expect(disambiguatedRanges[0]!.startContainer.parentElement?.textContent).toContain("村上春树")
+  })
 })

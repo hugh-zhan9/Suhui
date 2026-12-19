@@ -190,6 +190,23 @@ describe("ArticleLayout highlight failure toast", () => {
       consoleError.mockRestore()
     }
   })
+
+  it("shows a localized guidance toast without calling IPC when selection crosses original and translated text", async () => {
+    renderToStaticMarkup(<ArticleLayout entryId="entry-1" />)
+    const onHighlight = toolbarSpy.mock.calls.at(-1)?.[0]?.onHighlight
+
+    await onHighlight({
+      selectedText: "Original text\n译文段落",
+      crossesTranslationBoundary: true,
+      timestamp: 0,
+      rect: { top: 0, right: 0, bottom: 0, left: 0, width: 0, height: 0 },
+    })
+
+    expect(createHighlightSpy).not.toHaveBeenCalled()
+    expect(toastErrorSpy).toHaveBeenCalledWith("entry_content.selection_toolbar.highlight_failed", {
+      description: "entry_content.selection_toolbar.highlight_mixed_translation",
+    })
+  })
 })
 
 describe("ArticleLayout selected-text translation", () => {

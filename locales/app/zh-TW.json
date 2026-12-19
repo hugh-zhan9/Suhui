@@ -207,6 +207,7 @@
   "entry_content.selection_toolbar.generating": "生成中...",
   "entry_content.selection_toolbar.highlight": "高亮",
   "entry_content.selection_toolbar.highlight_failed": "高亮失敗",
+  "entry_content.selection_toolbar.highlight_mixed_translation": "暫不支援同時跨原文與譯文高亮，請單獨選取原文或譯文段落。",
   "entry_content.selection_toolbar.poster_copied": "海報已複製到剪貼簿",
   "entry_content.selection_toolbar.poster_copy_failed": "複製海報失敗",
   "entry_content.selection_toolbar.share": "分享",

@@ -215,6 +215,7 @@
   "entry_content.selection_toolbar.generating": "生成中...",
   "entry_content.selection_toolbar.highlight": "高亮",
   "entry_content.selection_toolbar.highlight_failed": "高亮失败",
+  "entry_content.selection_toolbar.highlight_mixed_translation": "暂不支持同时跨原文与译文高亮，请单独选中原文或译文段落。",
   "entry_content.selection_toolbar.poster_copied": "海报已复制到剪贴板",
   "entry_content.selection_toolbar.poster_copy_failed": "复制海报失败",
   "entry_content.selection_toolbar.share": "分享",

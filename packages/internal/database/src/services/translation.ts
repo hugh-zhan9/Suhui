@@ -13,6 +13,19 @@ class TranslationServiceStatic implements Resetable {
     })
   }
 
+  getTranslationsByEntryId(entryId: string) {
+    return db.query.translationsTable.findMany({
+      where: (translation, { eq }) => eq(translation.entryId, entryId),
+    })
+  }
+
+  getBatchesByEntryId(entryId: string) {
+    return db
+      .select()
+      .from(translationBatchesTable)
+      .where(eq(translationBatchesTable.entryId, entryId))
+  }
+
   getTranslationAll() {
     return db.query.translationsTable.findMany()
   }

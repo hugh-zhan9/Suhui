@@ -207,6 +207,7 @@
   "entry_content.selection_toolbar.generating": "生成中...",
   "entry_content.selection_toolbar.highlight": "ハイライト",
   "entry_content.selection_toolbar.highlight_failed": "ハイライトに失敗しました",
+  "entry_content.selection_toolbar.highlight_mixed_translation": "原文と訳文をまたいで同時にハイライトできません。原文または訳文を個別に選択してください。",
   "entry_content.selection_toolbar.poster_copied": "ポスターをクリップボードにコピーしました",
   "entry_content.selection_toolbar.poster_copy_failed": "ポスターのコピーに失敗しました",
   "entry_content.selection_toolbar.share": "共有",
