@@ -98,14 +98,21 @@ function isPromotedContent(content: UnknownRecord | null, entryId: string | null
 
   const itemContent = asRecord(content.itemContent) ?? asRecord(asRecord(content.item)?.itemContent)
   if (itemContent) {
-    if (itemContent.promotedMetadata) return true
-    if (asString(itemContent.tweetDisplayType)?.toLowerCase() === "promoted") return true
+    if (itemContent.promotedMetadata || itemContent.promoted_metadata) return true
+    const displayType = (
+      asString(itemContent.tweetDisplayType) ?? asString(itemContent.display_type)
+    )?.toLowerCase()
+    if (displayType === "promoted") return true
   }
 
-  const clientEventInfo = asRecord(content.clientEventInfo)
+  const clientEventInfo = asRecord(content.clientEventInfo) ?? asRecord(content.client_event_info)
   const details = asRecord(clientEventInfo?.details)
-  const timelinesDetails = asRecord(details?.timelinesDetails)
-  if (asString(timelinesDetails?.injectionType)?.toLowerCase() === "promoted") return true
+  const timelinesDetails =
+    asRecord(details?.timelinesDetails) ?? asRecord(details?.timelines_details)
+  const injectionType = (
+    asString(timelinesDetails?.injectionType) ?? asString(timelinesDetails?.injection_type)
+  )?.toLowerCase()
+  if (injectionType === "promoted") return true
 
   return false
 }
@@ -121,7 +128,7 @@ function unwrapTweetResult(raw: unknown): UnknownRecord | null {
     return unwrapTweetResult(candidate.tweet)
   }
 
-  if (candidate.legacy || candidate.rest_id) {
+  if (candidate.legacy || candidate.rest_id || candidate.details) {
     return candidate
   }
 
@@ -133,6 +140,10 @@ function parseUserProfile(rawResult: unknown): XUserProfile | null {
   if (!user) return null
   if (user.result) user = asRecord(user.result)
   if (!user) return null
+  if (!user.core && !user.legacy && !user.rest_id && user.owner) {
+    user = asRecord(user.owner)
+    if (!user) return null
+  }
 
   const typename = asString(user.__typename)
   if (typename === "UserUnavailable") return null
@@ -140,6 +151,9 @@ function parseUserProfile(rawResult: unknown): XUserProfile | null {
   const legacy = asRecord(user.legacy)
   const core = asRecord(user.core)
   const avatar = asRecord(user.avatar)
+  const verification = asRecord(user.verification)
+  const profileBio = asRecord(user.profile_bio)
+  const relationshipCounts = asRecord(user.relationship_counts)
 
   const id = asString(user.rest_id) ?? asString(user.id) ?? ""
   const handle =
@@ -159,10 +173,12 @@ function parseUserProfile(rawResult: unknown): XUserProfile | null {
     handle: handle || id,
     name: name.trim() || handle || "Unknown",
     avatarUrl: avatarUrl ? avatarUrl.trim() : null,
-    verified: Boolean(user.is_blue_verified || legacy?.verified),
-    bio: asString(legacy?.description),
-    followersCount: asNumber(legacy?.followers_count) ?? undefined,
-    followingCount: asNumber(legacy?.friends_count) ?? undefined,
+    verified: Boolean(user.is_blue_verified || verification?.is_blue_verified || legacy?.verified),
+    bio: asString(profileBio?.description) ?? asString(legacy?.description),
+    followersCount:
+      asNumber(relationshipCounts?.followers) ?? asNumber(legacy?.followers_count) ?? undefined,
+    followingCount:
+      asNumber(relationshipCounts?.following) ?? asNumber(legacy?.friends_count) ?? undefined,
   }
 }
 
@@ -205,7 +221,11 @@ function pickBestVideoVariantUrl(videoInfo: UnknownRecord | null): string | null
   return bestMp4Url ?? fallbackUrl
 }
 
-function extractMediaFromLegacy(legacy: UnknownRecord | null): {
+function extractMediaFromTweet(
+  target: UnknownRecord,
+  legacy: UnknownRecord | null,
+  rawText: string,
+): {
   media: XMediaItem[]
   mediaShortUrls: Set<string>
 } {
@@ -213,14 +233,39 @@ function extractMediaFromLegacy(legacy: UnknownRecord | null): {
   const media: XMediaItem[] = []
   const seenUrls = new Set<string>()
 
+  const relayMedia = asArray(target.media_entities2)
   const extendedMedia = asArray(asRecord(legacy?.extended_entities)?.media)
   const basicMedia = asArray(asRecord(legacy?.entities)?.media)
-  const items = extendedMedia.length > 0 ? extendedMedia : basicMedia
+  const items =
+    relayMedia.length > 0 ? relayMedia : extendedMedia.length > 0 ? extendedMedia : basicMedia
 
-  for (const rawItem of [...extendedMedia, ...basicMedia]) {
+  const rawCodePoints = rawText ? Array.from(rawText) : []
+
+  for (const rawItem of [...relayMedia, ...extendedMedia, ...basicMedia]) {
     const item = asRecord(rawItem)
     const shortUrl = asString(item?.url)
-    if (shortUrl) mediaShortUrls.add(shortUrl)
+    if (shortUrl) {
+      mediaShortUrls.add(shortUrl)
+      continue
+    }
+    // Live x-web `media_entities2` omits `url` and provides code-point `indices` into `details.full_text`.
+    const indices = asArray(item?.indices)
+    if (indices.length === 2 && rawCodePoints.length > 0) {
+      const start = asNumber(indices[0])
+      const end = asNumber(indices[1])
+      if (
+        start !== null &&
+        end !== null &&
+        start >= 0 &&
+        end > start &&
+        end <= rawCodePoints.length
+      ) {
+        const slice = rawCodePoints.slice(start, end).join("").trim()
+        if (/^https?:\/\/t\.co\/\w+/i.test(slice)) {
+          mediaShortUrls.add(slice)
+        }
+      }
+    }
   }
 
   for (const rawItem of items) {
@@ -351,6 +396,8 @@ function extractRichTextRanges(noteTweetResult: UnknownRecord | null): RichTextR
 }
 
 function extractEntities(
+  target: UnknownRecord,
+  details: UnknownRecord | null,
   noteTweetResult: UnknownRecord | null,
   legacy: UnknownRecord | null,
 ): {
@@ -361,7 +408,11 @@ function extractEntities(
   const noteEntities = asRecord(noteTweetResult?.entity_set)
   const legacyEntities = asRecord(legacy?.entities)
 
-  const rawUrls = [...asArray(noteEntities?.urls), ...asArray(legacyEntities?.urls)]
+  const rawUrls = [
+    ...asArray(noteEntities?.urls),
+    ...asArray(target.url_entities),
+    ...asArray(legacyEntities?.urls),
+  ]
   const urls: XLinkEntity[] = []
   const seenShort = new Set<string>()
   for (const rawUrl of rawUrls) {
@@ -374,7 +425,11 @@ function extractEntities(
     urls.push({ url: shortUrl, expandedUrl: expanded, displayUrl: display })
   }
 
-  const rawHashtags = [...asArray(noteEntities?.hashtags), ...asArray(legacyEntities?.hashtags)]
+  const rawHashtags = [
+    ...asArray(noteEntities?.hashtags),
+    ...asArray(details?.hashtag_entities),
+    ...asArray(legacyEntities?.hashtags),
+  ]
   const hashtags = Array.from(
     new Set(
       rawHashtags
@@ -385,6 +440,7 @@ function extractEntities(
 
   const rawMentions = [
     ...asArray(noteEntities?.user_mentions),
+    ...asArray(target.mention_entities),
     ...asArray(legacyEntities?.user_mentions),
   ]
   const mentions = Array.from(
@@ -575,10 +631,35 @@ function buildTitleFromTweet(tweet: XNormalizedTweet): string {
   return `@${tweet.author.handle}`
 }
 
+function renderTweetMediaHtml(media: XMediaItem[]): string {
+  if (media.length === 0) return ""
+  const parts: string[] = []
+  for (const item of media) {
+    const safeUrl = sanitizeHttpUrl(item.url)
+    if (!safeUrl) continue
+    if (item.type === "video") {
+      const safePoster = sanitizeHttpUrl(item.preview_image_url)
+      const posterAttr = safePoster ? ` poster="${escapeHtml(safePoster)}"` : ""
+      const sourceType = safeUrl.toLowerCase().includes(".m3u8")
+        ? "application/x-mpegURL"
+        : "video/mp4"
+      parts.push(
+        `<video controls playsinline${posterAttr}><source src="${escapeHtml(safeUrl)}" type="${sourceType}" /></video>`,
+      )
+    } else {
+      const altAttr = escapeHtml(item.altText ?? "")
+      parts.push(`<img src="${escapeHtml(safeUrl)}" loading="lazy" alt="${altAttr}" />`)
+    }
+  }
+  if (parts.length === 0) return ""
+  return `<figure class="x-tweet-media">${parts.join("")}</figure>`
+}
+
 function renderQuoteTweetHtml(quote: XQuotedTweet): string {
   const header = `<header class="x-quote-header"><strong>${escapeHtml(quote.author.name)}</strong> <a href="${escapeHtml(quote.url)}" target="_blank" rel="noopener noreferrer">@${escapeHtml(quote.author.handle)}</a></header>`
   const body = quote.html ? `<div class="x-quote-body">${quote.html}</div>` : ""
-  return `<blockquote class="x-quote-tweet" data-x-quote-id="${escapeHtml(quote.id)}">${header}${body}</blockquote>`
+  const media = renderTweetMediaHtml(quote.media)
+  return `<blockquote class="x-quote-tweet" data-x-quote-id="${escapeHtml(quote.id)}">${header}${body}${media}</blockquote>`
 }
 
 function renderLinkCardHtml(card: XLinkCard): string {
@@ -599,6 +680,10 @@ function renderSingleTweetInnerHtml(tweet: XNormalizedTweet): string {
   const segments: string[] = []
   if (tweet.html) {
     segments.push(`<div class="x-tweet-body">${tweet.html}</div>`)
+  }
+  const mediaHtml = renderTweetMediaHtml(tweet.media)
+  if (mediaHtml) {
+    segments.push(mediaHtml)
   }
   if (tweet.quotedTweet) {
     segments.push(renderQuoteTweetHtml(tweet.quotedTweet))
@@ -630,10 +715,14 @@ export function normalizeTweetResult(raw: unknown, depth = 0): XNormalizedTweet 
   if (!outer) return null
 
   const outerLegacy = asRecord(outer.legacy)
+  const outerDetails = asRecord(outer.details)
   const outerAuthor = parseUserProfile(asRecord(outer.core)?.user_results)
 
-  // Handle native Retweets: keep the inner tweet as canonical content & attach `retweetedBy`.
-  const retweetedRaw = asRecord(outerLegacy?.retweeted_status_result)?.result
+  // Handle native Retweets (both legacy `retweeted_status_result` and x-web `retweeted_status_results`).
+  const retweetedRaw =
+    asRecord(outerLegacy?.retweeted_status_result)?.result ??
+    asRecord(outerLegacy?.retweeted_status_results)?.result ??
+    asRecord(outer.retweeted_status_results)?.result
   let target = outer
   let retweetedBy: XUserProfile | null = null
   let retweetedTweetId: string | null = null
@@ -648,6 +737,8 @@ export function normalizeTweetResult(raw: unknown, depth = 0): XNormalizedTweet 
   }
 
   const legacy = asRecord(target.legacy)
+  const details = asRecord(target.details)
+  const counts = asRecord(target.counts)
   const id = asString(target.rest_id) ?? asString(legacy?.id_str)
   if (!id) return null
 
@@ -664,15 +755,23 @@ export function normalizeTweetResult(raw: unknown, depth = 0): XNormalizedTweet 
   const noteTweetText = asString(noteTweetRecord?.text)
   const isLongTweet = Boolean(noteTweetText && noteTweetText.trim().length > 0)
 
-  const legacyFullText = decodeLegacyTweetEntities(asString(legacy?.full_text) ?? "")
+  const rawFullText = asString(details?.full_text) ?? asString(legacy?.full_text) ?? ""
+  const legacyFullText = decodeLegacyTweetEntities(rawFullText)
   let workingText = isLongTweet ? noteTweetText! : legacyFullText
 
-  const { media, mediaShortUrls } = extractMediaFromLegacy(legacy)
-  const quotedRaw = asRecord(target.quoted_status_result)?.result
+  const { media, mediaShortUrls } = extractMediaFromTweet(target, legacy, workingText)
+  const quotedRaw =
+    asRecord(target.quoted_tweet_results)?.result ?? asRecord(target.quoted_status_result)?.result
   const quotedTweet = quotedRaw ? parseQuotedTweet(quotedRaw, depth) : null
-  const quotePermalinkUrl = asString(asRecord(legacy?.quoted_status_permalink)?.url)
+  const quotePermalinkUrl =
+    asString(asRecord(target.quoted_status_permalink)?.url) ??
+    asString(asRecord(legacy?.quoted_status_permalink)?.url)
 
-  const { urls: allUrls, hashtags, mentions } = extractEntities(noteTweetRecord, legacy)
+  const {
+    urls: allUrls,
+    hashtags,
+    mentions,
+  } = extractEntities(target, details, noteTweetRecord, legacy)
 
   const urlsToStrip = new Set<string>(mediaShortUrls)
   if (quotePermalinkUrl) urlsToStrip.add(quotePermalinkUrl)
@@ -703,19 +802,37 @@ export function normalizeTweetResult(raw: unknown, depth = 0): XNormalizedTweet 
   const plainText = buildPlainText(workingText, visibleLinks)
   const card = extractCard(target.card)
   const publishedAt =
-    parseXTweetTimestamp(legacy?.created_at) || parseXTweetTimestamp(outerLegacy?.created_at)
+    parseXTweetTimestamp(details?.created_at_ms) ||
+    parseXTweetTimestamp(legacy?.created_at) ||
+    parseXTweetTimestamp(outerDetails?.created_at_ms) ||
+    parseXTweetTimestamp(outerLegacy?.created_at)
 
-  const conversationId = asString(legacy?.conversation_id_str) ?? id
-  const inReplyToStatusId = asString(legacy?.in_reply_to_status_id_str) ?? null
-  const inReplyToUserId = asString(legacy?.in_reply_to_user_id_str) ?? null
+  const replyToResults = asRecord(target.reply_to_results)
+  const replyToUserResults = asRecord(target.reply_to_user_results)
+  const conversationId =
+    asString(legacy?.conversation_id_str) ?? asString(target.conversation_id_str) ?? id
+  const inReplyToStatusId =
+    asString(legacy?.in_reply_to_status_id_str) ??
+    asString(replyToResults?.rest_id) ??
+    asString(asRecord(replyToResults?.result)?.rest_id) ??
+    null
+  const inReplyToUserId =
+    asString(legacy?.in_reply_to_user_id_str) ??
+    asString(replyToUserResults?.rest_id) ??
+    asString(asRecord(replyToUserResults?.result)?.rest_id) ??
+    null
 
   const metrics: XEngagementMetrics = {
-    likeCount: asNumber(legacy?.favorite_count) ?? 0,
-    retweetCount: asNumber(legacy?.retweet_count) ?? 0,
-    replyCount: asNumber(legacy?.reply_count) ?? 0,
-    quoteCount: asNumber(legacy?.quote_count) ?? 0,
-    bookmarkCount: asNumber(legacy?.bookmark_count) ?? undefined,
-    viewCount: asNumber(asRecord(target.views)?.count) ?? undefined,
+    likeCount: asNumber(counts?.favorite_count) ?? asNumber(legacy?.favorite_count) ?? 0,
+    retweetCount: asNumber(counts?.retweet_count) ?? asNumber(legacy?.retweet_count) ?? 0,
+    replyCount: asNumber(counts?.reply_count) ?? asNumber(legacy?.reply_count) ?? 0,
+    quoteCount: asNumber(counts?.quote_count) ?? asNumber(legacy?.quote_count) ?? 0,
+    bookmarkCount:
+      asNumber(counts?.bookmark_count) ?? asNumber(legacy?.bookmark_count) ?? undefined,
+    viewCount:
+      asNumber(asRecord(target.views)?.count) ??
+      asNumber(asRecord(target.view_count)?.count) ??
+      undefined,
   }
 
   const handleSegment = author.handle && author.handle !== "unknown" ? author.handle : "i"
@@ -963,15 +1080,26 @@ function findTimelineInstructions(payload: unknown): unknown[] {
   const data = asRecord(root?.data)
   if (!data) return []
 
+  const userByScreenNameResult = asRecord(asRecord(data.user_result_by_screen_name)?.result)
+  const userResult = asRecord(asRecord(data.user)?.result)
+
   const candidates: unknown[] = [
     asRecord(asRecord(data.home)?.home_timeline_urt)?.instructions,
     asRecord(asRecord(data.bookmark_timeline_v2)?.timeline)?.instructions,
     asRecord(asRecord(data.bookmark_timeline)?.timeline)?.instructions,
-    asRecord(asRecord(asRecord(asRecord(data.user)?.result)?.timeline_v2)?.timeline)?.instructions,
-    asRecord(asRecord(asRecord(asRecord(data.user)?.result)?.timeline)?.timeline)?.instructions,
+    asRecord(asRecord(userByScreenNameResult?.profile_with_replies_timeline_v2)?.timeline)
+      ?.instructions,
+    asRecord(asRecord(userByScreenNameResult?.profile_user_originals_timeline)?.timeline)
+      ?.instructions,
+    asRecord(asRecord(userByScreenNameResult?.timeline_v2)?.timeline)?.instructions,
+    asRecord(asRecord(userResult?.timeline_v2)?.timeline)?.instructions,
+    asRecord(asRecord(userResult?.timeline)?.timeline)?.instructions,
+    asRecord(asRecord(asRecord(data.list_by_rest_id_v2)?.tweets_timeline)?.timeline)?.instructions,
     asRecord(asRecord(asRecord(data.list)?.tweets_timeline)?.timeline)?.instructions,
     asRecord(data.threaded_conversation_with_injections_v2)?.instructions,
+    asRecord(asRecord(asRecord(data.viewer_v2)?.list_management_timeline)?.timeline)?.instructions,
     asRecord(asRecord(asRecord(data.viewer)?.list_management_timeline)?.timeline)?.instructions,
+    asRecord(asRecord(userByScreenNameResult?.lists_timeline)?.timeline)?.instructions,
   ]
 
   for (const candidate of candidates) {
@@ -998,7 +1126,9 @@ function extractCursorFromContent(
         : null
 
   if (!cursorSource) return false
-  const cursorType = asString(cursorSource.cursorType)?.toLowerCase()
+  const cursorType = (
+    asString(cursorSource.cursorType) ?? asString(cursorSource.cursor_type)
+  )?.toLowerCase()
   const value = asString(cursorSource.value)
   if (!value) return true
 
@@ -1018,7 +1148,7 @@ function extractTweetsFromEntry(
   const entry = asRecord(rawEntry)
   if (!entry) return { tweets: [], promotedCount: 0 }
 
-  const entryId = asString(entry.entryId)
+  const entryId = asString(entry.entryId) ?? asString(entry.entry_id)
   const content = asRecord(entry.content)
 
   if (extractCursorFromContent(content, cursors)) {
@@ -1046,7 +1176,7 @@ function extractTweetsFromEntry(
   for (const rawModItem of moduleItems) {
     const modItem = asRecord(rawModItem)
     if (!modItem) continue
-    const modEntryId = asString(modItem.entryId)
+    const modEntryId = asString(modItem.entryId) ?? asString(modItem.entry_id)
     const innerItem = asRecord(modItem.item)
     const modContent = asRecord(innerItem?.itemContent)
 
@@ -1075,7 +1205,7 @@ export function parseTimelineResponse(payload: unknown, fetchedAt = Date.now()):
     const instruction = asRecord(rawInstruction)
     if (!instruction) continue
 
-    const type = asString(instruction.type)
+    const type = asString(instruction.type) ?? asString(instruction.__typename)
 
     if (type === "TimelinePinEntry" && instruction.entry) {
       const extracted = extractTweetsFromEntry(instruction.entry, cursors)
@@ -1098,11 +1228,18 @@ export function parseTimelineResponse(payload: unknown, fetchedAt = Date.now()):
       continue
     }
 
-    if (type === "TimelineAddToModule" || Array.isArray(instruction.moduleItems)) {
-      for (const rawModItem of asArray(instruction.moduleItems)) {
+    if (
+      type === "TimelineAddToModule" ||
+      Array.isArray(instruction.moduleItems) ||
+      Array.isArray(instruction.module_items)
+    ) {
+      const modItems = Array.isArray(instruction.moduleItems)
+        ? instruction.moduleItems
+        : asArray(instruction.module_items)
+      for (const rawModItem of modItems) {
         const modItem = asRecord(rawModItem)
         if (!modItem) continue
-        const modEntryId = asString(modItem.entryId)
+        const modEntryId = asString(modItem.entryId) ?? asString(modItem.entry_id)
         const innerItem = asRecord(modItem.item)
         if (isPromotedContent(modItem, modEntryId) || isPromotedContent(innerItem, modEntryId)) {
           filteredPromotedCount += 1
@@ -1158,6 +1295,15 @@ export function parseTweetDetailResponse(
   const replyCandidates: XNormalizedTweet[] = []
   let filteredPromotedCount = 0
 
+  // Live x-web `TweetDetail` may return the focal tweet at `data.tweet_result_by_rest_id.result`.
+  const directFocalRaw = asRecord(
+    asRecord(asRecord(payload)?.data)?.tweet_result_by_rest_id,
+  )?.result
+  if (directFocalRaw) {
+    const normalizedFocal = normalizeTweetResult(directFocalRaw)
+    if (normalizedFocal) focalCandidates.push(normalizedFocal)
+  }
+
   for (const rawInstruction of instructions) {
     const instruction = asRecord(rawInstruction)
     if (!instruction) continue
@@ -1166,7 +1312,7 @@ export function parseTweetDetailResponse(
     for (const rawEntry of entries) {
       const entry = asRecord(rawEntry)
       if (!entry) continue
-      const entryId = asString(entry.entryId) ?? ""
+      const entryId = asString(entry.entryId) ?? asString(entry.entry_id) ?? ""
       const extracted = extractTweetsFromEntry(entry, cursors)
       filteredPromotedCount += extracted.promotedCount
       if (extracted.tweets.length === 0) continue
@@ -1268,34 +1414,55 @@ export function parseTweetDetailResponse(
   }
 }
 
+function parseHumanCountContext(raw: string | null): number | null {
+  if (!raw) return null
+  const match = /([\d,.]+)\s*([kmb])?/i.exec(raw)
+  if (!match?.[1]) return null
+  const base = Number(match[1].replaceAll(",", ""))
+  if (!Number.isFinite(base)) return null
+  const suffix = match[2]?.toLowerCase()
+  const multiplier = suffix === "b" ? 1e9 : suffix === "m" ? 1e6 : suffix === "k" ? 1e3 : 1
+  return Math.round(base * multiplier)
+}
+
 function parseListRecord(rawList: unknown): XListSummary | null {
   const list = asRecord(rawList)
   if (!list) return null
 
-  const id = asString(list.id_str) ?? asString(list.id)
+  const id = asString(list.rest_id) ?? asString(list.id_str) ?? asString(list.id)
   const name = asString(list.name)?.trim()
   if (!id || !/^\d+$/.test(id) || !name) return null
 
-  const owner = parseUserProfile(asRecord(list.user_results)?.result ?? list.user)
+  const owner = parseUserProfile(
+    asRecord(list.owner_results)?.result ?? asRecord(list.user_results)?.result ?? list.user,
+  )
+  const customBannerInfo = asRecord(
+    asRecord(asRecord(list.custom_banner_media_results)?.result)?.media_info,
+  )
+  const defaultBannerResultsInfo = asRecord(
+    asRecord(asRecord(list.default_banner_media_results)?.result)?.media_info,
+  )
+  const defaultBannerInfo = asRecord(asRecord(list.default_banner_media)?.media_info)
   const banner =
-    asString(
-      asRecord(list.custom_banner_media_results)?.result &&
-        asRecord(asRecord(asRecord(list.custom_banner_media_results)?.result)?.media_info)
-          ?.original_img_url,
-    ) ??
-    asString(
-      asRecord(list.default_banner_media)?.media_info &&
-        asRecord(asRecord(list.default_banner_media)?.media_info)?.original_img_url,
-    ) ??
+    asString(customBannerInfo?.original_img_url) ??
+    asString(defaultBannerResultsInfo?.original_img_url) ??
+    asString(defaultBannerInfo?.original_img_url) ??
     null
 
   return {
     id,
     name,
     description: asString(list.description)?.trim() || null,
-    memberCount: asNumber(list.member_count) ?? 0,
-    subscriberCount: asNumber(list.subscriber_count) ?? 0,
-    isPrivate: asString(list.mode)?.toLowerCase() === "private" || Boolean(list.is_private),
+    memberCount:
+      asNumber(list.member_count) ?? parseHumanCountContext(asString(list.members_context)) ?? 0,
+    subscriberCount:
+      asNumber(list.subscriber_count) ??
+      parseHumanCountContext(asString(list.followers_context)) ??
+      0,
+    isPrivate:
+      asString(list.accessibility)?.toLowerCase() === "private" ||
+      asString(list.mode)?.toLowerCase() === "private" ||
+      Boolean(list.is_private),
     ownerHandle: owner?.handle ?? null,
     ownerName: owner?.name ?? null,
     bannerUrl: sanitizeHttpUrl(banner),
@@ -1336,11 +1503,13 @@ export function parseUserListsResponse(payload: unknown): XListSummary[] {
     }
   }
 
-  // Also support direct `data.viewer.owned_lists` / `data.user.result.lists` fallback shapes.
+  // Also support direct `data.viewer.owned_lists` / `data.viewer_v2.owned_lists` fallback shapes.
   const data = asRecord(asRecord(payload)?.data)
   for (const rawList of [
     ...asArray(asRecord(data?.viewer)?.owned_lists),
     ...asArray(asRecord(data?.viewer)?.pinned_lists),
+    ...asArray(asRecord(data?.viewer_v2)?.owned_lists),
+    ...asArray(asRecord(data?.viewer_v2)?.pinned_lists),
   ]) {
     pushList(rawList)
   }

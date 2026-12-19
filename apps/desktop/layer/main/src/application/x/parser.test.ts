@@ -776,4 +776,377 @@ describe("X GraphQL response parser", () => {
     )!
     expect(undated.publishedAt).toBe(0)
   })
+
+  it('embeds <figure class="x-tweet-media"> inline in contentHtml for photos, videos, threads, and quoted tweets while keeping media array intact', () => {
+    const quotedWithPhoto = makeTweet({
+      id: "80000",
+      user: bob,
+      fullText: "Quoted visual https://t.co/qpic",
+      media: [
+        {
+          type: "photo",
+          url: "https://t.co/qpic",
+          media_url_https: "https://pbs.twimg.com/media/quoted-chart.jpg",
+          original_info: { width: 1000, height: 600 },
+          ext_alt_text: "Quarterly chart",
+        },
+      ],
+    })
+
+    const rootWithPhotoAndVideo = makeTweet({
+      id: "80001",
+      conversationId: "80001",
+      user: alice,
+      fullText: "Part 1 with media https://t.co/p1m",
+      createdAt: "Fri Dec 18 16:00:00 +0000 2026",
+      media: [
+        {
+          type: "photo",
+          url: "https://t.co/p1m",
+          media_url_https: "https://pbs.twimg.com/media/root-photo.jpg",
+          original_info: { width: 1200, height: 800 },
+        },
+        {
+          type: "video",
+          url: "https://t.co/p1m",
+          media_url_https: "https://pbs.twimg.com/ext_tw_video_thumb/demo-poster.jpg",
+          original_info: { width: 1280, height: 720 },
+          video_info: {
+            duration_millis: 9200,
+            variants: [
+              {
+                bitrate: 2176000,
+                content_type: "video/mp4",
+                url: "https://video.twimg.com/ext_tw_video/80001/high.mp4",
+              },
+            ],
+          },
+        },
+      ],
+      quotedTweet: quotedWithPhoto,
+    })
+
+    const threadPart2TextOnly = makeTweet({
+      id: "80002",
+      conversationId: "80001",
+      inReplyToStatusId: "80001",
+      inReplyToUserId: "u_alice",
+      user: alice,
+      fullText: "Part 2 text only without media.",
+      createdAt: "Fri Dec 18 16:01:00 +0000 2026",
+    })
+
+    const [entry] = mergeSelfThreads([
+      normalizeTweetResult(rootWithPhotoAndVideo)!,
+      normalizeTweetResult(threadPart2TextOnly)!,
+    ])
+
+    // Root/thread media rendered inline for iOS & Remote Web readers.
+    expect(entry!.contentHtml).toContain(
+      '<figure class="x-tweet-media"><img src="https://pbs.twimg.com/media/root-photo.jpg" loading="lazy" alt="" /><video controls playsinline poster="https://pbs.twimg.com/ext_tw_video_thumb/demo-poster.jpg"><source src="https://video.twimg.com/ext_tw_video/80001/high.mp4" type="video/mp4" /></video></figure>',
+    )
+    // Quoted tweet media rendered inline inside blockquote.
+    expect(entry!.contentHtml).toContain(
+      '<figure class="x-tweet-media"><img src="https://pbs.twimg.com/media/quoted-chart.jpg" loading="lazy" alt="Quarterly chart" /></figure></blockquote>',
+    )
+    // Entry media array remains strictly unchanged for Desktop gallery (`noMedia={mediaCount > 0}`).
+    expect(entry!.media).toEqual([
+      {
+        type: "photo",
+        url: "https://pbs.twimg.com/media/root-photo.jpg",
+        width: 1200,
+        height: 800,
+      },
+      {
+        type: "video",
+        url: "https://video.twimg.com/ext_tw_video/80001/high.mp4",
+        preview_image_url: "https://pbs.twimg.com/ext_tw_video_thumb/demo-poster.jpg",
+        width: 1280,
+        height: 720,
+      },
+    ])
+
+    // Text-only tweet omits <figure class="x-tweet-media"> completely.
+    const [textOnlyEntry] = mergeSelfThreads([normalizeTweetResult(threadPart2TextOnly)!])
+    expect(textOnlyEntry!.contentHtml).not.toContain('class="x-tweet-media"')
+  })
+
+  it("parses live x-web Relay response shapes (details, counts, media_entities2, listsManagementQuery, ListTimeline, UserTweets, TweetDetail)", () => {
+    const relayTweet = {
+      __typename: "Tweet",
+      rest_id: "2133310413286822280",
+      core: {
+        user_results: {
+          result: {
+            __typename: "User",
+            rest_id: "783214",
+            core: { name: "X", screen_name: "X" },
+            avatar: { image_url: "https://pbs.twimg.com/profile_images/x.jpg" },
+            profile_bio: { description: "what's happening?!" },
+            relationship_counts: { followers: 60545004, following: 1 },
+            verification: { is_blue_verified: true },
+          },
+        },
+      },
+      details: {
+        created_at_ms: 1797455812000,
+        full_text: "i’m evolving\n\n@XMoney now available  https://t.co/DkfoglxHUy",
+        hashtag_entities: [{ text: "XMoney", indices: [0, 7] }],
+      },
+      counts: {
+        favorite_count: 6781,
+        retweet_count: 742,
+        reply_count: 785,
+        quote_count: 176,
+        bookmark_count: 487,
+      },
+      legacy: { entities: {}, lang: "en" },
+      mention_entities: [{ screen_name: "XMoney" }],
+      url_entities: [],
+      media_entities2: [
+        {
+          type: "video",
+          indices: [37, 60],
+          media_url_https:
+            "https://pbs.twimg.com/amplify_video_thumb/2133286423922892801/poster.jpg",
+          original_info: { width: 1920, height: 1080 },
+          video_info: {
+            duration_millis: 44533,
+            variants: [
+              {
+                bitrate: 2176000,
+                content_type: "video/mp4",
+                url: "https://video.twimg.com/amplify_video/2133286423922892801/vid/1280x720.mp4",
+              },
+            ],
+          },
+        },
+      ],
+      views: { count: "2718796" },
+    }
+
+    // 1. UserTweets (`user_result_by_screen_name.result.profile_with_replies_timeline_v2`)
+    const userTweetsPayload = {
+      data: {
+        user_result_by_screen_name: {
+          result: {
+            __typename: "User",
+            profile_with_replies_timeline_v2: {
+              timeline: {
+                instructions: [
+                  {
+                    __typename: "TimelineAddEntries",
+                    entries: [
+                      {
+                        entry_id: "tweet-2133310413286822280",
+                        content: {
+                          __typename: "TimelineTimelineItem",
+                          itemContent: {
+                            __typename: "TimelineTweet",
+                            tweet_results: { result: relayTweet },
+                          },
+                        },
+                      },
+                      {
+                        entry_id: "cursor-bottom-1",
+                        content: {
+                          __typename: "TimelineTimelineCursor",
+                          cursor_type: "Bottom",
+                          value: "RELAY_BOTTOM_CURSOR",
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          },
+        },
+      },
+    }
+
+    const userPage = parseTimelineResponse(userTweetsPayload, 1_760_000_000_000)
+    expect(userPage.entries).toHaveLength(1)
+    expect(userPage.cursors.bottom).toBe("RELAY_BOTTOM_CURSOR")
+    expect(userPage.entries[0]!).toMatchObject({
+      id: "2133310413286822280",
+      author: "X",
+      authorHandle: "X",
+      publishedAt: 1797455812000,
+    })
+    expect(userPage.rawTweets[0]!.text).toBe("i’m evolving\n\n@XMoney now available")
+    expect(userPage.rawTweets[0]!.metrics).toMatchObject({
+      likeCount: 6781,
+      retweetCount: 742,
+      replyCount: 785,
+      quoteCount: 176,
+      bookmarkCount: 487,
+      viewCount: 2718796,
+    })
+    expect(userPage.entries[0]!.media).toEqual([
+      {
+        type: "video",
+        url: "https://video.twimg.com/amplify_video/2133286423922892801/vid/1280x720.mp4",
+        preview_image_url:
+          "https://pbs.twimg.com/amplify_video_thumb/2133286423922892801/poster.jpg",
+        width: 1920,
+        height: 1080,
+      },
+    ])
+
+    // 2. ListTimeline (`data.list_by_rest_id_v2.tweets_timeline.timeline.instructions`)
+    const listPage = parseTimelineResponse({
+      data: {
+        list_by_rest_id_v2: {
+          tweets_timeline: {
+            timeline: {
+              instructions: [
+                {
+                  __typename: "TimelineAddEntries",
+                  entries: [
+                    {
+                      entry_id: "tweet-2133310413286822280",
+                      content: {
+                        __typename: "TimelineTimelineItem",
+                        itemContent: { tweet_results: { result: relayTweet } },
+                      },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      },
+    })
+    expect(listPage.entries).toHaveLength(1)
+
+    // 3. listsManagementQuery (`data.viewer_v2.list_management_timeline` with `rest_id`, `accessibility`, `members_context`, `owner_results`)
+    const relayLists = parseUserListsResponse({
+      data: {
+        viewer_v2: {
+          list_management_timeline: {
+            timeline: {
+              instructions: [
+                {
+                  __typename: "TimelineAddEntries",
+                  entries: [
+                    {
+                      entry_id: "owned-subscribed-list-module",
+                      content: {
+                        __typename: "TimelineTimelineModule",
+                        items: [
+                          {
+                            entry_id: "list-item-1",
+                            item: {
+                              itemContent: {
+                                __typename: "TimelineTwitterList",
+                                list: {
+                                  rest_id: "987654321",
+                                  name: "AI Builders",
+                                  accessibility: "Private",
+                                  members_context: "1.2K members",
+                                  followers_context: "450 followers",
+                                  owner_results: {
+                                    result: {
+                                      __typename: "User",
+                                      rest_id: "u_owner",
+                                      core: { screen_name: "builder", name: "Builder" },
+                                    },
+                                  },
+                                  default_banner_media_results: {
+                                    result: {
+                                      media_info: {
+                                        original_img_url: "https://pbs.twimg.com/list-banner.jpg",
+                                      },
+                                    },
+                                  },
+                                },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      },
+    })
+    expect(relayLists).toEqual([
+      {
+        id: "987654321",
+        name: "AI Builders",
+        description: null,
+        memberCount: 1200,
+        subscriberCount: 450,
+        isPrivate: true,
+        ownerHandle: "builder",
+        ownerName: "Builder",
+        bannerUrl: "https://pbs.twimg.com/list-banner.jpg",
+        sourceUrl: "x://list/987654321",
+        webUrl: "https://x.com/i/lists/987654321",
+      },
+    ])
+
+    // 4. TweetDetail returning focal tweet at `data.tweet_result_by_rest_id.result`
+    const detail = parseTweetDetailResponse(
+      {
+        data: {
+          tweet_result_by_rest_id: { result: relayTweet },
+          threaded_conversation_with_injections_v2: {
+            instructions: [
+              {
+                __typename: "TimelineAddEntries",
+                entries: [
+                  {
+                    entry_id: "conversationthread-90001",
+                    content: {
+                      __typename: "TimelineTimelineModule",
+                      items: [
+                        {
+                          entry_id: "conversationthread-90001-tweet-90001",
+                          item: {
+                            itemContent: {
+                              tweet_results: {
+                                result: {
+                                  __typename: "Tweet",
+                                  rest_id: "90001",
+                                  core: {
+                                    user_results: { result: bob },
+                                  },
+                                  details: {
+                                    created_at_ms: 1797455900000,
+                                    full_text: "Great launch!",
+                                  },
+                                  counts: { favorite_count: 15, reply_count: 1, retweet_count: 2 },
+                                  reply_to_results: { rest_id: "2133310413286822280" },
+                                },
+                              },
+                            },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      { focalTweetId: "2133310413286822280", fetchedAt: 1_760_000_000_000 },
+    )
+    expect(detail.focalTweet?.id).toBe("2133310413286822280")
+    expect(detail.replies).toHaveLength(1)
+    expect(detail.replies[0]).toMatchObject({
+      id: "90001",
+      parentId: "2133310413286822280",
+      authorHandle: "bob_ml",
+      likeCount: 15,
+    })
+  })
 })

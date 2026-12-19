@@ -8,10 +8,19 @@ import { createNodeRuntime } from "~/runtime/node-runtime"
 import { setMainRuntime } from "~/runtime/registry"
 
 import type { XFetch } from "./client"
-import { createXClient, extractQueryIdsFromBundle, isReadOnlyXOperation } from "./client"
+import {
+  ALLOWED_READ_ONLY_OPERATIONS,
+  createXClient,
+  extractOperationsFromBundle,
+  extractQueryIdsFromBundle,
+  extractWebpackChunkUrls,
+  extractXWebRouteChunkUrls,
+  isReadOnlyXOperation,
+} from "./client"
 import { createXSessionStore } from "./session"
 import {
   XAuthExpiredError,
+  XClientError,
   XNotConnectedError,
   XPollThrottledError,
   XRateLimitedError,
@@ -129,7 +138,7 @@ describe("X read-only GraphQL client", () => {
       if (url.includes("/HomeTimeline")) {
         return jsonResponse(makeSimpleTimelinePayload("102", "For You post", "home"))
       }
-      if (url.includes("/Bookmarks")) {
+      if (url.includes("/BookmarkTimeline") || url.includes("/Bookmarks")) {
         return jsonResponse(makeSimpleTimelinePayload("103", "Bookmarked post", "bookmarks"))
       }
       if (url.includes("/UserByScreenName")) {
@@ -148,10 +157,10 @@ describe("X read-only GraphQL client", () => {
       if (url.includes("/UserTweets")) {
         return jsonResponse(makeSimpleTimelinePayload("104", "User tweet", "user"))
       }
-      if (url.includes("/ListLatestTweetsTimeline")) {
+      if (url.includes("/ListTimeline") || url.includes("/ListLatestTweetsTimeline")) {
         return jsonResponse(makeSimpleTimelinePayload("105", "List tweet", "list"))
       }
-      if (url.includes("/ListsManagementPageTimeline")) {
+      if (url.includes("/listsManagementQuery") || url.includes("/ListsManagementPageTimeline")) {
         return jsonResponse({
           data: {
             viewer: {
@@ -311,6 +320,341 @@ describe("X read-only GraphQL client", () => {
     expect(page.entries[0]!.id).toBe("888")
     expect(client.getQueryId("HomeLatestTimeline")).toBe("NEW_HOME_ID_12345")
     expect(client.getQueryId("Bookmarks")).toBe("NEW_BOOKMARKS_98765")
+  })
+
+  it("parses webpack chunk maps, fetches only targeted lazy chunks, and merges discovered featureSwitches/fieldToggles", async () => {
+    const htmlWithChunkMap = `
+      <html>
+        <script src="https://abs.twimg.com/responsive-web/client-web/main.aaa11111.js"></script>
+        <script>
+          window.__chunkMap = {
+            "api": "1111aaaa",
+            "bundle.Bookmarks": "2222bbbb",
+            "bundle.Lists": "3333cccc",
+            "shared~bundle.Bookmarks~bundle.Lists": "4444dddd",
+            "bundle.Settings": "5555eeee",
+            "bundle.Grok": "6666ffff",
+            "i18n/zh": "7777aaaa"
+          };
+          var p = "https://abs.twimg.com/responsive-web/client-web/" + chunkId + "." + hash + "a.js";
+        </script>
+      </html>
+    `
+
+    const bookmarkChunkUrls = extractWebpackChunkUrls(htmlWithChunkMap, "https://x.com", [
+      "Bookmarks",
+    ])
+    expect(bookmarkChunkUrls).toContain(
+      "https://abs.twimg.com/responsive-web/client-web/api.1111aaaa.a.js",
+    )
+    expect(bookmarkChunkUrls).toContain(
+      "https://abs.twimg.com/responsive-web/client-web/bundle.Bookmarks.2222bbbb.a.js",
+    )
+    expect(bookmarkChunkUrls).toContain(
+      "https://abs.twimg.com/responsive-web/client-web/shared~bundle.Bookmarks~bundle.Lists.4444dddd.a.js",
+    )
+    expect(bookmarkChunkUrls.some((u) => u.includes("bundle.Settings"))).toBe(false)
+    expect(bookmarkChunkUrls.some((u) => u.includes("bundle.Grok"))).toBe(false)
+    expect(bookmarkChunkUrls.some((u) => u.includes("i18n/zh"))).toBe(false)
+
+    const fetchedAssetUrls: string[] = []
+    let retriedBookmarksUrl = ""
+    const fetchMock = vi.fn<XFetch>(async (url, init) => {
+      if (url === "https://x.com/") {
+        expect(new Headers(init.headers).get("cookie")).toBeNull()
+        return new Response(htmlWithChunkMap, { status: 200 })
+      }
+      if (url.startsWith("https://abs.twimg.com/")) {
+        expect(new Headers(init.headers).get("cookie")).toBeNull()
+        fetchedAssetUrls.push(url)
+        if (url.endsWith("main.aaa11111.js")) {
+          return new Response(
+            `{queryId:"HOME_MAIN_111111",operationName:"HomeTimeline",metadata:{featureSwitches:["existing_flag"],fieldToggles:[]}}`,
+            { status: 200 },
+          )
+        }
+        if (url.includes("bundle.Bookmarks.2222bbbb.a.js")) {
+          return new Response(
+            `{queryId:"LAZY_BOOKMARKS_77777",operationName:"Bookmarks",metadata:{featureSwitches:["brand_new_required_switch_2027","rweb_tipjar_consumption_enabled"],fieldToggles:["withNewBookmarkToggle"]}}`,
+            { status: 200 },
+          )
+        }
+        return new Response("/* empty chunk */", { status: 200 })
+      }
+      if (url.includes("/LAZY_BOOKMARKS_77777/Bookmarks")) {
+        retriedBookmarksUrl = url
+        return jsonResponse(makeSimpleTimelinePayload("991", "Loaded from lazy chunk", "bookmarks"))
+      }
+      return new Response("Not Found", { status: 404 })
+    })
+
+    const { client } = setupConnectedClient(fetchMock, {
+      queryIds: { Bookmarks: "STALE_BOOKMARKS_ID" },
+    })
+
+    const page = await client.fetchBookmarks()
+    expect(page.entries[0]!.id).toBe("991")
+    expect(client.getQueryId("Bookmarks")).toBe("LAZY_BOOKMARKS_77777")
+    expect(client.getWireOperationName("Bookmarks")).toBe("Bookmarks")
+    expect(fetchedAssetUrls.some((u) => u.includes("bundle.Settings"))).toBe(false)
+    expect(fetchedAssetUrls.some((u) => u.includes("bundle.Grok"))).toBe(false)
+
+    // Newly discovered feature switch is defaulted to false without overwriting existing true defaults.
+    const features = client.getFeatures()
+    expect(features.brand_new_required_switch_2027).toBe(false)
+    expect(features.rweb_tipjar_consumption_enabled).toBe(true)
+
+    const parsedRetryUrl = new URL(retriedBookmarksUrl)
+    const sentFeatures = JSON.parse(parsedRetryUrl.searchParams.get("features") ?? "{}") as Record<
+      string,
+      boolean
+    >
+    const sentFieldToggles = JSON.parse(
+      parsedRetryUrl.searchParams.get("fieldToggles") ?? "{}",
+    ) as Record<string, boolean>
+    expect(sentFeatures.brand_new_required_switch_2027).toBe(false)
+    expect(sentFieldToggles.withNewBookmarkToggle).toBe(false)
+  })
+
+  it("discovers x-web Vite/Relay route chunks, extracts providedVariables, and ignores Relay mutations", async () => {
+    const entryHtml = `
+      <!doctype html><html><head>
+        <link rel="modulepreload" href="https://abs.twimg.com/x-web/x-web/entry-client-logged-out-abc123.js" />
+      </head></html>
+    `
+    const entryJs = `
+      import "./assets/startup-vendor-999999.js";
+      import "./assets/startup-111111.js";
+      import "./assets/startup-dynamic-222222.js";
+    `
+    const startupJs = `
+      var q1={params:{id:\`LIVE_USER_BY_NAME_1\`,metadata:{},name:\`UserByScreenName\`,operationKind:\`query\`,text:null,providedVariables:{__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider:a,__relay_internal__pv__new_user_flag_2027:b}}};
+      var m1={params:{id:\`MUTATION_CREATE_TWEET\`,metadata:{},name:\`CreateTweet\`,operationKind:\`mutation\`,text:null}};
+      var m2={params:{id:\`MUTATION_FAKE_BOOKMARK\`,metadata:{},name:\`BookmarkTimeline\`,operationKind:\`mutation\`,text:null}};
+    `
+    const dynamicJs = `
+      function rHome(){a=()=>W(()=>import(\`./home-chunk.js\`));b=g(\`/home\`)({})})))()}
+      function rBm(){a=()=>W(()=>import(\`./bookmarks-chunk.js\`));b=g(\`/i/history/\`)({})})))()}
+      function rLists(){a=()=>W(()=>import(\`./lists-chunk.js\`));b=g(\`/$username/lists/\`)({})})))()}
+      function rListTl(){a=()=>W(()=>import(\`./list-tl-route.js\`));b=g(\`/i/lists/$listId/\`)({})})))()}
+      function rUserTl(){a=()=>W(()=>import(\`./user-tl-route.js\`));b=g(\`/$username/_profile/all\`)({})})))()}
+      function rDetail(){a=()=>W(()=>import(\`./detail-route.js\`));b=g(\`/$username/status/$id/\`)({})})))()}
+    `
+    expect(
+      extractXWebRouteChunkUrls(
+        dynamicJs,
+        "https://abs.twimg.com/x-web/x-web/assets/startup-dynamic-222222.js",
+        "https://x.com",
+        ["Bookmarks"],
+      ),
+    ).toEqual(["https://abs.twimg.com/x-web/x-web/assets/bookmarks-chunk.js"])
+
+    const parsedStartupOps = extractOperationsFromBundle(startupJs)
+    expect(parsedStartupOps.UserByScreenName).toEqual({
+      queryId: "LIVE_USER_BY_NAME_1",
+      wireOperationName: "UserByScreenName",
+      format: "relay",
+      featureSwitches: [],
+      fieldToggles: [],
+      providedVariables: [
+        "__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider",
+        "__relay_internal__pv__new_user_flag_2027",
+      ],
+    })
+    // Relay mutations (even with an allowlisted name) must be ignored.
+    expect(parsedStartupOps.Bookmarks).toBeUndefined()
+
+    const fetchMock = vi.fn<XFetch>(async (url, init) => {
+      if (url === "https://x.com/") {
+        expect(new Headers(init.headers).get("cookie")).toBeNull()
+        return new Response(entryHtml, { status: 200 })
+      }
+      if (url.endsWith("entry-client-logged-out-abc123.js")) return new Response(entryJs)
+      if (url.endsWith("startup-111111.js")) return new Response(startupJs)
+      if (url.endsWith("startup-dynamic-222222.js")) return new Response(dynamicJs)
+      if (url.endsWith("home-chunk.js")) {
+        return new Response(
+          `params:{id:\`LIVE_HOME_FORYOU_1\`,metadata:{},name:\`HomeTimeline\`,operationKind:\`query\`,text:null,providedVariables:{__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider:a}}
+           params:{id:\`LIVE_HOME_LATEST_1\`,metadata:{},name:\`HomeLatestTimelineQuery\`,operationKind:\`query\`,text:null,providedVariables:{__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider:a}}`,
+        )
+      }
+      if (url.endsWith("bookmarks-chunk.js")) {
+        return new Response(
+          `params:{id:\`LIVE_BOOKMARKS_1\`,metadata:{},name:\`BookmarkTimeline\`,operationKind:\`query\`,text:null,providedVariables:{__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider:a,__relay_internal__pv__extra_bm_pv:b}}`,
+        )
+      }
+      if (url.endsWith("lists-chunk.js")) {
+        return new Response(
+          `params:{id:\`LIVE_LISTS_MGMT_1\`,metadata:{},name:\`listsManagementQuery\`,operationKind:\`query\`,text:null}`,
+        )
+      }
+      if (url.endsWith("list-tl-route.js")) {
+        return new Response(`import { q } from "./list-tl-query.js";`)
+      }
+      if (url.endsWith("list-tl-query.js")) {
+        return new Response(
+          `params:{id:\`LIVE_LIST_TL_1\`,metadata:{},name:\`ListTimeline\`,operationKind:\`query\`,text:null}`,
+        )
+      }
+      if (url.endsWith("user-tl-route.js")) {
+        return new Response(`import { q } from "./user-tl-query.js";`)
+      }
+      if (url.endsWith("user-tl-query.js")) {
+        return new Response(
+          `params:{id:\`LIVE_USER_TWEETS_1\`,metadata:{},name:\`UserTweets\`,operationKind:\`query\`,text:null}`,
+        )
+      }
+      if (url.endsWith("detail-route.js")) {
+        return new Response(`import { q } from "./detail-query.js";`)
+      }
+      if (url.endsWith("detail-query.js")) {
+        return new Response(
+          `params:{id:\`LIVE_TWEET_DETAIL_1\`,metadata:{},name:\`TweetDetail\`,operationKind:\`query\`,text:null}`,
+        )
+      }
+      if (url.includes("/LIVE_BOOKMARKS_1/BookmarkTimeline")) {
+        const sentVars = JSON.parse(new URL(url).searchParams.get("variables") ?? "{}") as Record<
+          string,
+          unknown
+        >
+        expect(
+          sentVars.__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider,
+        ).toBe(true)
+        expect(sentVars.__relay_internal__pv__extra_bm_pv).toBe(false)
+        return jsonResponse(makeSimpleTimelinePayload("777", "Relay bookmark", "bookmarks"))
+      }
+      return new Response("Not Found", { status: 404 })
+    })
+
+    const { client } = setupConnectedClient(fetchMock)
+    const discovered = await client.discoverQueryIds({ force: true })
+
+    for (const op of ALLOWED_READ_ONLY_OPERATIONS) {
+      expect(discovered[op]).toBeTruthy()
+    }
+    expect(discovered).toEqual({
+      HomeTimeline: "LIVE_HOME_FORYOU_1",
+      HomeLatestTimeline: "LIVE_HOME_LATEST_1",
+      Bookmarks: "LIVE_BOOKMARKS_1",
+      UserByScreenName: "LIVE_USER_BY_NAME_1",
+      UserTweets: "LIVE_USER_TWEETS_1",
+      ListLatestTweetsTimeline: "LIVE_LIST_TL_1",
+      ListsManagementPageTimeline: "LIVE_LISTS_MGMT_1",
+      TweetDetail: "LIVE_TWEET_DETAIL_1",
+    })
+    // Must never download startup-vendor-*.js.
+    expect(fetchMock.mock.calls.some(([u]) => u.includes("startup-vendor"))).toBe(false)
+
+    const bm = await client.fetchBookmarks()
+    expect(bm.entries[0]!.id).toBe("777")
+  })
+
+  it("still runs per-operation 404 discovery for Bookmarks/Lists even after HomeTimeline already discovered within TTL, while honoring per-op cooldown", async () => {
+    let discoveryPageFetches = 0
+    const fetchMock = vi.fn<XFetch>(async (url) => {
+      if (url === "https://x.com/") {
+        discoveryPageFetches += 1
+        return new Response(
+          `<html>
+            <script src="https://abs.twimg.com/responsive-web/client-web/main.111111.js"></script>
+            <script>
+              var m = {"bundle.Bookmarks":"22222222","bundle.Lists":"33333333"};
+              var base = "https://abs.twimg.com/responsive-web/client-web/";
+            </script>
+          </html>`,
+          { status: 200 },
+        )
+      }
+      if (url.endsWith("main.111111.js")) {
+        return new Response(`{queryId:"FRESH_HOME_12345",operationName:"HomeTimeline"}`)
+      }
+      if (url.includes("bundle.Bookmarks.22222222.js")) {
+        return new Response(`{queryId:"FRESH_BM_12345",operationName:"Bookmarks"}`)
+      }
+      if (url.includes("bundle.Lists.33333333.js")) {
+        return new Response(
+          `{queryId:"FRESH_LISTS_12345",operationName:"ListsManagementPageTimeline"}`,
+        )
+      }
+      if (url.includes("/FRESH_HOME_12345/HomeTimeline")) {
+        return jsonResponse(makeSimpleTimelinePayload("1", "For You ok", "home"))
+      }
+      if (url.includes("/FRESH_BM_12345/Bookmarks")) {
+        return jsonResponse(makeSimpleTimelinePayload("2", "Bookmarks ok", "bookmarks"))
+      }
+      if (url.includes("/FRESH_LISTS_12345/ListsManagementPageTimeline")) {
+        return jsonResponse({
+          data: { viewer: { owned_lists: [{ id_str: "42", name: "Core" }] } },
+        })
+      }
+      return new Response("Not Found", { status: 404 })
+    })
+
+    const { client } = setupConnectedClient(fetchMock, {
+      queryIds: {
+        HomeTimeline: "STALE_HOME_1",
+        Bookmarks: "STALE_BM_1",
+        ListsManagementPageTimeline: "STALE_LISTS_1",
+      },
+    })
+
+    // 1. HomeTimeline 404s -> discovers HomeTimeline from main.js (NOT Bookmarks or Lists).
+    const forYou = await client.fetchForYouTimeline()
+    expect(forYou.entries[0]!.id).toBe("1")
+    expect(discoveryPageFetches).toBe(1)
+
+    // 2. Immediately (within TTL!) Bookmarks 404s -> MUST still discover Bookmarks from lazy chunk!
+    const bookmarks = await client.fetchBookmarks()
+    expect(bookmarks.entries[0]!.id).toBe("2")
+    expect(discoveryPageFetches).toBe(2)
+
+    // 3. Immediately (within TTL!) Lists 404s -> MUST still discover Lists from lazy chunk!
+    const lists = await client.fetchUserLists()
+    expect(lists).toHaveLength(1)
+    expect(lists[0]!.id).toBe("42")
+    expect(discoveryPageFetches).toBe(3)
+
+    // 4. Per-operation cooldown: if Bookmarks 404s again immediately, it must NOT loop discovery.
+    fetchMock.mockImplementationOnce(async () => new Response("Not Found", { status: 404 }))
+    await expect(client.fetchBookmarks()).rejects.toThrow(XClientError)
+    expect(discoveryPageFetches).toBe(3)
+  })
+
+  it("includes operation name and sanitized GraphQL error message on HTTP 400/422/404 without leaking secrets", async () => {
+    const fetchMock = vi.fn<XFetch>(async () =>
+      jsonResponse(
+        {
+          errors: [
+            {
+              code: "GRAPHQL_VALIDATION_FAILED",
+              message:
+                "The following features cannot be null: missing_flag_xyz (cookie auth_token=secret_auth_token_value)",
+              path: ["variable", "withIdentity"],
+            },
+          ],
+        },
+        { status: 400 },
+      ),
+    )
+
+    const { client } = setupConnectedClient(fetchMock)
+
+    let caught: unknown
+    try {
+      await client.fetchUserByScreenName("karpathy")
+    } catch (error) {
+      caught = error
+    }
+
+    expect(caught).toBeInstanceOf(XClientError)
+    const err = caught as XClientError
+    expect(err.statusCode).toBe(400)
+    expect(err.message).toContain("[UserByScreenName]")
+    expect(err.message).toContain("HTTP 400")
+    expect(err.message).toContain("missing_flag_xyz")
+    expect(err.message).toContain("variable.withIdentity")
+    expect(err.message).not.toContain("secret_auth_token_value")
+    expect(err.message).not.toContain("secret_ct0_token_value")
   })
 
   it("classifies 401/403 into XAuthExpiredError, marks session expired, and pauses subsequent polling", async () => {

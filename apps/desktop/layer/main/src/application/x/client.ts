@@ -69,16 +69,81 @@ export function isReadOnlyXOperation(
 export const X_PUBLIC_WEB_BEARER_TOKEN =
   "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA"
 
-/** Configurable fallback GraphQL queryIds; refreshed lazily via `discoverQueryIds` on 404. */
+/** Configurable fallback GraphQL queryIds (live-verified from x.com x-web bundles); refreshed lazily via `discoverQueryIds` on 404. */
 export const DEFAULT_X_GRAPHQL_QUERY_IDS: Readonly<Record<XReadOnlyOperationName, string>> = {
-  HomeLatestTimeline: "U0cMgXkDRZ5_qxPslcmrKw",
-  HomeTimeline: "HJFjzBgCs16TqxewQOeLNg",
-  Bookmarks: "xOhkmRac04YFZmOzU9PJHg",
-  UserByScreenName: "xc8f1g7BYqr6VTzTbvNlGw",
-  UserTweets: "E3opIU6bubble_UserTweets",
-  ListLatestTweetsTimeline: "2TemLyqrMpTeAmysdbnVqw",
-  ListsManagementPageTimeline: "4717069207764715520",
-  TweetDetail: "nBS-WpgA6ZG0CyNHD517Sg",
+  HomeLatestTimeline: "JtHCfcPc9h0OV8WPqDjebQ",
+  HomeTimeline: "3_cfHWg6F3IzxHNCIqnnEw",
+  Bookmarks: "QpYs2xodk8DibtWTZu8ASA",
+  UserByScreenName: "GKel4CWaF_QgTXfO5guBEA",
+  UserTweets: "5_aQPXHOvZHRYvKGfuMC-w",
+  ListLatestTweetsTimeline: "vJI2dL0WzUlL7hA7W4Tjng",
+  ListsManagementPageTimeline: "498tYt0IHvYiy1J2VikrLw",
+  TweetDetail: "iWMJEy_rWIJ0kgAUcIY2Og",
+}
+
+/** Wire GraphQL operation names used by x.com's live x-web Relay client. */
+export const DEFAULT_X_GRAPHQL_WIRE_OPERATION_NAMES: Readonly<
+  Record<XReadOnlyOperationName, string>
+> = {
+  HomeLatestTimeline: "HomeLatestTimelineQuery",
+  HomeTimeline: "HomeTimeline",
+  Bookmarks: "BookmarkTimeline",
+  UserByScreenName: "UserByScreenName",
+  UserTweets: "UserTweets",
+  ListLatestTweetsTimeline: "ListTimeline",
+  ListsManagementPageTimeline: "listsManagementQuery",
+  TweetDetail: "TweetDetail",
+}
+
+/** Strict allowlist mapping wire operation names (both live x-web Relay and legacy responsive-web) back to canonical read-only operations. */
+const WIRE_OPERATION_TO_CANONICAL: Readonly<Record<string, XReadOnlyOperationName>> = {
+  HomeLatestTimeline: "HomeLatestTimeline",
+  HomeLatestTimelineQuery: "HomeLatestTimeline",
+  HomeTimeline: "HomeTimeline",
+  Bookmarks: "Bookmarks",
+  BookmarkTimeline: "Bookmarks",
+  UserByScreenName: "UserByScreenName",
+  UserTweets: "UserTweets",
+  ListLatestTweetsTimeline: "ListLatestTweetsTimeline",
+  ListTimeline: "ListLatestTweetsTimeline",
+  ListsManagementPageTimeline: "ListsManagementPageTimeline",
+  listsManagementQuery: "ListsManagementPageTimeline",
+  TweetDetail: "TweetDetail",
+}
+
+const DEFAULT_X_RELAY_TIMELINE_PROVIDED_VARIABLE_KEYS = [
+  "__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider",
+  "__relay_internal__pv__xclientsfeaturestweetcomponentssupplementaryframeenabledrelayprovider",
+  "__relay_internal__pv__replydownvoteenabledrelayprovider",
+  "__relay_internal__pv__xclientsfeaturestweetcomponentspostctapostctafetchenabledrelayprovider",
+  "__relay_internal__pv__xclientsfeaturestweetcomponentsgrokanalyzepostrelayprovider",
+  "__relay_internal__pv__xclientsfeaturestranslationgroktranslatedpostenabledrelayprovider",
+  "__relay_internal__pv__xclientsfeaturestranslationnoteautotranslationenabledrelayprovider",
+  "__relay_internal__pv__brandpartnerlabelenabledrelayprovider",
+  "__relay_internal__pv__brandpartnerreviewenabledrelayprovider",
+  "__relay_internal__pv__xclientsfeaturestweetcomponentsmediavideochaptersfetchenabledrelayprovider",
+  "__relay_internal__pv__composerv2enabledrelayprovider",
+  "__relay_internal__pv__xclientsfeaturestweetliveeventpostcontextliveeventpostcontextenabledrelayprovider",
+  "__relay_internal__pv__xclientsfeaturestweetsportspostcontextenabledrelayprovider",
+  "__relay_internal__pv__timelineuserbioautotranslationrelayprovider",
+] as const
+
+const DEFAULT_X_RELAY_USER_PROVIDED_VARIABLE_KEYS = [
+  "__relay_internal__pv__xclientsfeaturesappviewercansendmoneyrelayprovider",
+  "__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider",
+] as const
+
+const DEFAULT_X_OPERATION_PROVIDED_VARIABLES: Readonly<
+  Record<XReadOnlyOperationName, readonly string[]>
+> = {
+  HomeLatestTimeline: DEFAULT_X_RELAY_TIMELINE_PROVIDED_VARIABLE_KEYS,
+  HomeTimeline: DEFAULT_X_RELAY_TIMELINE_PROVIDED_VARIABLE_KEYS,
+  Bookmarks: DEFAULT_X_RELAY_TIMELINE_PROVIDED_VARIABLE_KEYS,
+  UserByScreenName: DEFAULT_X_RELAY_USER_PROVIDED_VARIABLE_KEYS,
+  UserTweets: DEFAULT_X_RELAY_TIMELINE_PROVIDED_VARIABLE_KEYS,
+  ListLatestTweetsTimeline: DEFAULT_X_RELAY_TIMELINE_PROVIDED_VARIABLE_KEYS,
+  ListsManagementPageTimeline: DEFAULT_X_RELAY_TIMELINE_PROVIDED_VARIABLE_KEYS,
+  TweetDetail: DEFAULT_X_RELAY_TIMELINE_PROVIDED_VARIABLE_KEYS,
 }
 
 export const DEFAULT_X_GRAPHQL_FEATURES: Readonly<Record<string, boolean>> = {
@@ -105,6 +170,22 @@ export const DEFAULT_X_GRAPHQL_FEATURES: Readonly<Record<string, boolean>> = {
   longform_notetweets_rich_text_read_enabled: true,
   longform_notetweets_inline_media_enabled: true,
   responsive_web_enhance_cards_enabled: false,
+  profile_label_improvements_pcf_label_in_post_enabled: true,
+  rweb_video_screen_enabled: false,
+  payments_enabled: false,
+  premium_content_api_read_enabled: false,
+  responsive_web_grok_analyze_button_fetch_trends_enabled: false,
+  responsive_web_grok_analyze_post_followups_enabled: false,
+  responsive_web_jetfuel_frame: false,
+  responsive_web_grok_share_attachment_enabled: false,
+  responsive_web_grok_show_grok_translated_post: false,
+  responsive_web_grok_analysis_button_from_backend: false,
+  responsive_web_grok_image_annotation_enabled: false,
+  responsive_web_grok_imagine_annotation_enabled: false,
+  responsive_web_grok_community_note_auto_translation_is_enabled: false,
+  responsive_web_profile_redirect_enabled: false,
+  post_ctas_fetch_enabled: false,
+  responsive_web_media_download_video_enabled: false,
 }
 
 export const DEFAULT_X_USER_FEATURES: Readonly<Record<string, boolean>> = {
@@ -133,7 +214,10 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 20_000
 const DEFAULT_RATE_LIMIT_FALLBACK_MS = 15 * 60 * 1000
 const DEFAULT_QUERY_ID_CACHE_TTL_MS = 6 * 60 * 60 * 1000
 const DEFAULT_QUERY_ID_DISCOVERY_COOLDOWN_MS = 15 * 60 * 1000
-const MAX_DISCOVERY_SCRIPT_URLS = 3
+const MAX_DISCOVERY_SCRIPT_URLS = 6
+const MAX_DISCOVERY_CHUNK_URLS = 40
+const DISCOVERY_FETCH_CONCURRENCY = 6
+const MAX_ERROR_SUMMARY_LENGTH = 300
 
 const AUTH_EXPIRED_X_CODES = new Set([32, 64, 89, 239, 353])
 const VERIFICATION_X_CODES = new Set([326])
@@ -144,6 +228,17 @@ const CHALLENGE_URL_PATTERN =
 const LOGIN_URL_PATTERN = /\/(?:i\/flow\/login|login)(?:[/?#]|$)/i
 const CHALLENGE_BODY_PATTERN =
   /\b(?:arkose|funcaptcha|captcha|challenge_required|verify[_ ]your[_ ]identity|temporarily locked|automated behavior|cf-challenge|just a moment)\b/i
+
+export type XOperationWireFormat = "relay" | "legacy"
+
+export type XDiscoveredOperationMeta = {
+  queryId: string
+  wireOperationName: string
+  format: XOperationWireFormat
+  featureSwitches: string[]
+  fieldToggles: string[]
+  providedVariables: string[]
+}
 
 export type XFetch = (url: string, init: RequestInit) => Promise<Response>
 
@@ -179,8 +274,9 @@ export type XTweetDetailFetchOptions = XRequestOptions & {
 }
 
 type XGraphQLErrorEntry = {
-  code?: number
+  code?: number | string
   message?: string
+  path?: string
 }
 
 function getDefaultRuntimeFetch(): XFetch {
@@ -231,9 +327,459 @@ function extractGraphQLErrors(payload: unknown): XGraphQLErrorEntry[] {
   return errors
     .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
     .map((item) => ({
-      code: typeof item.code === "number" ? item.code : undefined,
+      code: typeof item.code === "number" || typeof item.code === "string" ? item.code : undefined,
       message: typeof item.message === "string" ? item.message : undefined,
+      path: Array.isArray(item.path)
+        ? item.path.filter((seg) => typeof seg === "string" || typeof seg === "number").join(".")
+        : undefined,
     }))
+}
+
+function defaultValueForProvidedVariable(variableName: string): boolean {
+  return variableName.toLowerCase().includes("viewerisloggedin")
+}
+
+function isAllowedPublicAssetUrl(candidate: string, allowedOriginHost: string): string | null {
+  try {
+    const parsed = new URL(candidate)
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null
+    const host = parsed.hostname.toLowerCase()
+    if (host !== "abs.twimg.com" && host !== allowedOriginHost) return null
+    return parsed.href
+  } catch {
+    return null
+  }
+}
+
+function extractBalancedBlock(source: string, openBraceIndex: number, maxLength = 4096): string {
+  if (openBraceIndex < 0 || source[openBraceIndex] !== "{") return ""
+  let depth = 0
+  let inQuote: string | null = null
+  const limit = Math.min(source.length, openBraceIndex + maxLength)
+  for (let i = openBraceIndex; i < limit; i++) {
+    const ch = source[i]!
+    if (inQuote) {
+      if (ch === "\\") {
+        i++
+        continue
+      }
+      if (ch === inQuote) inQuote = null
+      continue
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      inQuote = ch
+      continue
+    }
+    if (ch === "{") depth++
+    else if (ch === "}") {
+      depth--
+      if (depth === 0) return source.slice(openBraceIndex, i + 1)
+    }
+  }
+  return source.slice(openBraceIndex, limit)
+}
+
+function extractEnclosingObjectBlock(source: string, matchIndex: number, maxRadius = 2048): string {
+  const searchStart = Math.max(0, matchIndex - maxRadius)
+  let depth = 0
+  let openIndex = -1
+  for (let i = matchIndex; i >= searchStart; i--) {
+    const ch = source[i]!
+    if (ch === "}") depth++
+    else if (ch === "{") {
+      if (depth === 0) {
+        openIndex = i
+        break
+      }
+      depth--
+    }
+  }
+  if (openIndex < 0)
+    return source.slice(searchStart, Math.min(source.length, matchIndex + maxRadius))
+  return extractBalancedBlock(source, openIndex, maxRadius * 2)
+}
+
+function extractQuotedStringList(block: string, fieldName: string): string[] {
+  const listPattern = new RegExp(`${fieldName}\\s*:\\s*\\[([^\\]]*)\\]`)
+  const match = listPattern.exec(block)
+  if (!match?.[1]) return []
+  const items: string[] = []
+  const seen = new Set<string>()
+  const itemPattern = /["'`]([\w-]+)["'`]/g
+  let itemMatch: RegExpExecArray | null
+  while ((itemMatch = itemPattern.exec(match[1])) !== null) {
+    const val = itemMatch[1]
+    if (val && !seen.has(val)) {
+      seen.add(val)
+      items.push(val)
+    }
+  }
+  return items
+}
+
+export function extractOperationsFromBundle(
+  bundleSource: string,
+): Partial<Record<XReadOnlyOperationName, XDiscoveredOperationMeta>> {
+  const found: Partial<Record<XReadOnlyOperationName, XDiscoveredOperationMeta>> = {}
+
+  // 1. Classic responsive-web webpack definitions:
+  //    {queryId:"...",operationName:"...",metadata:{featureSwitches:[...],fieldToggles:[...]}}
+  const legacyPatterns = [
+    /queryId\s*:\s*["'`]([\w-]{8,64})["'`]\s*,\s*operationName\s*:\s*["'`](\w+)["'`]/g,
+    /operationName\s*:\s*["'`](\w+)["'`]\s*,\s*queryId\s*:\s*["'`]([\w-]{8,64})["'`]/g,
+  ]
+
+  for (const [idx, pattern] of legacyPatterns.entries()) {
+    let match: RegExpExecArray | null
+    while ((match = pattern.exec(bundleSource)) !== null) {
+      const queryId = idx === 0 ? match[1] : match[2]
+      const rawOperationName = idx === 0 ? match[2] : match[1]
+      const canonical = rawOperationName ? WIRE_OPERATION_TO_CANONICAL[rawOperationName] : undefined
+      if (!queryId || !rawOperationName || !canonical) continue
+
+      const block = extractEnclosingObjectBlock(bundleSource, match.index)
+      const featureSwitches = extractQuotedStringList(block, "featureSwitches")
+      const fieldToggles = extractQuotedStringList(block, "fieldToggles")
+
+      found[canonical] = {
+        queryId,
+        wireOperationName: rawOperationName,
+        format: "legacy",
+        featureSwitches,
+        fieldToggles,
+        providedVariables: [],
+      }
+    }
+  }
+
+  // 2. Live x-web Relay ConcreteRequest params:
+  //    params:{id:`...`,metadata:{},name:`...`,operationKind:`query`,text:null,providedVariables:{...}}
+  const relayParamsPattern = /params\s*:\s*\{\s*id\s*:\s*["'`]([\w-]{8,64})["'`]/g
+  let relayMatch: RegExpExecArray | null
+  while ((relayMatch = relayParamsPattern.exec(bundleSource)) !== null) {
+    const queryId = relayMatch[1]
+    if (!queryId) continue
+    const braceIndex = bundleSource.indexOf("{", relayMatch.index)
+    const paramsBlock = extractBalancedBlock(bundleSource, braceIndex, 4096)
+
+    // Strictly enforce read-only Relay queries; never accept mutations.
+    const kindMatch = /operationKind\s*:\s*["'`](\w+)["'`]/.exec(paramsBlock)
+    if (kindMatch?.[1] !== "query") continue
+
+    const nameMatch = /name\s*:\s*["'`](\w+)["'`]/.exec(paramsBlock)
+    const rawOperationName = nameMatch?.[1]
+    const canonical = rawOperationName ? WIRE_OPERATION_TO_CANONICAL[rawOperationName] : undefined
+    if (!rawOperationName || !canonical) continue
+
+    const providedVariables: string[] = []
+    const seenVars = new Set<string>()
+    const pvStart = paramsBlock.indexOf("providedVariables")
+    if (pvStart !== -1) {
+      const pvBrace = paramsBlock.indexOf("{", pvStart)
+      const pvBlock = extractBalancedBlock(paramsBlock, pvBrace, 3072)
+      const pvKeyPattern = /(__relay_internal__pv__\w+)/g
+      let pvMatch: RegExpExecArray | null
+      while ((pvMatch = pvKeyPattern.exec(pvBlock)) !== null) {
+        const key = pvMatch[1]
+        if (key && !seenVars.has(key)) {
+          seenVars.add(key)
+          providedVariables.push(key)
+        }
+      }
+    }
+
+    found[canonical] = {
+      queryId,
+      wireOperationName: rawOperationName,
+      format: "relay",
+      featureSwitches: [],
+      fieldToggles: [],
+      providedVariables,
+    }
+  }
+
+  return found
+}
+
+export function extractQueryIdsFromBundle(
+  bundleSource: string,
+): Partial<Record<XReadOnlyOperationName, string>> {
+  const ops = extractOperationsFromBundle(bundleSource)
+  const found: Partial<Record<XReadOnlyOperationName, string>> = {}
+  for (const [op, meta] of Object.entries(ops)) {
+    if (meta?.queryId && isReadOnlyXOperation(op)) {
+      found[op] = meta.queryId
+    }
+  }
+  return found
+}
+
+function extractEntryScriptUrlsFromHtml(
+  html: string,
+  webOrigin: string,
+): { xWebEntryUrls: string[]; legacyMainUrls: string[] } {
+  const allowedOriginHost = new URL(webOrigin).hostname.toLowerCase()
+  const xWebEntryUrls: string[] = []
+  const legacyMainUrls: string[] = []
+  const seen = new Set<string>()
+
+  const xWebPattern = /https?:\/\/[^\s"'<>]+?\/entry-client[\w.-]*\.js(?:\?[^\s"'<>]*)?/g
+  let match: RegExpExecArray | null
+  while ((match = xWebPattern.exec(html)) !== null) {
+    const safeUrl = isAllowedPublicAssetUrl(match[0], allowedOriginHost)
+    if (!safeUrl || seen.has(safeUrl)) continue
+    seen.add(safeUrl)
+    xWebEntryUrls.push(safeUrl)
+    if (xWebEntryUrls.length >= MAX_DISCOVERY_SCRIPT_URLS) break
+  }
+
+  const legacyMainPattern = /https?:\/\/[^\s"'<>]+?\/main\.[\w-]+\.js(?:\?[^\s"'<>]*)?/g
+  while ((match = legacyMainPattern.exec(html)) !== null) {
+    const safeUrl = isAllowedPublicAssetUrl(match[0], allowedOriginHost)
+    if (!safeUrl || seen.has(safeUrl)) continue
+    seen.add(safeUrl)
+    legacyMainUrls.push(safeUrl)
+    if (legacyMainUrls.length >= MAX_DISCOVERY_SCRIPT_URLS) break
+  }
+
+  return { xWebEntryUrls, legacyMainUrls }
+}
+
+const WEBPACK_OPERATION_CHUNK_KEYWORDS: Readonly<
+  Record<XReadOnlyOperationName, readonly string[]>
+> = {
+  HomeLatestTimeline: ["home", "timeline", "api", "endpoints"],
+  HomeTimeline: ["home", "timeline", "api", "endpoints"],
+  Bookmarks: ["bookmark", "history", "api", "endpoints"],
+  UserByScreenName: ["profile", "user", "api", "endpoints"],
+  UserTweets: ["profile", "user", "api", "endpoints"],
+  ListLatestTweetsTimeline: ["list", "sphere", "api", "endpoints"],
+  ListsManagementPageTimeline: ["list", "sphere", "api", "endpoints"],
+  TweetDetail: ["tweetdetail", "conversation", "status", "tweet", "api", "endpoints"],
+}
+
+export function extractWebpackChunkUrls(
+  source: string,
+  webOrigin: string,
+  targetOperations: readonly XReadOnlyOperationName[] = ALLOWED_READ_ONLY_OPERATIONS,
+): string[] {
+  const allowedOriginHost = new URL(webOrigin).hostname.toLowerCase()
+  const baseMatch =
+    /https?:\/\/[^\s"'<>]+?\/responsive-web\/client-web(?:-[\w-]+)?\//.exec(source) ??
+    /["'`](https?:\/\/[^\s"'<>]+?\/client-web(?:-[\w-]+)?\/)["'`]/.exec(source)
+  const rawBaseUrl = baseMatch?.[1] ?? baseMatch?.[0]
+  if (!rawBaseUrl) return []
+
+  const safeBaseUrl = isAllowedPublicAssetUrl(rawBaseUrl, allowedOriginHost)
+  if (!safeBaseUrl) return []
+
+  const suffix = /\+\s*["'`]\.a\.js["'`]|\+\s*["'`]a\.js["'`]/.test(source) ? "a.js" : ".js"
+  const keywords = new Set<string>()
+  for (const op of targetOperations) {
+    for (const kw of WEBPACK_OPERATION_CHUNK_KEYWORDS[op]) keywords.add(kw)
+  }
+
+  const chunkHashEntries: Array<{ name: string; hash: string; priority: number }> = []
+  const seenNames = new Set<string>()
+  const mapBlockPattern = /\{([^{}]{10,160000})\}/g
+  let blockMatch: RegExpExecArray | null
+
+  while ((blockMatch = mapBlockPattern.exec(source)) !== null) {
+    const inner = blockMatch[1]
+    if (!inner || (!inner.includes("bundle.") && !/\bapi\s*:\s*["'`]/.test(inner))) continue
+
+    const entryPattern = /(?:["'`]([^"'`]+)["'`]|([\w$.~-]+))\s*:\s*["'`]([a-f0-9]{6,20})["'`]/g
+    let entryMatch: RegExpExecArray | null
+    while ((entryMatch = entryPattern.exec(inner)) !== null) {
+      const name = entryMatch[1] ?? entryMatch[2]
+      const hash = entryMatch[3]
+      if (!name || !hash || seenNames.has(name)) continue
+      const lower = name.toLowerCase()
+      if (
+        lower.startsWith("i18n/") ||
+        lower.startsWith("ondemand.") ||
+        lower.startsWith("vendor")
+      ) {
+        continue
+      }
+      const isDirectApi = lower === "api" || lower === "endpoints"
+      const matchesKeyword = Array.from(keywords).some((kw) => lower.includes(kw))
+      if (!isDirectApi && !matchesKeyword) continue
+
+      seenNames.add(name)
+      const priority = isDirectApi ? 0 : lower.startsWith("bundle.") ? 1 : 2
+      chunkHashEntries.push({ name, hash, priority })
+    }
+  }
+
+  chunkHashEntries.sort((a, b) => a.priority - b.priority || a.name.localeCompare(b.name))
+
+  const urls: string[] = []
+  const seenUrls = new Set<string>()
+  for (const entry of chunkHashEntries) {
+    const sep = suffix.startsWith(".") ? "" : "."
+    const candidate = `${safeBaseUrl}${entry.name}.${entry.hash}${sep}${suffix}`
+    const safeUrl = isAllowedPublicAssetUrl(candidate, allowedOriginHost)
+    if (!safeUrl || seenUrls.has(safeUrl)) continue
+    seenUrls.add(safeUrl)
+    urls.push(safeUrl)
+    if (urls.length >= MAX_DISCOVERY_CHUNK_URLS) break
+  }
+
+  return urls
+}
+
+const XWEB_OPERATION_ROUTES: Readonly<Record<XReadOnlyOperationName, readonly string[]>> = {
+  HomeLatestTimeline: ["/home"],
+  HomeTimeline: ["/home"],
+  Bookmarks: ["/i/history/", "/i/history", "/i/bookmarks/", "/i/bookmarks"],
+  UserByScreenName: [],
+  UserTweets: ["/$username/_profile/all", "/$username/_profile/"],
+  ListLatestTweetsTimeline: ["/i/lists/$listId/", "/i/lists/$listId"],
+  ListsManagementPageTimeline: ["/$username/lists/", "/i/lists"],
+  TweetDetail: ["/$username/status/$id/"],
+}
+
+function extractXWebStartupUrls(
+  entrySource: string,
+  entryScriptUrl: string,
+  webOrigin: string,
+): { startupUrl: string | null; startupDynamicUrl: string | null } {
+  const allowedOriginHost = new URL(webOrigin).hostname.toLowerCase()
+  let startupUrl: string | null = null
+  let startupDynamicUrl: string | null = null
+
+  const refPattern = /["'`](\.?\/?(?:assets\/)?startup(?:-[\w-]+)?\.js)["'`]/g
+  let match: RegExpExecArray | null
+  while ((match = refPattern.exec(entrySource)) !== null) {
+    const rel = match[1]
+    if (!rel || rel.includes("startup-vendor-")) continue
+    try {
+      const resolved = new URL(rel, entryScriptUrl).href
+      const safeUrl = isAllowedPublicAssetUrl(resolved, allowedOriginHost)
+      if (!safeUrl) continue
+      if (rel.includes("startup-dynamic-")) {
+        startupDynamicUrl ??= safeUrl
+      } else {
+        startupUrl ??= safeUrl
+      }
+    } catch {
+      // Skip invalid relative paths.
+    }
+  }
+
+  return { startupUrl, startupDynamicUrl }
+}
+
+type XWebRouteChunkTarget = {
+  url: string
+  ops: XReadOnlyOperationName[]
+}
+
+function extractXWebRouteChunkTargets(
+  dynamicSource: string,
+  dynamicScriptUrl: string,
+  webOrigin: string,
+  targetOperations: readonly XReadOnlyOperationName[] = ALLOWED_READ_ONLY_OPERATIONS,
+): XWebRouteChunkTarget[] {
+  const allowedOriginHost = new URL(webOrigin).hostname.toLowerCase()
+  const opsByRoute = new Map<string, Set<XReadOnlyOperationName>>()
+  for (const op of targetOperations) {
+    for (const route of XWEB_OPERATION_ROUTES[op]) {
+      let set = opsByRoute.get(route)
+      if (!set) {
+        set = new Set<XReadOnlyOperationName>()
+        opsByRoute.set(route, set)
+      }
+      set.add(op)
+    }
+  }
+  if (opsByRoute.size === 0) return []
+
+  const opsByUrl = new Map<string, Set<XReadOnlyOperationName>>()
+  const orderedUrls: string[] = []
+
+  for (const [routePath, routeOps] of opsByRoute) {
+    const escapedPath = routePath.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    const routePattern = new RegExp(`\\b[A-Za-z_$][\\w$]*\\(["'\`]${escapedPath}["'\`]\\)`, "g")
+    let routeMatch: RegExpExecArray | null
+    while ((routeMatch = routePattern.exec(dynamicSource)) !== null) {
+      const fnStart = Math.max(0, dynamicSource.lastIndexOf("function ", routeMatch.index))
+      const blockEndIdx = dynamicSource.indexOf("})))()}", routeMatch.index)
+      const fnEnd =
+        blockEndIdx !== -1
+          ? Math.min(dynamicSource.length, blockEndIdx + 7)
+          : Math.min(dynamicSource.length, routeMatch.index + 800)
+      const block = dynamicSource.slice(fnStart, fnEnd)
+
+      const importPattern = /import\(\s*["'`](\.\/[^"'`]+\.js)["'`]\s*\)/g
+      let impMatch: RegExpExecArray | null
+      while ((impMatch = importPattern.exec(block)) !== null) {
+        const rel = impMatch[1]
+        if (!rel) continue
+        try {
+          const resolved = new URL(rel, dynamicScriptUrl).href
+          const safeUrl = isAllowedPublicAssetUrl(resolved, allowedOriginHost)
+          if (!safeUrl) continue
+          let urlOps = opsByUrl.get(safeUrl)
+          if (!urlOps) {
+            if (orderedUrls.length >= MAX_DISCOVERY_CHUNK_URLS) continue
+            urlOps = new Set<XReadOnlyOperationName>()
+            opsByUrl.set(safeUrl, urlOps)
+            orderedUrls.push(safeUrl)
+          }
+          for (const op of routeOps) urlOps.add(op)
+        } catch {
+          // Skip malformed URLs.
+        }
+      }
+    }
+  }
+
+  return orderedUrls.map((url) => ({
+    url,
+    ops: Array.from(opsByUrl.get(url)!),
+  }))
+}
+
+export function extractXWebRouteChunkUrls(
+  dynamicSource: string,
+  dynamicScriptUrl: string,
+  webOrigin: string,
+  targetOperations: readonly XReadOnlyOperationName[] = ALLOWED_READ_ONLY_OPERATIONS,
+): string[] {
+  return extractXWebRouteChunkTargets(
+    dynamicSource,
+    dynamicScriptUrl,
+    webOrigin,
+    targetOperations,
+  ).map((target) => target.url)
+}
+
+function extractRelativeModuleImports(
+  chunkSource: string,
+  chunkUrl: string,
+  webOrigin: string,
+): string[] {
+  const allowedOriginHost = new URL(webOrigin).hostname.toLowerCase()
+  const urls: string[] = []
+  const seen = new Set<string>()
+  const importPattern = /from\s*["'`](\.\/[^"'`]+\.js)["'`]/g
+  let match: RegExpExecArray | null
+  while ((match = importPattern.exec(chunkSource)) !== null) {
+    const rel = match[1]
+    if (!rel || rel.includes("startup-")) continue
+    try {
+      const resolved = new URL(rel, chunkUrl).href
+      const safeUrl = isAllowedPublicAssetUrl(resolved, allowedOriginHost)
+      if (!safeUrl || seen.has(safeUrl)) continue
+      seen.add(safeUrl)
+      urls.push(safeUrl)
+    } catch {
+      // Skip malformed URLs.
+    }
+  }
+  return urls
 }
 
 function combineAbortSignals(
@@ -269,54 +815,6 @@ function combineAbortSignals(
   }
 }
 
-export function extractQueryIdsFromBundle(
-  bundleSource: string,
-): Partial<Record<XReadOnlyOperationName, string>> {
-  const found: Partial<Record<XReadOnlyOperationName, string>> = {}
-  const patterns = [
-    /queryId\s*:\s*["']([\w-]{8,64})["']\s*,\s*operationName\s*:\s*["'](\w+)["']/g,
-    /operationName\s*:\s*["'](\w+)["']\s*,\s*queryId\s*:\s*["']([\w-]{8,64})["']/g,
-  ]
-
-  for (const [idx, pattern] of patterns.entries()) {
-    let match: RegExpExecArray | null
-    while ((match = pattern.exec(bundleSource)) !== null) {
-      const queryId = idx === 0 ? match[1] : match[2]
-      const operationName = idx === 0 ? match[2] : match[1]
-      if (queryId && operationName && isReadOnlyXOperation(operationName)) {
-        found[operationName] = queryId
-      }
-    }
-  }
-
-  return found
-}
-
-function extractMainScriptUrls(html: string, webOrigin: string): string[] {
-  const allowedOriginHost = new URL(webOrigin).hostname.toLowerCase()
-  const urls: string[] = []
-  const seen = new Set<string>()
-  const scriptPattern = /https?:\/\/[^\s"'<>]+?\/main\.[\w-]+\.js(?:\?[^\s"'<>]*)?/g
-
-  let match: RegExpExecArray | null
-  while ((match = scriptPattern.exec(html)) !== null) {
-    const candidate = match[0]
-    try {
-      const parsed = new URL(candidate)
-      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") continue
-      const host = parsed.hostname.toLowerCase()
-      if (host !== "abs.twimg.com" && host !== allowedOriginHost) continue
-      if (seen.has(parsed.href)) continue
-      seen.add(parsed.href)
-      urls.push(parsed.href)
-      if (urls.length >= MAX_DISCOVERY_SCRIPT_URLS) break
-    } catch {
-      // Skip malformed URL candidates.
-    }
-  }
-  return urls
-}
-
 export class XClient {
   private readonly sessionStore: XSessionStore
   private readonly customFetch?: XFetch
@@ -332,8 +830,13 @@ export class XClient {
   private readonly now: () => number
 
   private readonly queryIds: Record<XReadOnlyOperationName, string>
-  private queryIdsDiscoveredAt = 0
-  private lastDiscoveryAttemptAt = 0
+  private readonly wireOperationNames: Record<XReadOnlyOperationName, string>
+  private readonly operationFormats: Record<XReadOnlyOperationName, XOperationWireFormat>
+  private readonly providedVariablesByOp = new Map<XReadOnlyOperationName, string[]>()
+  private readonly fieldTogglesByOp = new Map<XReadOnlyOperationName, string[]>()
+  private readonly discoveredAtByOp = new Map<XReadOnlyOperationName, number>()
+  private readonly lastDiscoveryAttemptByOp = new Map<XReadOnlyOperationName, number>()
+  private lastFullDiscoveryAttemptAt = 0
   private readonly lastBackgroundPollBySource = new Map<string, number>()
   private readonly userIdByHandleCache = new Map<string, { userId: string; cachedAt: number }>()
 
@@ -359,6 +862,22 @@ export class XClient {
       ...DEFAULT_X_GRAPHQL_QUERY_IDS,
       ...options.queryIds,
     }
+    this.wireOperationNames = {
+      ...DEFAULT_X_GRAPHQL_WIRE_OPERATION_NAMES,
+    }
+    this.operationFormats = {
+      HomeLatestTimeline: "relay",
+      HomeTimeline: "relay",
+      Bookmarks: "relay",
+      UserByScreenName: "relay",
+      UserTweets: "relay",
+      ListLatestTweetsTimeline: "relay",
+      ListsManagementPageTimeline: "relay",
+      TweetDetail: "relay",
+    }
+    for (const op of ALLOWED_READ_ONLY_OPERATIONS) {
+      this.providedVariablesByOp.set(op, [...DEFAULT_X_OPERATION_PROVIDED_VARIABLES[op]])
+    }
   }
 
   getStatus(): XAccountStatus {
@@ -367,6 +886,14 @@ export class XClient {
 
   getQueryId(operationName: XReadOnlyOperationName): string {
     return this.queryIds[operationName]
+  }
+
+  getWireOperationName(operationName: XReadOnlyOperationName): string {
+    return this.wireOperationNames[operationName]
+  }
+
+  getFeatures(): Readonly<Record<string, boolean>> {
+    return { ...this.features }
   }
 
   canPollSource(
@@ -546,6 +1073,7 @@ export class XClient {
     bodyText: string,
     parsedBody: unknown,
     credentials: XSessionCredentials,
+    operationName?: string,
   ): never {
     const { status } = response
     const location = response.headers.get("location") ?? ""
@@ -556,7 +1084,11 @@ export class XClient {
       .map((item) => item.code)
       .filter((code): code is number => typeof code === "number")
     const xErrorSummary = xErrors
-      .map((item) => item.message)
+      .map((item) => {
+        const msg = item.message?.trim()
+        if (!msg) return null
+        return item.path ? `${msg} (${item.path})` : msg
+      })
       .filter(Boolean)
       .join("; ")
 
@@ -612,8 +1144,14 @@ export class XClient {
       throw new XAuthExpiredError(msg, { statusCode: status, xErrorCodes })
     }
 
-    const safeSummary = redactXSecrets(xErrorSummary || `HTTP ${status}`, credentials)
-    throw new XClientError("X_HTTP_ERROR", `X 请求失败（${safeSummary}）`, {
+    const detail = xErrorSummary ? `HTTP ${status}: ${xErrorSummary}` : `HTTP ${status}`
+    const redacted = redactXSecrets(detail, credentials)
+    const safeSummary =
+      redacted.length > MAX_ERROR_SUMMARY_LENGTH
+        ? `${redacted.slice(0, MAX_ERROR_SUMMARY_LENGTH - 1)}…`
+        : redacted
+    const opPrefix = operationName ? ` [${operationName}]` : ""
+    throw new XClientError("X_HTTP_ERROR", `X 请求失败${opPrefix}（${safeSummary}）`, {
       statusCode: status,
       xErrorCodes,
     })
@@ -630,68 +1168,310 @@ export class XClient {
     )
   }
 
+  private applyDiscoveredOperations(
+    discoveredMeta: Partial<Record<XReadOnlyOperationName, XDiscoveredOperationMeta>>,
+    nowMs: number,
+  ): Partial<Record<XReadOnlyOperationName, string>> {
+    const discoveredIds: Partial<Record<XReadOnlyOperationName, string>> = {}
+
+    for (const [op, meta] of Object.entries(discoveredMeta)) {
+      if (!meta?.queryId || !isReadOnlyXOperation(op)) continue
+      this.queryIds[op] = meta.queryId
+      this.wireOperationNames[op] = meta.wireOperationName
+      this.operationFormats[op] = meta.format
+      this.discoveredAtByOp.set(op, nowMs)
+      discoveredIds[op] = meta.queryId
+
+      for (const flag of meta.featureSwitches) {
+        if (!(flag in this.features)) {
+          this.features[flag] = false
+        }
+      }
+      if (meta.fieldToggles.length > 0) {
+        this.fieldTogglesByOp.set(op, [...meta.fieldToggles])
+      }
+      if (meta.providedVariables.length > 0) {
+        this.providedVariablesByOp.set(op, [...meta.providedVariables])
+      }
+    }
+
+    return discoveredIds
+  }
+
+  private buildProvidedVariablesFor(
+    operationName: XReadOnlyOperationName,
+  ): Record<string, boolean> {
+    const keys =
+      this.providedVariablesByOp.get(operationName) ??
+      DEFAULT_X_OPERATION_PROVIDED_VARIABLES[operationName]
+    const result: Record<string, boolean> = {}
+    for (const key of keys) {
+      result[key] = defaultValueForProvidedVariable(key)
+    }
+    return result
+  }
+
+  private buildFieldTogglesFor(
+    operationName: XReadOnlyOperationName,
+    explicitToggles?: Record<string, boolean>,
+  ): Record<string, boolean> | undefined {
+    const discovered = this.fieldTogglesByOp.get(operationName)
+    if (!explicitToggles && (!discovered || discovered.length === 0)) {
+      return undefined
+    }
+    const merged: Record<string, boolean> = {}
+    if (discovered) {
+      for (const key of discovered) {
+        merged[key] = key in DEFAULT_X_FIELD_TOGGLES ? DEFAULT_X_FIELD_TOGGLES[key]! : false
+      }
+    }
+    if (explicitToggles) {
+      Object.assign(merged, explicitToggles)
+    }
+    return merged
+  }
+
   /**
-   * Read-only discovery of current GraphQL queryIds from X's public frontend JS bundle.
-   * Respects TTL and cooldown; never sends auth cookies to public static assets.
+   * Read-only discovery of current GraphQL queryIds, featureSwitches, fieldToggles,
+   * and Relay providedVariables from X's public frontend JS bundles (supporting both
+   * live `x-web` Vite/Relay ESM chunks and classic `responsive-web` webpack chunks).
+   * Respects per-operation TTL and cooldown; never sends auth cookies to public static assets.
    */
   async discoverQueryIds(
-    options?: { force?: boolean } & XRequestOptions,
+    options?: {
+      force?: boolean
+      targetOperation?: XReadOnlyOperationName
+      failingQueryId?: string
+    } & XRequestOptions,
   ): Promise<Partial<Record<XReadOnlyOperationName, string>>> {
     const nowMs = this.now()
-    if (
-      !options?.force &&
-      this.queryIdsDiscoveredAt > 0 &&
-      nowMs - this.queryIdsDiscoveredAt < this.queryIdCacheTtlMs
-    ) {
-      return { ...this.queryIds }
-    }
-    if (
-      !options?.force &&
-      this.lastDiscoveryAttemptAt > 0 &&
-      nowMs - this.lastDiscoveryAttemptAt < this.queryIdDiscoveryCooldownMs
-    ) {
-      return {}
+    const targetOp = options?.targetOperation
+
+    if (targetOp) {
+      const discoveredAt = this.discoveredAtByOp.get(targetOp) ?? 0
+      const isFreshAndDifferent =
+        discoveredAt > 0 &&
+        nowMs - discoveredAt < this.queryIdCacheTtlMs &&
+        (!options?.failingQueryId || this.queryIds[targetOp] !== options.failingQueryId)
+      if (!options?.force && isFreshAndDifferent) {
+        return { [targetOp]: this.queryIds[targetOp] }
+      }
+
+      const lastAttemptAt = this.lastDiscoveryAttemptByOp.get(targetOp) ?? 0
+      if (
+        !options?.force &&
+        lastAttemptAt > 0 &&
+        nowMs - lastAttemptAt < this.queryIdDiscoveryCooldownMs
+      ) {
+        return {}
+      }
+      this.lastDiscoveryAttemptByOp.set(targetOp, nowMs)
+    } else {
+      const allFresh = ALLOWED_READ_ONLY_OPERATIONS.every((op) => {
+        const discoveredAt = this.discoveredAtByOp.get(op) ?? 0
+        return discoveredAt > 0 && nowMs - discoveredAt < this.queryIdCacheTtlMs
+      })
+      if (!options?.force && allFresh) {
+        return { ...this.queryIds }
+      }
+      if (
+        !options?.force &&
+        this.lastFullDiscoveryAttemptAt > 0 &&
+        nowMs - this.lastFullDiscoveryAttemptAt < this.queryIdDiscoveryCooldownMs
+      ) {
+        return {}
+      }
+      this.lastFullDiscoveryAttemptAt = nowMs
     }
 
-    this.lastDiscoveryAttemptAt = nowMs
+    const targetOps: XReadOnlyOperationName[] = targetOp
+      ? [targetOp]
+      : ALLOWED_READ_ONLY_OPERATIONS.filter((op) => {
+          if (options?.force) return true
+          const discoveredAt = this.discoveredAtByOp.get(op) ?? 0
+          return discoveredAt === 0 || nowMs - discoveredAt >= this.queryIdCacheTtlMs
+        })
 
-    const publicHeaders = new Headers({
+    const missingOps = new Set<XReadOnlyOperationName>(targetOps)
+    const userAgent =
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    const publicHtmlHeaders = new Headers({
       Accept: "text/html,application/xhtml+xml,*/*;q=0.8",
-      "User-Agent":
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "User-Agent": userAgent,
+    })
+    const publicJsHeaders = new Headers({
+      Accept: "application/javascript,*/*;q=0.8",
+      "User-Agent": userAgent,
     })
 
-    const pageResp = await this.executeReadOnlyGet(`${this.webOrigin}/`, publicHeaders, options)
+    const pageResp = await this.executeReadOnlyGet(`${this.webOrigin}/`, publicHtmlHeaders, options)
     if (!pageResp.ok) {
       return {}
     }
 
     const html = await pageResp.text()
-    const scriptUrls = extractMainScriptUrls(html, this.webOrigin)
-    const discovered: Partial<Record<XReadOnlyOperationName, string>> = {}
+    const discoveredMeta: Partial<Record<XReadOnlyOperationName, XDiscoveredOperationMeta>> = {}
+    const visitedUrls = new Set<string>()
+    let fetchedChunks = 0
 
-    for (const scriptUrl of scriptUrls) {
-      const jsHeaders = new Headers({
-        Accept: "application/javascript,*/*;q=0.8",
-        "User-Agent": publicHeaders.get("User-Agent")!,
-      })
-      const jsResp = await this.executeReadOnlyGet(scriptUrl, jsHeaders, options)
-      if (!jsResp.ok) continue
-      const source = await jsResp.text()
-      Object.assign(discovered, extractQueryIdsFromBundle(source))
-    }
-
-    for (const [op, id] of Object.entries(discovered)) {
-      if (id && isReadOnlyXOperation(op)) {
-        this.queryIds[op] = id
+    const recordFromSource = (source: string) => {
+      const extracted = extractOperationsFromBundle(source)
+      for (const [op, meta] of Object.entries(extracted)) {
+        if (!meta || !isReadOnlyXOperation(op)) continue
+        discoveredMeta[op] = meta
+        missingOps.delete(op)
       }
     }
 
-    if (Object.keys(discovered).length > 0) {
-      this.queryIdsDiscoveredAt = nowMs
+    const fetchPublicScript = async (url: string): Promise<string | null> => {
+      if (visitedUrls.has(url)) return null
+      visitedUrls.add(url)
+      const resp = await this.executeReadOnlyGet(url, publicJsHeaders, options)
+      if (!resp.ok) return null
+      return resp.text()
     }
 
-    return discovered
+    const { xWebEntryUrls, legacyMainUrls } = extractEntryScriptUrlsFromHtml(html, this.webOrigin)
+
+    // Path A: Live x-web (Vite ESM + Relay) discovery
+    for (const entryUrl of xWebEntryUrls) {
+      if (missingOps.size === 0) break
+      const entrySource = await fetchPublicScript(entryUrl)
+      if (!entrySource) continue
+      recordFromSource(entrySource)
+
+      const { startupUrl, startupDynamicUrl } = extractXWebStartupUrls(
+        entrySource,
+        entryUrl,
+        this.webOrigin,
+      )
+
+      if (startupUrl || startupDynamicUrl) {
+        const [startupSource, dynamicSource] = await Promise.all([
+          startupUrl && missingOps.size > 0 ? fetchPublicScript(startupUrl) : Promise.resolve(null),
+          startupDynamicUrl && missingOps.size > 0
+            ? fetchPublicScript(startupDynamicUrl)
+            : Promise.resolve(null),
+        ])
+        if (startupSource) recordFromSource(startupSource)
+        if (dynamicSource) recordFromSource(dynamicSource)
+
+        if (dynamicSource && startupDynamicUrl && missingOps.size > 0) {
+          const routeTargets = extractXWebRouteChunkTargets(
+            dynamicSource,
+            startupDynamicUrl,
+            this.webOrigin,
+            Array.from(missingOps),
+          )
+
+          const secondHopByUrl = new Map<string, Set<XReadOnlyOperationName>>()
+          const secondHopUrls: string[] = []
+
+          const runChunkBatch = async (
+            items: XWebRouteChunkTarget[],
+            collectSecondHop: boolean,
+          ) => {
+            let cursor = 0
+            while (
+              cursor < items.length &&
+              missingOps.size > 0 &&
+              fetchedChunks < MAX_DISCOVERY_CHUNK_URLS
+            ) {
+              const batch: XWebRouteChunkTarget[] = []
+              while (
+                cursor < items.length &&
+                batch.length < DISCOVERY_FETCH_CONCURRENCY &&
+                fetchedChunks + batch.length < MAX_DISCOVERY_CHUNK_URLS
+              ) {
+                const candidate = items[cursor++]!
+                if (visitedUrls.has(candidate.url)) continue
+                if (!candidate.ops.some((op) => missingOps.has(op))) continue
+                batch.push(candidate)
+              }
+              if (batch.length === 0) break
+
+              fetchedChunks += batch.length
+              const sources = await Promise.all(
+                batch.map(async (item) => ({
+                  item,
+                  source: await fetchPublicScript(item.url),
+                })),
+              )
+
+              for (const { item, source } of sources) {
+                if (!source) continue
+                recordFromSource(source)
+                if (!collectSecondHop) continue
+                const stillMissingOps = item.ops.filter((op) => missingOps.has(op))
+                if (stillMissingOps.length === 0) continue
+                for (const subUrl of extractRelativeModuleImports(
+                  source,
+                  item.url,
+                  this.webOrigin,
+                )) {
+                  if (visitedUrls.has(subUrl)) continue
+                  let opsSet = secondHopByUrl.get(subUrl)
+                  if (!opsSet) {
+                    opsSet = new Set<XReadOnlyOperationName>()
+                    secondHopByUrl.set(subUrl, opsSet)
+                    secondHopUrls.push(subUrl)
+                  }
+                  for (const op of stillMissingOps) opsSet.add(op)
+                }
+              }
+            }
+          }
+
+          await runChunkBatch(routeTargets, true)
+
+          if (missingOps.size > 0 && secondHopUrls.length > 0) {
+            const secondHopTargets: XWebRouteChunkTarget[] = secondHopUrls.map((url) => ({
+              url,
+              ops: Array.from(secondHopByUrl.get(url)!),
+            }))
+            await runChunkBatch(secondHopTargets, false)
+          }
+        }
+      }
+    }
+
+    // Path B: Classic responsive-web webpack bundle & lazy chunk-map discovery
+    if (missingOps.size > 0) {
+      const webpackSources: string[] = [html]
+      for (const mainUrl of legacyMainUrls) {
+        if (missingOps.size === 0) break
+        const mainSource = await fetchPublicScript(mainUrl)
+        if (!mainSource) continue
+        recordFromSource(mainSource)
+        webpackSources.push(mainSource)
+      }
+
+      if (missingOps.size > 0) {
+        const chunkUrls: string[] = []
+        const seenChunkUrls = new Set<string>()
+        for (const src of webpackSources) {
+          for (const chunkUrl of extractWebpackChunkUrls(
+            src,
+            this.webOrigin,
+            Array.from(missingOps),
+          )) {
+            if (visitedUrls.has(chunkUrl) || seenChunkUrls.has(chunkUrl)) continue
+            seenChunkUrls.add(chunkUrl)
+            chunkUrls.push(chunkUrl)
+          }
+        }
+
+        for (const chunkUrl of chunkUrls) {
+          if (missingOps.size === 0 || fetchedChunks >= MAX_DISCOVERY_CHUNK_URLS) break
+          const chunkSource = await fetchPublicScript(chunkUrl)
+          if (!chunkSource) continue
+          fetchedChunks += 1
+          recordFromSource(chunkSource)
+        }
+      }
+    }
+
+    return this.applyDiscoveredOperations(discoveredMeta, nowMs)
   }
 
   /**
@@ -709,29 +1489,58 @@ export class XClient {
     this.assertReadOnlyOperation(operationName)
     const credentials = this.assertSessionReady()
 
-    const sendOnce = async (queryId: string) => {
+    const sendOnce = async (
+      queryId: string,
+      wireOperationName: string,
+      format: XOperationWireFormat,
+    ) => {
       const params = new URLSearchParams()
-      params.set("variables", JSON.stringify(variables))
-      params.set("features", JSON.stringify(options?.features ?? this.features))
-      if (options?.fieldToggles) {
-        params.set("fieldToggles", JSON.stringify(options.fieldToggles))
+      const requestVariables =
+        format === "relay"
+          ? { ...this.buildProvidedVariablesFor(operationName), ...variables }
+          : variables
+      params.set("variables", JSON.stringify(requestVariables))
+
+      if (format === "legacy" || options?.features) {
+        params.set("features", JSON.stringify(options?.features ?? this.features))
       }
 
-      const url = `${this.baseUrl}/${encodeURIComponent(queryId)}/${operationName}?${params.toString()}`
+      const fieldToggles = this.buildFieldTogglesFor(operationName, options?.fieldToggles)
+      if (fieldToggles && (format === "legacy" || options?.fieldToggles)) {
+        params.set("fieldToggles", JSON.stringify(fieldToggles))
+      }
+
+      const url = `${this.baseUrl}/${encodeURIComponent(queryId)}/${encodeURIComponent(wireOperationName)}?${params.toString()}`
       const headers = this.buildAuthenticatedHeaders(credentials)
       return this.executeReadOnlyGet(url, headers, options)
     }
 
     let queryId = this.queryIds[operationName]
-    let response = await sendOnce(queryId)
+    let wireName = this.wireOperationNames[operationName]
+    let format = this.operationFormats[operationName]
+    let response = await sendOnce(queryId, wireName, format)
 
-    // If X rotated the GraphQL queryId hash (HTTP 404), attempt one read-only asset discovery.
+    // If X rotated the GraphQL queryId hash (HTTP 404), attempt targeted read-only asset discovery.
     if (response.status === 404) {
-      const discovered = await this.discoverQueryIds(options)
+      const discovered = await this.discoverQueryIds({
+        ...options,
+        targetOperation: operationName,
+        failingQueryId: queryId,
+      })
       const nextQueryId = discovered[operationName]
-      if (nextQueryId && nextQueryId !== queryId) {
+      const nextWireName = this.wireOperationNames[operationName]
+      const nextFormat = this.operationFormats[operationName]
+      if (nextQueryId && (nextQueryId !== queryId || nextWireName !== wireName)) {
         queryId = nextQueryId
-        response = await sendOnce(queryId)
+        wireName = nextWireName
+        format = nextFormat
+        response = await sendOnce(queryId, wireName, format)
+      }
+
+      // Compatibility fallback when an endpoint/mock serves the canonical legacy operation name
+      // (e.g. `Bookmarks` / `ListsManagementPageTimeline`) instead of x-web's Relay wire alias.
+      if (response.status === 404 && wireName !== operationName) {
+        response = await sendOnce(queryId, operationName, "legacy")
       }
     }
 
@@ -746,12 +1555,18 @@ export class XClient {
     }
 
     if (!response.ok) {
-      this.classifyAndPauseOnErrorResponse(response, bodyText, parsedBody, credentials)
+      this.classifyAndPauseOnErrorResponse(
+        response,
+        bodyText,
+        parsedBody,
+        credentials,
+        operationName,
+      )
     }
 
     if (parsedBody === null) {
       if (this.isNonJsonChallengeOrLogin(response, bodyText)) {
-        this.classifyAndPauseOnErrorResponse(response, bodyText, null, credentials)
+        this.classifyAndPauseOnErrorResponse(response, bodyText, null, credentials, operationName)
       }
       throw new XClientError("X_PARSE_ERROR", "X 返回了非 JSON 响应")
     }
@@ -772,7 +1587,13 @@ export class XClient {
       )
 
       if (hasFatalCode || !hasUsableData) {
-        this.classifyAndPauseOnErrorResponse(response, bodyText, parsedBody, credentials)
+        this.classifyAndPauseOnErrorResponse(
+          response,
+          bodyText,
+          parsedBody,
+          credentials,
+          operationName,
+        )
       }
     }
 
@@ -786,6 +1607,7 @@ export class XClient {
 
     const variables: Record<string, unknown> = {
       count: options.count ?? 40,
+      enableRanking: false,
       includePromotedContent: false,
       latestControlAvailable: true,
       requestContext: "launch",
@@ -840,6 +1662,8 @@ export class XClient {
     const payload = await this.requestGraphQL(
       "UserByScreenName",
       {
+        screenName: normalized,
+        withIdentity: true,
         screen_name: normalized,
         withSafetyModeUserFields: true,
       },
@@ -887,8 +1711,10 @@ export class XClient {
     }
 
     const variables: Record<string, unknown> = {
+      ...(normalizedHandle ? { screenName: normalizedHandle } : {}),
       userId,
       count: options.count ?? 40,
+      sortByMostLiked: false,
       includePromotedContent: false,
       withQuickPromoteEligibilityTweetFields: false,
       withVoice: true,
@@ -989,6 +1815,8 @@ export class XClient {
 
     const variables: Record<string, unknown> = {
       focalTweetId: tweetId,
+      withFocalTweet: !options.cursor,
+      withRuxInjections: false,
       with_rux_injections: false,
       rankingMode: "Relevance",
       includePromotedContent: false,
