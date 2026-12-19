@@ -1,0 +1,427 @@
+import { afterEach, describe, expect, it, vi } from "vitest"
+
+import { readability, readabilityFromHtml } from "./index"
+
+const SVG_PLACEHOLDER =
+  "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%201%201'%3E%3C/svg%3E"
+const GIF_PLACEHOLDER =
+  "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+const PNG_PLACEHOLDER =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+
+const longProse =
+  "This is a regular prose article paragraph with plenty of readable content for Mozilla Readability to score cleanly. ".repeat(
+    10,
+  )
+
+describe("readability lazy image promotion", () => {
+  it("promotes data-src, data-lazy-src, data-original, data-actualsrc, and data-url in priority order", () => {
+    const html = `<!doctype html>
+<html>
+  <head><title>Lazy Image Priority</title></head>
+  <body>
+    <article>
+      <p>${longProse}</p>
+      <img id="p1" decoding="async" class="aligncenter lazy" src="${SVG_PLACEHOLDER}" data-src="https://kul.misskon.com/uploads/from-data-src.webp" data-lazy-src="https://kul.misskon.com/uploads/ignored.webp" alt="one">
+      <img id="p2" src="${GIF_PLACEHOLDER}" data-lazy-src="//cdn.example.com/uploads/from-lazy-src.webp" data-original="/ignored.webp" alt="two">
+      <img id="p3" src="https://example.com/wp-content/themes/x/blank.gif" data-original="/uploads/from-original.jpg" data-actualsrc="/ignored2.jpg" alt="three">
+      <img id="p4" src="" data-actualsrc="images/from-actualsrc.png" data-url="/ignored3.png" alt="four">
+      <img id="p5" src="about:blank" data-url="https://cdn.example.com/from-data-url.webp" alt="five">
+      <img id="p6" src="${PNG_PLACEHOLDER}" data-src="https://example.com/1x1.trans.gif" data-original="https://cdn.example.com/skip-spacer-to-original.webp" alt="six">
+      <img id="real" src="https://cdn.example.com/already-real.webp" data-src="https://cdn.example.com/should-not-override.webp" alt="real">
+    </article>
+  </body>
+</html>`
+
+    const parsed = readabilityFromHtml("https://example.com/posts/gallery/", html)
+    expect(parsed).not.toBeNull()
+    const content = parsed?.content ?? ""
+
+    expect(content).toContain('src="https://kul.misskon.com/uploads/from-data-src.webp"')
+    expect(content).toContain('src="https://cdn.example.com/uploads/from-lazy-src.webp"')
+    expect(content).toContain('src="https://example.com/uploads/from-original.jpg"')
+    expect(content).toContain('src="https://example.com/posts/gallery/images/from-actualsrc.png"')
+    expect(content).toContain('src="https://cdn.example.com/from-data-url.webp"')
+    expect(content).toContain('src="https://cdn.example.com/skip-spacer-to-original.webp"')
+    expect(content).toContain('src="https://cdn.example.com/already-real.webp"')
+    expect(content).not.toContain("should-not-override.webp")
+    expect(content).not.toContain(SVG_PLACEHOLDER)
+    expect(content).not.toContain(GIF_PLACEHOLDER)
+  })
+
+  it("promotes data-srcset and data-lazy-srcset when srcset is absent and resolves relative URLs", () => {
+    const html = `<!doctype html>
+<html>
+  <head><title>Lazy Srcset</title></head>
+  <body>
+    <article>
+      <p>${longProse}</p>
+      <img src="${SVG_PLACEHOLDER}" data-src="/uploads/main.webp" data-srcset="/uploads/main-400.webp 400w, //cdn.example.com/cdn-cgi/image/w=800,q=85/main.webp 800w" alt="srcset-1">
+      <img src="${GIF_PLACEHOLDER}" data-lazy-srcset="photos/p-1x.jpg 1x, photos/p-2x.jpg 2x" alt="srcset-2">
+    </article>
+  </body>
+</html>`
+
+    const parsed = readabilityFromHtml("https://example.com/blog/entry/", html)
+    expect(parsed).not.toBeNull()
+    const content = parsed?.content ?? ""
+
+    expect(content).toContain(
+      'srcset="https://example.com/uploads/main-400.webp 400w, https://cdn.example.com/cdn-cgi/image/w=800,q=85/main.webp 800w"',
+    )
+    expect(content).toContain(
+      'srcset="https://example.com/blog/entry/photos/p-1x.jpg 1x, https://example.com/blog/entry/photos/p-2x.jpg 2x"',
+    )
+    // When only data-lazy-srcset exists and src is a placeholder, src also promotes to the first safe URL.
+    expect(content).toContain('src="https://example.com/blog/entry/photos/p-1x.jpg"')
+  })
+
+  it("blocks javascript:, vbscript:, obfuscated schemes, and data:text/html in lazy attributes and HTML", () => {
+    const html = `<!doctype html>
+<html>
+  <head><title>XSS Guard</title></head>
+  <body>
+    <article>
+      <p>${longProse}</p>
+      <img src="${SVG_PLACEHOLDER}" data-src="javascript:alert(1)" onerror="alert(2)" alt="xss1">
+      <img src="${SVG_PLACEHOLDER}" data-src="  JaVa\tScRiPt:alert(3)" alt="xss2">
+      <img src="${SVG_PLACEHOLDER}" data-lazy-src="vbscript:msgbox(1)" alt="xss3">
+      <img src="${SVG_PLACEHOLDER}" data-original="data:text/html,&lt;script&gt;alert(4)&lt;/script&gt;" alt="xss4">
+      <img src="${SVG_PLACEHOLDER}" data-srcset="javascript:alert(5) 1x, https://cdn.example.com/safe.webp 2x" alt="xss5">
+      <a href="javascript:alert(6)">click</a>
+      <script>window.__pwned = true</script>
+    </article>
+  </body>
+</html>`
+
+    const parsed = readabilityFromHtml("https://example.com/security/", html)
+    expect(parsed).not.toBeNull()
+    const content = parsed?.content ?? ""
+
+    expect(content).not.toMatch(/javascript:/i)
+    expect(content).not.toMatch(/vbscript:/i)
+    expect(content).not.toMatch(/data:text\/html/i)
+    expect(content).not.toMatch(/onerror/i)
+    expect(content).not.toMatch(/<script/i)
+    expect(content).toContain("https://cdn.example.com/safe.webp")
+  })
+})
+
+describe("readability image-heavy article recovery and footer guard", () => {
+  it("recovers all lazy images from a MissKON-style photo gallery instead of falling back to footer-widgets-box", () => {
+    const galleryImages = Array.from({ length: 12 }, (_, index) => {
+      const n = String(index + 1).padStart(2, "0")
+      return `<p><a href="https://kul.misskon.com/uploads/2026/05/${n}.webp"><img decoding="async" class="aligncenter lazy" src="${SVG_PLACEHOLDER}" data-src="https://kul.misskon.com/uploads/2026/05/${n}.webp" alt="Photo ${n}" width="1200" height="1800" onerror="alert(${index})"></a></p>`
+    }).join("\n")
+
+    const html = `<!doctype html>
+<html lang="en" dir="ltr">
+  <head>
+    <title>[Vol.123] Spring Gallery - MissKON</title>
+    <meta property="og:site_name" content="MissKON">
+    <meta property="article:published_time" content="2026-05-10T08:00:00Z">
+    <meta property="article:modified_time" content="2026-05-11T09:30:00Z">
+  </head>
+  <body class="post-template-default single single-post right-sidebar">
+    <header>
+      <nav id="main-nav"><a href="/">Home</a><a href="/tags">Tags</a></nav>
+    </header>
+    <div id="main-content" class="container has-sidebar">
+      <div class="content">
+        <article id="the-post" class="post-listing post-12345">
+          <div class="post-inner">
+            <h1 class="name post-title entry-title"><span>[Vol.123] Spring Gallery</span></h1>
+            <div class="entry">
+              <div class="e3lan e3lan-post"><a href="https://ads.example/banner">Sponsored Banner</a></div>
+              <div class="ad-slot"><span>Sponsored ad text</span></div>
+              <script>alert("xss-inside-gallery")</script>
+              <style>.entry { display: none; }</style>
+              ${galleryImages}
+              <div class="share-post"><a href="https://share.example/x">Share on X</a></div>
+            </div>
+          </div>
+        </article>
+        <section id="related_posts" class="related-posts">
+          <article><img src="https://kul.misskon.com/uploads/related-1.webp"><img src="https://kul.misskon.com/uploads/related-2.webp"></article>
+        </section>
+        <div id="comments" class="comments-area"><p>User comment here</p></div>
+      </div>
+      <aside id="sidebar" class="sidebar-primary">
+        <div class="widget">
+          <img src="https://kul.misskon.com/uploads/sidebar-1.webp">
+          <img src="https://kul.misskon.com/uploads/sidebar-2.webp">
+        </div>
+      </aside>
+    </div>
+    <footer id="theme-footer">
+      <div id="footer-second" class="footer-widgets-box">
+        <p>We only use one domain name, MissKON.com. Please bookmark our official site and beware of fake clones. All images are collected from the internet for sharing and appreciation only. Contact us if any content infringes your copyright and we will remove it promptly.</p>
+      </div>
+    </footer>
+  </body>
+</html>`
+
+    const parsed = readabilityFromHtml("https://misskon.com", html)
+    expect(parsed).not.toBeNull()
+
+    const content = parsed?.content ?? ""
+    for (let i = 1; i <= 12; i++) {
+      const n = String(i).padStart(2, "0")
+      expect(content).toContain(`https://kul.misskon.com/uploads/2026/05/${n}.webp`)
+    }
+
+    // Footer, ads, share box, sidebar, related posts, comments, scripts, styles, and handlers must be absent.
+    expect(content).not.toContain("We only use one domain name")
+    expect(parsed?.excerpt).not.toContain("We only use one domain name")
+    expect(content).not.toContain("ads.example")
+    expect(content).not.toContain("Sponsored ad text")
+    expect(content).not.toContain("Share on X")
+    expect(content).not.toContain("related-1.webp")
+    expect(content).not.toContain("sidebar-1.webp")
+    expect(content).not.toContain("User comment here")
+    expect(content).not.toMatch(/<script|<style|onerror/i)
+    expect(content).not.toContain(SVG_PLACEHOLDER)
+
+    // Metadata and article dates are preserved.
+    expect(parsed?.title).toContain("[Vol.123] Spring Gallery")
+    expect(parsed?.siteName).toBe("MissKON")
+    expect(parsed?.lang).toBe("en")
+    expect(parsed?.dir).toBe("ltr")
+    expect(parsed?.pagePublishedAt).toBe(Date.parse("2026-05-10T08:00:00Z"))
+    expect(parsed?.pageModifiedAt).toBe(Date.parse("2026-05-11T09:30:00Z"))
+    expect(parsed?.publishedTime).toBe("2026-05-10T08:00:00Z")
+  })
+
+  it("recovers pure-image article containers even when Mozilla Readability returns null", () => {
+    const html = `<!doctype html>
+<html>
+  <head><title>Pure Photo Set</title></head>
+  <body>
+    <article>
+      <div class="entry-content">
+        <figure><img src="${SVG_PLACEHOLDER}" data-src="/img/01.webp" alt="01"></figure>
+        <figure><img src="${SVG_PLACEHOLDER}" data-src="/img/02.webp" alt="02"></figure>
+        <figure><img src="${SVG_PLACEHOLDER}" data-src="/img/03.webp" alt="03"></figure>
+      </div>
+    </article>
+  </body>
+</html>`
+
+    const parsed = readabilityFromHtml("https://photos.example.com", html)
+    expect(parsed).not.toBeNull()
+    expect(parsed?.title).toBe("Pure Photo Set")
+    expect(parsed?.content).toContain("https://photos.example.com/img/01.webp")
+    expect(parsed?.content).toContain("https://photos.example.com/img/02.webp")
+    expect(parsed?.content).toContain("https://photos.example.com/img/03.webp")
+  })
+
+  it("recovers image-rich .post-content when Readability drops images and only returns a short snippet", () => {
+    const html = `<!doctype html>
+<html>
+  <head><title>Photo Essay</title></head>
+  <body>
+    <div class="intro-note"><p>Filed under photography archive. Click any thumbnail to view the full album online.</p></div>
+    <main>
+      <div class="post-content">
+        <div class="upload-gallery">
+          <img src="${SVG_PLACEHOLDER}" data-original="https://cdn.example.com/essay-1.jpg" alt="1">
+          <img src="${SVG_PLACEHOLDER}" data-original="https://cdn.example.com/essay-2.jpg" alt="2">
+          <img src="${SVG_PLACEHOLDER}" data-original="https://cdn.example.com/essay-3.jpg" alt="3">
+        </div>
+      </div>
+    </main>
+  </body>
+</html>`
+
+    const parsed = readabilityFromHtml("https://blog.example.com", html)
+    expect(parsed).not.toBeNull()
+    // Ensure `upload-gallery` was not falsely stripped by `ad-` matching!
+    expect(parsed?.content).toContain("https://cdn.example.com/essay-1.jpg")
+    expect(parsed?.content).toContain("https://cdn.example.com/essay-2.jpg")
+    expect(parsed?.content).toContain("https://cdn.example.com/essay-3.jpg")
+  })
+
+  it("refuses to return footer-only boilerplate when no article exists (with or without id/footer tag)", () => {
+    const withFooterTag = `<!doctype html>
+<html>
+  <head><title>Empty Page</title></head>
+  <body>
+    <footer id="theme-footer">
+      <div id="footer-second" class="footer-widgets-box">
+        <p>We only use one domain name, Example.com. All rights reserved. Contact us for DMCA takedowns or inquiries.</p>
+      </div>
+    </footer>
+  </body>
+</html>`
+    expect(readabilityFromHtml("https://example.com", withFooterTag)).toBeNull()
+
+    const unwrappedFooterBox = `<!doctype html>
+<html>
+  <head><title>Footer Box Only</title></head>
+  <body>
+    <div class="footer-widgets-box">
+      <p>We only use one domain name, Example.com. All rights reserved. Contact us for DMCA takedowns or inquiries.</p>
+    </div>
+  </body>
+</html>`
+    expect(readabilityFromHtml("https://example.com", unwrappedFooterBox)).toBeNull()
+  })
+
+  it("recovers a short prose article when Readability falls back to a longer footer widget", () => {
+    const html = `<!doctype html>
+<html>
+  <head><title>Short Announcement</title></head>
+  <body>
+    <article>
+      <p>Release 2.0 is live today with faster indexing and offline search support.</p>
+    </article>
+    <div class="footer-widgets-box">
+      <p>We only use one domain name, Example.com. Please bookmark our official domain and beware of fake mirrors. All posts and media are archived for reading only. Contact our compliance team if you have any copyright notice or legal question.</p>
+    </div>
+  </body>
+</html>`
+
+    const parsed = readabilityFromHtml("https://example.com", html)
+    expect(parsed).not.toBeNull()
+    expect(parsed?.content).toContain("Release 2.0 is live today")
+    expect(parsed?.content).not.toContain("We only use one domain name")
+  })
+
+  it("preserves allowed video embeds and strips XSS inside recovered photo-gallery containers", () => {
+    const html = `<!doctype html>
+<html>
+  <head><title>Mixed Gallery & Video</title></head>
+  <body>
+    <div id="main-content">
+      <article class="post-listing">
+        <div class="entry">
+          <picture>
+            <source data-srcset="/uploads/01.avif 1x, /uploads/01@2x.avif 2x" type="image/avif">
+            <img src="${SVG_PLACEHOLDER}" data-src="/uploads/01.webp" alt="01">
+          </picture>
+          <p><img src="${SVG_PLACEHOLDER}" data-src="/uploads/02.webp" alt="02"></p>
+          <a href="javascript:alert(99)">bad link</a>
+          <iframe src="https://www.youtube.com/embed/dQw4w9WgXcQ" allowfullscreen></iframe>
+          <iframe src="https://evil.example/?x=//player.bilibili.com/player.html"></iframe>
+        </div>
+      </article>
+    </div>
+    <div id="site-footer">
+      <div id="footer-second" class="footer-widgets-box">
+        <p>We only use one domain name, MissKON.com. Please bookmark our official site and beware of fake clones. Contact us if any content infringes your copyright and we will remove it promptly.</p>
+      </div>
+    </div>
+  </body>
+</html>`
+
+    const parsed = readabilityFromHtml("https://misskon.com", html)
+    expect(parsed).not.toBeNull()
+    const content = parsed?.content ?? ""
+    expect(content).toContain(
+      "https://misskon.com/uploads/01.avif 1x, https://misskon.com/uploads/01@2x.avif 2x",
+    )
+    expect(content).toContain("https://misskon.com/uploads/01.webp")
+    expect(content).toContain("https://misskon.com/uploads/02.webp")
+    expect(content).toContain("https://www.youtube.com/embed/dQw4w9WgXcQ")
+    expect(content).not.toContain("evil.example")
+    expect(content).not.toMatch(/javascript:/i)
+    expect(content).not.toContain("We only use one domain name")
+  })
+
+  it("does not treat tracking pixels or unpromoted placeholders as real gallery images", () => {
+    const html = `<!doctype html>
+<html>
+  <head><title>Short Note</title></head>
+  <body>
+    <article>
+      <p>A concise 120-character developer note with no real gallery photos, just a tiny tracker pixel below.</p>
+      <img src="https://tracker.example.com/hit.png" width="1" height="1">
+      <img src="${SVG_PLACEHOLDER}">
+    </article>
+  </body>
+</html>`
+
+    const parsed = readabilityFromHtml("https://dev.example.com", html)
+    expect(parsed).not.toBeNull()
+    expect(parsed?.content).toContain("concise 120-character developer note")
+  })
+})
+
+describe("readability existing behavior preservation", () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  })
+
+  it("keeps normal prose articles and code language classes unchanged", () => {
+    const html = `<!doctype html>
+<html>
+  <head><title>Engineering Deep Dive</title></head>
+  <body>
+    <article>
+      <h1>Engineering Deep Dive</h1>
+      <p>${longProse}</p>
+      <pre><code class="language-ts">export const answer = 42</code></pre>
+    </article>
+    <footer><p>Copyright 2026 Example Corp.</p></footer>
+  </body>
+</html>`
+
+    const parsed = readabilityFromHtml("https://eng.example.com", html)
+    expect(parsed).not.toBeNull()
+    expect(parsed?.title).toBe("Engineering Deep Dive")
+    expect(parsed?.content).toContain('class="language-ts"')
+    expect(parsed?.content).toContain("export const answer = 42")
+    expect(parsed?.content).not.toContain("Copyright 2026")
+  })
+
+  it("preserves YouTube, Vimeo, and Bilibili video embeds while stripping unauthorized iframes", () => {
+    const html = `<!doctype html>
+<html>
+  <head><title>Video Walkthrough</title></head>
+  <body>
+    <article>
+      <p>${longProse}</p>
+      <iframe src="https://www.youtube.com/embed/dQw4w9WgXcQ" allowfullscreen loading="lazy"></iframe>
+      <iframe src="https://player.vimeo.com/video/123456789"></iframe>
+      <iframe src="//player.bilibili.com/player.html?bvid=BV1xx411c7mD"></iframe>
+      <iframe src="https://evil.example/?x=//player.bilibili.com/player.html"></iframe>
+    </article>
+  </body>
+</html>`
+
+    const parsed = readabilityFromHtml("https://videos.example.com", html)
+    expect(parsed).not.toBeNull()
+    const content = parsed?.content ?? ""
+
+    expect(content).toContain("https://www.youtube.com/embed/dQw4w9WgXcQ")
+    expect(content).toContain("https://player.vimeo.com/video/123456789")
+    expect(content).toContain("//player.bilibili.com/player.html?bvid=BV1xx411c7mD")
+    expect(content).not.toContain("evil.example")
+  })
+
+  it("resolves path-relative lazy images via readability(url) without leaking credentials", async () => {
+    const html = `<!doctype html>
+<html>
+  <head><title>Gallery</title></head>
+  <body>
+    <article>
+      <div class="entry">
+        <img src="${SVG_PLACEHOLDER}" data-src="img/01.webp" alt="1">
+        <img src="${SVG_PLACEHOLDER}" data-src="img/02.webp" alt="2">
+      </div>
+    </article>
+  </body>
+</html>`
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(html)))
+
+    const parsed = await readability(
+      "https://user:secret@gallery.example.com/albums/2026/?token=private",
+    )
+    expect(parsed).not.toBeNull()
+    expect(parsed?.content).toContain("https://gallery.example.com/albums/2026/img/01.webp")
+    expect(parsed?.content).toContain("https://gallery.example.com/albums/2026/img/02.webp")
+    expect(parsed?.content).not.toContain("secret")
+    expect(parsed?.content).not.toContain("private")
+  })
+})
