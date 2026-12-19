@@ -1,10 +1,24 @@
 // @vitest-environment happy-dom
 
-import React from "react"
+import * as React from "react"
+import { act } from "react"
+import type { Root } from "react-dom/client"
+import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+
+import { ArticleLayout } from "./ArticleLayout"
 
 const entryTitleSpy = vi.fn()
+let mockVocabLearningEnabled = false
+let mockRouteSearch = ""
+let mockIsInReadability = false
+let mockEntryUrl: string | null = "https://example.com/post"
+let mockEntryHtml = "<p>ok</p>"
+const enableEntryReadabilitySpy = vi.fn()
+const setReadabilityStatusSpy = vi.fn()
+const echoLayerSpy = vi.fn()
+const vocabLookupPopoverSpy = vi.fn()
 
 vi.mock("../EntryTitle", () => ({
   EntryTitle: (props: any) => {
@@ -14,7 +28,12 @@ vi.mock("../EntryTitle", () => ({
 }))
 
 vi.mock("@suhui/store/entry/hooks", () => ({
-  useEntry: () => ({ feedId: "feed-1", inboxId: null }),
+  useEntry: () => ({
+    feedId: "feed-1",
+    inboxId: null,
+    url: mockEntryUrl,
+    readabilityContent: null,
+  }),
 }))
 
 vi.mock("@suhui/store/feed/hooks", () => ({
@@ -31,13 +50,39 @@ vi.mock("~/atoms/settings/ui", () => ({
   useUISettingKey: () => "",
 }))
 
+vi.mock("@suhui/components/atoms/route.js", () => ({
+  useReadonlyRouteSelector: (selector: (route: { location: { search: string } }) => unknown) =>
+    selector({ location: { search: mockRouteSearch } }),
+}))
+
 vi.mock("~/atoms/settings/general", () => ({
   useActionLanguage: () => "zh-CN",
-  useGeneralSettingKey: () => "default",
+  useGeneralSettingKey: (key: string) =>
+    key === "vocabLearningEnabled" ? mockVocabLearningEnabled : "default",
 }))
 
 vi.mock("~/atoms/readability", () => ({
-  useEntryIsInReadability: () => false,
+  ReadabilityStatus: { INITIAL: 1, WAITING: 2, SUCCESS: 3, FAILURE: 4 },
+  setReadabilityStatus: (...args: unknown[]) => setReadabilityStatusSpy(...args),
+  useEntryIsInReadability: () => mockIsInReadability,
+}))
+
+vi.mock("~/hooks/biz/useEntryActions", () => ({
+  enableEntryReadability: (...args: unknown[]) => enableEntryReadabilitySpy(...args),
+}))
+
+vi.mock("~/modules/vocab/EntryVocabEchoLayer", () => ({
+  EntryVocabEchoLayer: (props: any) => {
+    echoLayerSpy(props)
+    return <div data-vocab-echo-layer="mock" />
+  },
+}))
+
+vi.mock("~/modules/vocab/VocabLookupPopover", () => ({
+  VocabLookupPopover: (props: any) => {
+    vocabLookupPopoverSpy(props)
+    return <div data-vocab-lookup-popover="mock" />
+  },
 }))
 
 vi.mock("~/constants/ui", () => ({
@@ -53,7 +98,7 @@ vi.mock("~/lib/rss-content-normalize", () => ({
 }))
 
 vi.mock("../../hooks", () => ({
-  useEntryContent: () => ({ content: "<p>ok</p>" }),
+  useEntryContent: () => ({ content: mockEntryHtml }),
   useEntryMediaInfo: () => null,
 }))
 
@@ -86,7 +131,16 @@ vi.mock("../EntryAnnotationsPanel", () => ({
 }))
 
 vi.mock("~/modules/renderer/html", () => ({
-  EntryContentHTMLRenderer: ({ children }: any) => <div>{children}</div>,
+  EntryContentHTMLRenderer: ({ children, as: Tag = "div" }: any) => {
+    const El = Tag
+    return (
+      <El
+        dangerouslySetInnerHTML={{
+          __html: typeof children === "string" ? children : "",
+        }}
+      />
+    )
+  },
 }))
 
 vi.mock("~/modules/renderer/markdown", () => ({
@@ -136,8 +190,6 @@ vi.mock("../../hooks/useEntryAnnotations", () => ({
 vi.mock("~/lib/toast", () => ({
   toast: { error: (...args: unknown[]) => toastErrorSpy(...args) },
 }))
-
-import { ArticleLayout } from "./ArticleLayout"
 
 describe("ArticleLayout original action wiring", () => {
   beforeEach(() => {
@@ -223,6 +275,100 @@ describe("ArticleLayout selected-text translation", () => {
     expect(translateTextSpy).toHaveBeenCalledWith({
       text: "Selected text",
       language: "zh-CN",
+    })
+  })
+})
+
+describe("ArticleLayout vocab close-reading integration", () => {
+  let container: HTMLDivElement
+  let root: Root
+
+  beforeEach(() => {
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true
+    mockVocabLearningEnabled = false
+    mockRouteSearch = ""
+    mockIsInReadability = false
+    mockEntryUrl = "https://example.com/post"
+    mockEntryHtml =
+      `<p>Intro sentence. We build resilient tools for close reading.</p>` +
+      `<p data-suhui-translation="true">开场句。我们为精读构建有韧性的工具。</p>`
+    toolbarSpy.mockClear()
+    echoLayerSpy.mockClear()
+    vocabLookupPopoverSpy.mockClear()
+    enableEntryReadabilitySpy.mockReset().mockImplementation(async () => {})
+    setReadabilityStatusSpy.mockReset()
+
+    container = document.createElement("div")
+    document.body.append(container)
+    root = createRoot(container)
+  })
+
+  afterEach(async () => {
+    await act(async () => root.unmount())
+    container.remove()
+    document.body.innerHTML = ""
+    mockVocabLearningEnabled = false
+    mockRouteSearch = ""
+    mockIsInReadability = false
+    mockEntryHtml = "<p>ok</p>"
+    globalThis.IS_REACT_ACT_ENVIRONMENT = false
+  })
+
+  it("hides echo layer and 查词 action when vocabLearningEnabled is false", async () => {
+    await act(async () => {
+      root.render(<ArticleLayout entryId="entry-1" />)
+    })
+
+    expect(echoLayerSpy).not.toHaveBeenCalled()
+    expect(toolbarSpy.mock.calls.at(-1)?.[0]?.onLookupVocab).toBeUndefined()
+  })
+
+  it("mounts EntryVocabEchoLayer and wires 查词 to VocabLookupPopover with extracted sentence and bilingual translation", async () => {
+    mockVocabLearningEnabled = true
+
+    await act(async () => {
+      root.render(<ArticleLayout entryId="entry-1" />)
+    })
+
+    expect(echoLayerSpy).toHaveBeenCalledWith({ entryId: "entry-1", source: "rss" })
+    const onLookupVocab = toolbarSpy.mock.calls.at(-1)?.[0]?.onLookupVocab
+    expect(onLookupVocab).toBeTypeOf("function")
+
+    await act(async () => {
+      onLookupVocab({
+        selectedText: "resilient",
+        prefix: "We build ",
+        suffix: " tools for close reading.",
+        startOffset: 25,
+        endOffset: 34,
+        timestamp: 1,
+        rect: { top: 40, right: 120, bottom: 60, left: 40, width: 80, height: 20 },
+      })
+    })
+
+    expect(vocabLookupPopoverSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        entryId: "entry-1",
+        source: "rss",
+        sentence: "We build resilient tools for close reading.",
+        translation: "开场句。我们为精读构建有韧性的工具。",
+        targetLanguage: "zh-CN",
+      }),
+    )
+  })
+
+  it("automatically switches to readability mode when traceback query param specifies vocabSource=readability", async () => {
+    mockVocabLearningEnabled = true
+    mockRouteSearch = "?vocabContext=ctx-r&vocabSource=readability&vocabQuote=resilient"
+
+    await act(async () => {
+      root.render(<ArticleLayout entryId="entry-1" />)
+    })
+
+    expect(enableEntryReadabilitySpy).toHaveBeenCalledWith({
+      id: "entry-1",
+      url: "https://example.com/post",
+      silent: true,
     })
   })
 })

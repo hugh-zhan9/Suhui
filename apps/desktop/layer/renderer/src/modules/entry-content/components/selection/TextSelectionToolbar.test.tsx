@@ -1,9 +1,14 @@
 // @vitest-environment happy-dom
 
-import React, { act } from "react"
+import * as React from "react"
+import { act } from "react"
 import type { Root } from "react-dom/client"
 import { createRoot } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+
+import { toast } from "~/lib/toast"
+
+import { TextSelectionToolbar } from "./TextSelectionToolbar"
 
 const present = vi.fn()
 
@@ -16,10 +21,6 @@ vi.mock("~/components/ui/modal/stacked/hooks", () => ({
 vi.mock("~/lib/clipboard", () => ({ copyToClipboard: vi.fn() }))
 vi.mock("~/lib/toast", () => ({ toast: { error: vi.fn() } }))
 vi.mock("./SharePosterModal", () => ({ SharePosterModal: () => null }))
-
-import { toast } from "~/lib/toast"
-
-import { TextSelectionToolbar } from "./TextSelectionToolbar"
 
 const selection = {
   selectedText: "Selected text",
@@ -188,5 +189,27 @@ describe("TextSelectionToolbar translation", () => {
     expect(
       Number.parseFloat(result.style.top) + Number.parseFloat(result.style.maxHeight),
     ).toBeLessThanOrEqual(588)
+  })
+
+  it("renders the 查词 action only when onLookupVocab is provided and calls it with selection", async () => {
+    const onLookupVocab = vi.fn()
+    await act(async () =>
+      root.render(<TextSelectionToolbar selection={selection} onRequestClose={vi.fn()} />),
+    )
+    expect(container.querySelector("button[aria-label='查词']")).toBeNull()
+
+    await act(async () =>
+      root.render(
+        <TextSelectionToolbar
+          selection={selection}
+          onRequestClose={vi.fn()}
+          onLookupVocab={onLookupVocab}
+        />,
+      ),
+    )
+    const lookupBtn = container.querySelector("button[aria-label='查词']") as HTMLButtonElement
+    expect(lookupBtn).not.toBeNull()
+    await act(async () => lookupBtn.click())
+    expect(onLookupVocab).toHaveBeenCalledExactlyOnceWith(selection)
   })
 })

@@ -1,5 +1,7 @@
+import { useReadonlyRouteSelector } from "@suhui/components/atoms/route.js"
 import { MemoedDangerousHTMLStyle } from "@suhui/components/common/MemoedDangerousHTMLStyle.js"
 import { FeedViewType } from "@suhui/constants"
+import type { SupportedActionLanguage } from "@suhui/shared"
 import { IN_ELECTRON } from "@suhui/shared/constants"
 import { isOnboardingEntry } from "@suhui/store/constants/onboarding"
 import { useEntry } from "@suhui/store/entry/hooks"
@@ -7,12 +9,15 @@ import { useFeedById } from "@suhui/store/feed/hooks"
 import { useIsInbox } from "@suhui/store/inbox/hooks"
 import { runtimeClient } from "@suhui/store/runtime"
 import { translationSyncService } from "@suhui/store/translation/store"
-import type { SupportedActionLanguage } from "@suhui/shared"
 import { cn } from "@suhui/utils"
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 
-import { useEntryIsInReadability } from "~/atoms/readability"
+import {
+  ReadabilityStatus,
+  setReadabilityStatus,
+  useEntryIsInReadability,
+} from "~/atoms/readability"
 import { useActionLanguage, useGeneralSettingKey } from "~/atoms/settings/general"
 import { useUISettingKey } from "~/atoms/settings/ui"
 import { ErrorBoundary } from "~/components/common/ErrorBoundary"
@@ -20,13 +25,18 @@ import { ShadowDOM } from "~/components/common/ShadowDOM"
 import type { TocRef } from "~/components/ui/markdown/components/Toc"
 import { useInPeekModal } from "~/components/ui/modal/inspire/InPeekModal"
 import { readableContentMaxWidthClassName } from "~/constants/ui"
+import { enableEntryReadability } from "~/hooks/biz/useEntryActions"
 import { useRenderStyle } from "~/hooks/biz/useRenderStyle"
 import { resolveTranslationHtml } from "~/lib/bilingual-html"
+import { locateHighlightRanges } from "~/lib/highlight-range"
 import { normalizeRssContentForRender } from "~/lib/rss-content-normalize"
 import type { TextSelectionEvent } from "~/lib/simple-text-selection"
 import { toast } from "~/lib/toast"
+import { extractSurroundingSentence, readVocabTracebackParams } from "~/lib/vocab-echo"
 import { EntryContentHTMLRenderer } from "~/modules/renderer/html"
 import { EntryContentMarkdownRenderer } from "~/modules/renderer/markdown"
+import { EntryVocabEchoLayer } from "~/modules/vocab/EntryVocabEchoLayer"
+import { VocabLookupPopover } from "~/modules/vocab/VocabLookupPopover"
 import { WrappedElementProvider } from "~/providers/wrapped-element-provider"
 
 import { useEntryContent, useEntryMediaInfo } from "../../hooks"
@@ -41,6 +51,44 @@ import { EntryTitle } from "../EntryTitle"
 import { TextSelectionToolbar } from "../selection/TextSelectionToolbar"
 import type { EntryLayoutProps } from "./types"
 
+type VocabLookupState = {
+  selection: TextSelectionEvent
+  sentence: string
+  paragraph: string
+  translation: string | null
+}
+
+function resolveSelectedRange(
+  root: ParentNode,
+  article: Element,
+  selected: TextSelectionEvent,
+): Range | null {
+  const candidates = [
+    (root as unknown as Document).getSelection?.(),
+    typeof document !== "undefined" ? document.getSelection?.() : null,
+  ]
+  const expected = selected.selectedText.trim().replaceAll(/\s+/g, " ")
+  for (const sel of candidates) {
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) continue
+    try {
+      const range = sel.getRangeAt(0)
+      if (!article.contains(range.startContainer)) continue
+      const rangeText = range.toString().trim().replaceAll(/\s+/g, " ")
+      if (rangeText === expected) return range
+    } catch {
+      // Ignore invalid ranges
+    }
+  }
+  const [located] = locateHighlightRanges(article, [
+    {
+      quote: selected.selectedText,
+      prefix: selected.prefix,
+      suffix: selected.suffix,
+    },
+  ])
+  return located ?? null
+}
+
 export const ArticleLayout: React.FC<EntryLayoutProps> = ({
   entryId,
   compact = false,
@@ -50,16 +98,23 @@ export const ArticleLayout: React.FC<EntryLayoutProps> = ({
   const entry = useEntry(entryId, (state) => ({
     feedId: state.feedId,
     inboxId: state.inboxHandle,
+    url: state.url,
+    readabilityContent: state.readabilityContent,
   }))
   const feed = useFeedById(entry?.feedId)
   const isInbox = useIsInbox(entry?.inboxId)
 
   const { t } = useTranslation()
   const actionLanguage = useActionLanguage() as SupportedActionLanguage
+  const vocabLearningEnabled = useGeneralSettingKey("vocabLearningEnabled") === true
+  const routeSearch = useReadonlyRouteSelector((route) => route.location.search)
   const { content } = useEntryContent(entryId)
   const isInReadability = useEntryIsInReadability(entryId)
   const customCSS = useUISettingKey("customCSS")
   const [selection, setSelection] = useState<TextSelectionEvent | null>(null)
+  const [vocabLookup, setVocabLookup] = useState<VocabLookupState | null>(null)
+  const articleAnchorRef = useRef<HTMLSpanElement>(null)
+  const autoReadabilityKeyRef = useRef<string | null>(null)
   const { highlights } = useEntryAnnotations(entryId)
   const source = isInReadability ? "readability" : "rss"
 
@@ -70,6 +125,58 @@ export const ArticleLayout: React.FC<EntryLayoutProps> = ({
       .then(() => refreshEntryAnnotations(entryId))
       .catch(() => {})
   }, [entryId])
+
+  useEffect(() => {
+    setVocabLookup(null)
+  }, [entryId, source, vocabLearningEnabled])
+
+  // Switch to readability mode automatically when traceback URL specifies vocabSource=readability
+  useEffect(() => {
+    if (!vocabLearningEnabled || isInReadability) return
+    const traceback = readVocabTracebackParams(routeSearch)
+    if (traceback?.source !== "readability") return
+
+    const key = `${entryId}:${traceback.contextId ?? traceback.quote ?? ""}`
+    if (autoReadabilityKeyRef.current === key) return
+
+    if (entry?.url && /^https?:\/\//i.test(entry.url)) {
+      autoReadabilityKeyRef.current = key
+      void enableEntryReadability({ id: entryId, url: entry.url, silent: true })
+    } else if (entry?.readabilityContent?.trim()) {
+      autoReadabilityKeyRef.current = key
+      setReadabilityStatus({ [entryId]: ReadabilityStatus.SUCCESS })
+    }
+  }, [
+    vocabLearningEnabled,
+    isInReadability,
+    routeSearch,
+    entryId,
+    entry?.url,
+    entry?.readabilityContent,
+  ])
+
+  const handleLookupVocab = useCallback((selected: TextSelectionEvent) => {
+    const anchor = articleAnchorRef.current
+    const root = anchor?.getRootNode() as ParentNode | undefined
+    const article =
+      root && typeof root.querySelector === "function" ? root.querySelector("article") : null
+    const range = root && article ? resolveSelectedRange(root, article, selected) : null
+    const extracted =
+      article && range
+        ? extractSurroundingSentence(article, range)
+        : {
+            sentence: selected.selectedText,
+            paragraph: selected.selectedText,
+            translation: null,
+          }
+    setVocabLookup({
+      selection: selected,
+      sentence: extracted.sentence,
+      paragraph: extracted.paragraph,
+      translation: extracted.translation,
+    })
+    setSelection(null)
+  }, [])
 
   const paintedHighlights = useMemo(
     () => highlights.filter((item) => item.status === "active" && item.source === source),
@@ -107,12 +214,17 @@ export const ArticleLayout: React.FC<EntryLayoutProps> = ({
                 content={content}
                 translation={translation}
               />
+              <span ref={articleAnchorRef} aria-hidden style={{ display: "none" }} />
               <EntryHighlightLayer highlights={paintedHighlights} />
+              {vocabLearningEnabled ? (
+                <EntryVocabEchoLayer entryId={entryId} source={source} />
+              ) : null}
             </ShadowDOM>
             <TextSelectionToolbar
               entryId={entryId}
               selection={selection}
               onRequestClose={() => setSelection(null)}
+              onLookupVocab={vocabLearningEnabled ? handleLookupVocab : undefined}
               onTranslate={
                 IN_ELECTRON
                   ? async (selected) => {
@@ -150,6 +262,18 @@ export const ArticleLayout: React.FC<EntryLayoutProps> = ({
                 }
               }}
             />
+            {vocabLearningEnabled && vocabLookup ? (
+              <VocabLookupPopover
+                entryId={entryId}
+                source={source}
+                selection={vocabLookup.selection}
+                sentence={vocabLookup.sentence}
+                paragraph={vocabLookup.paragraph}
+                translation={vocabLookup.translation}
+                targetLanguage={actionLanguage}
+                onClose={() => setVocabLookup(null)}
+              />
+            ) : null}
           </ErrorBoundary>
         </div>
       </WrappedElementProvider>
