@@ -520,6 +520,61 @@ export async function migrateMainDB(handles = activeHandles) {
     `ALTER TABLE lists ADD COLUMN IF NOT EXISTS deleted_at bigint;`,
     `ALTER TABLE entries ADD COLUMN IF NOT EXISTS deleted_at bigint;`,
     `ALTER TABLE collections ADD COLUMN IF NOT EXISTS deleted_at bigint;`,
+    `CREATE TABLE IF NOT EXISTS vocab_items (\n` +
+      `id text primary key,\n` +
+      `lang text not null,\n` +
+      `term text not null,\n` +
+      `lemma text not null,\n` +
+      `phonetic text,\n` +
+      `dict_summary text,\n` +
+      `ai_note text,\n` +
+      `status text not null default 'new',\n` +
+      `review_count integer not null default 0,\n` +
+      `review_state jsonb,\n` +
+      `due_at bigint,\n` +
+      `last_reviewed_at bigint,\n` +
+      `created_at bigint not null,\n` +
+      `updated_at bigint not null,\n` +
+      `deleted_at bigint\n` +
+      `);`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS unq_vocab_items_lang_lemma ON vocab_items(lang, lemma);`,
+    `CREATE INDEX IF NOT EXISTS idx_vocab_items_lang_status_updated ON vocab_items(lang, status, updated_at);`,
+    `CREATE INDEX IF NOT EXISTS idx_vocab_items_due_at ON vocab_items(due_at);`,
+    `CREATE INDEX IF NOT EXISTS idx_vocab_items_updated_at ON vocab_items(updated_at);`,
+    `CREATE TABLE IF NOT EXISTS vocab_contexts (\n` +
+      `id text primary key,\n` +
+      `vocab_id text not null,\n` +
+      `entry_id text not null,\n` +
+      `source text not null,\n` +
+      `sentence text not null,\n` +
+      `translation text,\n` +
+      `quote text not null,\n` +
+      `prefix text not null default '',\n` +
+      `suffix text not null default '',\n` +
+      `start_offset integer,\n` +
+      `end_offset integer,\n` +
+      `created_at bigint not null,\n` +
+      `updated_at bigint not null,\n` +
+      `deleted_at bigint\n` +
+      `);`,
+    `CREATE INDEX IF NOT EXISTS idx_vocab_contexts_vocab_created ON vocab_contexts(vocab_id, created_at);`,
+    `CREATE INDEX IF NOT EXISTS idx_vocab_contexts_entry ON vocab_contexts(entry_id);`,
+    `CREATE INDEX IF NOT EXISTS idx_vocab_contexts_updated_at ON vocab_contexts(updated_at);`,
+    `CREATE TABLE IF NOT EXISTS x_entry_replies (\n` +
+      `id text primary key,\n` +
+      `entry_id text not null,\n` +
+      `parent_id text,\n` +
+      `author_name text not null,\n` +
+      `author_handle text not null,\n` +
+      `author_avatar text,\n` +
+      `content_html text not null,\n` +
+      `media_json text,\n` +
+      `published_at bigint not null,\n` +
+      `like_count integer not null default 0,\n` +
+      `reply_count integer not null default 0,\n` +
+      `fetched_at bigint not null\n` +
+      `);`,
+    `CREATE INDEX IF NOT EXISTS idx_x_entry_replies_entry_published ON x_entry_replies(entry_id, published_at);`,
   ]
 
   for (const stmt of statements) {

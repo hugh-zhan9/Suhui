@@ -16,6 +16,16 @@
       "require": "./src/index.ts",
       "import": "./src/index.ts"
     },
+    "./vocab": {
+      "types": "./src/vocab.ts",
+      "require": "./src/vocab.ts",
+      "import": "./src/vocab.ts"
+    },
+    "./x": {
+      "types": "./src/x.ts",
+      "require": "./src/x.ts",
+      "import": "./src/x.ts"
+    },
     "./*": {
       "types": "./src/*.ts",
       "require": "./src/*.ts",

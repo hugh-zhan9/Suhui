@@ -53,9 +53,15 @@ describe("main postgres db handles", () => {
       "reading_queue",
       "backup_restore_settings",
       "content_cluster_rebuild_state",
+      "vocab_items",
+      "vocab_contexts",
+      "x_entry_replies",
     ]) {
       expect(statements).toContain(`CREATE TABLE IF NOT EXISTS ${table}`)
     }
+    expect(statements).toContain("CREATE UNIQUE INDEX IF NOT EXISTS unq_vocab_items_lang_lemma")
+    expect(statements).toContain("CREATE INDEX IF NOT EXISTS idx_vocab_contexts_vocab_created")
+    expect(statements).toContain("CREATE INDEX IF NOT EXISTS idx_x_entry_replies_entry_published")
     expect(statements).toContain("primary key (rule_id, entry_id, rule_version)")
     expect(statements).toContain("primary key (entry_id, tag)")
     expect(statements).toContain("ALTER TABLE summaries ALTER COLUMN language SET NOT NULL")

@@ -67,4 +67,20 @@ export const sqliteMigrations: readonly SqliteMigration[] = [
       "CREATE TABLE `translation_batches` (\n\t`entry_id` text NOT NULL,\n\t`language` text NOT NULL,\n\t`source_hash` text NOT NULL,\n\t`plan_version` integer NOT NULL,\n\t`target` text NOT NULL,\n\t`batch_id` text NOT NULL,\n\t`config_hash` text NOT NULL,\n\t`values` text NOT NULL,\n\t`updated_at` text NOT NULL,\n\tPRIMARY KEY(`entry_id`, `language`, `source_hash`, `plan_version`, `target`, `batch_id`),\n\tFOREIGN KEY (`entry_id`) REFERENCES `entries`(`id`) ON UPDATE no action ON DELETE cascade\n);",
     ],
   },
+  {
+    tag: "0003_demonic_prima",
+    statements: [
+      "CREATE TABLE `vocab_contexts` (\n\t`id` text PRIMARY KEY NOT NULL,\n\t`vocab_id` text NOT NULL,\n\t`entry_id` text NOT NULL,\n\t`source` text NOT NULL,\n\t`sentence` text NOT NULL,\n\t`translation` text,\n\t`quote` text NOT NULL,\n\t`prefix` text DEFAULT '' NOT NULL,\n\t`suffix` text DEFAULT '' NOT NULL,\n\t`start_offset` integer,\n\t`end_offset` integer,\n\t`created_at` integer NOT NULL,\n\t`updated_at` integer NOT NULL,\n\t`deleted_at` integer\n);",
+      "CREATE INDEX `idx_vocab_contexts_vocab_created` ON `vocab_contexts` (`vocab_id`,`created_at`);",
+      "CREATE INDEX `idx_vocab_contexts_entry` ON `vocab_contexts` (`entry_id`);",
+      "CREATE INDEX `idx_vocab_contexts_updated_at` ON `vocab_contexts` (`updated_at`);",
+      "CREATE TABLE `vocab_items` (\n\t`id` text PRIMARY KEY NOT NULL,\n\t`lang` text NOT NULL,\n\t`term` text NOT NULL,\n\t`lemma` text NOT NULL,\n\t`phonetic` text,\n\t`dict_summary` text,\n\t`ai_note` text,\n\t`status` text DEFAULT 'new' NOT NULL,\n\t`review_count` integer DEFAULT 0 NOT NULL,\n\t`review_state` text,\n\t`due_at` integer,\n\t`last_reviewed_at` integer,\n\t`created_at` integer NOT NULL,\n\t`updated_at` integer NOT NULL,\n\t`deleted_at` integer\n);",
+      "CREATE UNIQUE INDEX `unq_vocab_items_lang_lemma` ON `vocab_items` (`lang`,`lemma`);",
+      "CREATE INDEX `idx_vocab_items_lang_status_updated` ON `vocab_items` (`lang`,`status`,`updated_at`);",
+      "CREATE INDEX `idx_vocab_items_due_at` ON `vocab_items` (`due_at`);",
+      "CREATE INDEX `idx_vocab_items_updated_at` ON `vocab_items` (`updated_at`);",
+      "CREATE TABLE `x_entry_replies` (\n\t`id` text PRIMARY KEY NOT NULL,\n\t`entry_id` text NOT NULL,\n\t`parent_id` text,\n\t`author_name` text NOT NULL,\n\t`author_handle` text NOT NULL,\n\t`author_avatar` text,\n\t`content_html` text NOT NULL,\n\t`media_json` text,\n\t`published_at` integer NOT NULL,\n\t`like_count` integer DEFAULT 0 NOT NULL,\n\t`reply_count` integer DEFAULT 0 NOT NULL,\n\t`fetched_at` integer NOT NULL\n);",
+      "CREATE INDEX `idx_x_entry_replies_entry_published` ON `x_entry_replies` (`entry_id`,`published_at`);",
+    ],
+  },
 ]

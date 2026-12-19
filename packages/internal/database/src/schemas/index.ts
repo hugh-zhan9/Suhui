@@ -37,6 +37,9 @@ export let { entryHighlightsTable } = pgSchema
 export let { readingQueueTable } = pgSchema
 export let { backupRestoreSettingsTable } = pgSchema
 export let { contentClusterRebuildStateTable } = pgSchema
+export let { vocabItemsTable } = pgSchema
+export let { vocabContextsTable } = pgSchema
+export let { xEntryRepliesTable } = pgSchema
 
 onRuntimeDbTypeChange((dbType) => {
   const active = dbType === "sqlite" ? sqliteSchema : pgSchema
@@ -73,6 +76,9 @@ onRuntimeDbTypeChange((dbType) => {
     active.backupRestoreSettingsTable as typeof backupRestoreSettingsTable
   contentClusterRebuildStateTable =
     active.contentClusterRebuildStateTable as typeof contentClusterRebuildStateTable
+  vocabItemsTable = active.vocabItemsTable as typeof vocabItemsTable
+  vocabContextsTable = active.vocabContextsTable as typeof vocabContextsTable
+  xEntryRepliesTable = active.xEntryRepliesTable as typeof xEntryRepliesTable
 })
 
 export * from "./types"

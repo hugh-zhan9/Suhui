@@ -1,6 +1,7 @@
 import type { EntrySettings } from "@follow-app/client-sdk"
 import type { FeedViewType } from "@suhui/constants"
 import type { SupportedActionLanguage } from "@suhui/shared/language"
+import type { VocabContextSource, VocabReviewState, VocabStatus } from "@suhui/shared/vocab"
 import { sql } from "drizzle-orm"
 import {
   bigint,
@@ -428,5 +429,76 @@ export const contentClusterRebuildStateTable = pgTable("content_cluster_rebuild_
   clustered: integer("clustered").notNull().default(0),
   updatedAt: bigint("updated_at", { mode: "number" }).notNull(),
 })
+
+export const vocabItemsTable = pgTable(
+  "vocab_items",
+  {
+    id: text("id").primaryKey(),
+    lang: text("lang").notNull(),
+    term: text("term").notNull(),
+    lemma: text("lemma").notNull(),
+    phonetic: text("phonetic"),
+    dictSummary: text("dict_summary"),
+    aiNote: text("ai_note"),
+    status: text("status").notNull().$type<VocabStatus>().default("new"),
+    reviewCount: integer("review_count").notNull().default(0),
+    reviewState: jsonb("review_state").$type<VocabReviewState>(),
+    dueAt: bigint("due_at", { mode: "number" }),
+    lastReviewedAt: bigint("last_reviewed_at", { mode: "number" }),
+    createdAt: bigint("created_at", { mode: "number" }).notNull(),
+    updatedAt: bigint("updated_at", { mode: "number" }).notNull(),
+    deletedAt: bigint("deleted_at", { mode: "number" }),
+  },
+  (table) => [
+    uniqueIndex("unq_vocab_items_lang_lemma").on(table.lang, table.lemma),
+    index("idx_vocab_items_lang_status_updated").on(table.lang, table.status, table.updatedAt),
+    index("idx_vocab_items_due_at").on(table.dueAt),
+    index("idx_vocab_items_updated_at").on(table.updatedAt),
+  ],
+)
+
+export const vocabContextsTable = pgTable(
+  "vocab_contexts",
+  {
+    id: text("id").primaryKey(),
+    vocabId: text("vocab_id").notNull(),
+    entryId: text("entry_id").notNull(),
+    source: text("source").notNull().$type<VocabContextSource>(),
+    sentence: text("sentence").notNull(),
+    translation: text("translation"),
+    quote: text("quote").notNull(),
+    prefix: text("prefix").notNull().default(""),
+    suffix: text("suffix").notNull().default(""),
+    startOffset: integer("start_offset"),
+    endOffset: integer("end_offset"),
+    createdAt: bigint("created_at", { mode: "number" }).notNull(),
+    updatedAt: bigint("updated_at", { mode: "number" }).notNull(),
+    deletedAt: bigint("deleted_at", { mode: "number" }),
+  },
+  (table) => [
+    index("idx_vocab_contexts_vocab_created").on(table.vocabId, table.createdAt),
+    index("idx_vocab_contexts_entry").on(table.entryId),
+    index("idx_vocab_contexts_updated_at").on(table.updatedAt),
+  ],
+)
+
+export const xEntryRepliesTable = pgTable(
+  "x_entry_replies",
+  {
+    id: text("id").primaryKey(),
+    entryId: text("entry_id").notNull(),
+    parentId: text("parent_id"),
+    authorName: text("author_name").notNull(),
+    authorHandle: text("author_handle").notNull(),
+    authorAvatar: text("author_avatar"),
+    contentHtml: text("content_html").notNull(),
+    mediaJson: text("media_json"),
+    publishedAt: bigint("published_at", { mode: "number" }).notNull(),
+    likeCount: integer("like_count").notNull().default(0),
+    replyCount: integer("reply_count").notNull().default(0),
+    fetchedAt: bigint("fetched_at", { mode: "number" }).notNull(),
+  },
+  (table) => [index("idx_x_entry_replies_entry_published").on(table.entryId, table.publishedAt)],
+)
 
 export type AiChatMessagesModel = typeof aiChatMessagesTable.$inferSelect

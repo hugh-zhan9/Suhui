@@ -1,3 +1,4 @@
+import type { VocabContext, VocabItem } from "@suhui/shared/vocab"
 import { describe, expectTypeOf, it } from "vitest"
 
 import type * as pgSchema from "./postgres"
@@ -75,5 +76,28 @@ describe("两个方言的推导类型等价", () => {
     expectTypeOf<typeof sqliteSchema.contentClusterRebuildStateTable.$inferSelect>().toEqualTypeOf<
       typeof pgSchema.contentClusterRebuildStateTable.$inferSelect
     >()
+  })
+
+  it("vocab_items、vocab_contexts、x_entry_replies 双方言类型等价", () => {
+    expectTypeOf<typeof sqliteSchema.vocabItemsTable.$inferSelect>().toEqualTypeOf<
+      typeof pgSchema.vocabItemsTable.$inferSelect
+    >()
+    expectTypeOf<typeof sqliteSchema.vocabItemsTable.$inferInsert>().toEqualTypeOf<
+      typeof pgSchema.vocabItemsTable.$inferInsert
+    >()
+    expectTypeOf<typeof sqliteSchema.vocabContextsTable.$inferSelect>().toEqualTypeOf<
+      typeof pgSchema.vocabContextsTable.$inferSelect
+    >()
+    expectTypeOf<typeof sqliteSchema.vocabContextsTable.$inferInsert>().toEqualTypeOf<
+      typeof pgSchema.vocabContextsTable.$inferInsert
+    >()
+    expectTypeOf<typeof sqliteSchema.xEntryRepliesTable.$inferSelect>().toEqualTypeOf<
+      typeof pgSchema.xEntryRepliesTable.$inferSelect
+    >()
+    expectTypeOf<typeof sqliteSchema.xEntryRepliesTable.$inferInsert>().toEqualTypeOf<
+      typeof pgSchema.xEntryRepliesTable.$inferInsert
+    >()
+    expectTypeOf<typeof pgSchema.vocabItemsTable.$inferSelect>().toEqualTypeOf<VocabItem>()
+    expectTypeOf<typeof pgSchema.vocabContextsTable.$inferSelect>().toEqualTypeOf<VocabContext>()
   })
 })

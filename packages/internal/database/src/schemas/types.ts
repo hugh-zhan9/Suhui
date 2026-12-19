@@ -20,6 +20,9 @@ import type {
   entryNotesTable,
   entryHighlightsTable,
   readingQueueTable,
+  vocabItemsTable,
+  vocabContextsTable,
+  xEntryRepliesTable,
 } from "."
 
 export type SubscriptionSchema = typeof subscriptionsTable.$inferInsert
@@ -53,6 +56,9 @@ export type EntryTagSchema = typeof entryTagsTable.$inferInsert
 export type EntryNoteSchema = typeof entryNotesTable.$inferInsert
 export type EntryHighlightSchema = typeof entryHighlightsTable.$inferInsert
 export type ReadingQueueSchema = typeof readingQueueTable.$inferInsert
+export type VocabItemSchema = typeof vocabItemsTable.$inferInsert
+export type VocabContextSchema = typeof vocabContextsTable.$inferInsert
+export type XEntryReplySchema = typeof xEntryRepliesTable.$inferInsert
 
 export type MediaModel = {
   url: string
