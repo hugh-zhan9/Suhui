@@ -20,7 +20,7 @@ const leafBlocks = (document: Document) =>
 
 const stripDuplicatedMedia = (element: Element) => {
   for (const media of element.querySelectorAll(
-    "img,picture,source,video,audio,iframe,canvas,svg,pre,code",
+    "img,picture,source,video,audio,iframe,canvas,svg,pre",
   )) {
     media.remove()
   }
