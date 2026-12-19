@@ -322,7 +322,7 @@
   "mark_all_read_button.confirm_mark_all_info": "确认将全部标记为已读？",
   "mark_all_read_button.done": "已标记",
   "mark_all_read_button.mark_all_as_read": "全部标记为已读",
-  "mark_all_read_button.mark_as_read": "标记 <which /> 为已读",
+  "mark_all_read_button.mark_as_read": "标记<which />为已读",
   "mark_all_read_button.undo": "撤销",
   "new_user_dialog.actions.close": "关闭",
   "new_user_dialog.actions.finish": "即刻体验",

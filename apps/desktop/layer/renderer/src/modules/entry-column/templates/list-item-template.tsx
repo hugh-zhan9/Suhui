@@ -7,16 +7,16 @@ import { useFeedById } from "@suhui/store/feed/hooks"
 import { useInboxById } from "@suhui/store/inbox/hooks"
 import { clsx, cn, formatEstimatedMins, formatTimeToSeconds, isSafari } from "@suhui/utils/utils"
 import { useMemo } from "react"
-import { titleCase } from "title-case"
 
 import { AudioPlayer, useAudioPlayerAtomSelector } from "~/atoms/player"
-import { useGeneralSettingKey } from "~/atoms/settings/general"
+import { useActionLanguage, useGeneralSettingKey } from "~/atoms/settings/general"
 import { useUISettingKey } from "~/atoms/settings/ui"
 import { RelativeTime } from "~/components/ui/datetime"
 import { Media } from "~/components/ui/media/Media"
 import { FEED_COLLECTION_LIST } from "~/constants"
 import { useEntryIsRead } from "~/hooks/biz/useAsRead"
 import { useRouteParamsSelector } from "~/hooks/biz/useRouteParams"
+import { useTitleCaseIfEnglish } from "~/hooks/common/useTitleCaseIfEnglish"
 import { normalizeRssTitleForRender } from "~/lib/rss-content-normalize"
 import { EntryTranslation } from "~/modules/entry-column/translation"
 import type { FeedIconEntry } from "~/modules/feed/feed-icon"
@@ -29,8 +29,17 @@ import type { UniversalItemProps } from "../types"
 
 const entrySelector = (state: EntryModel) => {
   /// keep-sorted
-  const { authorAvatar, authorUrl, cluster, description, feedId, inboxHandle, publishedAt, title } =
-    state
+  const {
+    authorAvatar,
+    authorUrl,
+    cluster,
+    description,
+    feedId,
+    inboxHandle,
+    language,
+    publishedAt,
+    title,
+  } = state
 
   const audios = state.attachments?.filter((a) => a.mime_type?.startsWith("audio") && a.url)
   const firstAudio = audios?.[0]
@@ -50,6 +59,7 @@ const entrySelector = (state: EntryModel) => {
     firstMedia,
     firstPhotoUrl,
     inboxId: inboxHandle,
+    language,
     publishedAt,
     title,
   }
@@ -89,6 +99,8 @@ export function ListItem({
   const rid = `list-item-${entryId}`
 
   const bilingual = useGeneralSettingKey("translationMode") === "bilingual"
+  const actionLanguage = useActionLanguage()
+  const titleCaseIfEnglish = useTitleCaseIfEnglish()
 
   const iconEntry: FeedIconEntry = useMemo(
     () => ({
@@ -209,8 +221,11 @@ export function ListItem({
           {entry?.title ? (
             <EntryTranslation
               className={cn("autospace-normal hyphens-auto font-medium", lineClamp.title)}
-              source={titleCase(normalizeRssTitleForRender(entry?.title))}
-              target={titleCase(normalizeRssTitleForRender(translation?.title))}
+              source={titleCaseIfEnglish(normalizeRssTitleForRender(entry?.title), entry?.language)}
+              target={titleCaseIfEnglish(
+                normalizeRssTitleForRender(translation?.title),
+                actionLanguage,
+              )}
             />
           ) : (
             <EntryTranslation

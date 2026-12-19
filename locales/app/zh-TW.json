@@ -314,7 +314,7 @@
   "mark_all_read_button.confirm_mark_all_info": "確認將全部標記為已讀？",
   "mark_all_read_button.done": "已標記",
   "mark_all_read_button.mark_all_as_read": "全部標記為已讀",
-  "mark_all_read_button.mark_as_read": "標記 <which /> 為已讀",
+  "mark_all_read_button.mark_as_read": "標記<which />為已讀",
   "mark_all_read_button.undo": "復原",
   "new_user_dialog.actions.close": "關閉",
   "new_user_dialog.actions.finish": "立即探索",

@@ -16,14 +16,14 @@ import { useInboxById } from "@suhui/store/inbox/hooks"
 import { transformVideoUrl } from "@suhui/utils/url-for-video"
 import { cn, isSafari } from "@suhui/utils/utils"
 import { useMemo } from "react"
-import { titleCase } from "title-case"
 
 import { AudioPlayer, useAudioPlayerAtomSelector } from "~/atoms/player"
-import { useGeneralSettingKey } from "~/atoms/settings/general"
+import { useActionLanguage, useGeneralSettingKey } from "~/atoms/settings/general"
 import { RelativeTime } from "~/components/ui/datetime"
 import { FEED_COLLECTION_LIST } from "~/constants"
 import { useEntryIsRead } from "~/hooks/biz/useAsRead"
 import { useRouteParamsSelector } from "~/hooks/biz/useRouteParams"
+import { useTitleCaseIfEnglish } from "~/hooks/common/useTitleCaseIfEnglish"
 import { normalizeRssTitleForRender } from "~/lib/rss-content-normalize"
 import { EntryTranslation } from "~/modules/entry-column/translation"
 import type { FeedIconEntry } from "~/modules/feed/feed-icon"
@@ -39,8 +39,17 @@ const ViewTag = IN_ELECTRON ? "webview" : "iframe"
 
 const entrySelector = (state: EntryModel) => {
   /// keep-sorted
-  const { authorAvatar, authorUrl, cluster, description, feedId, inboxHandle, publishedAt, title } =
-    state
+  const {
+    authorAvatar,
+    authorUrl,
+    cluster,
+    description,
+    feedId,
+    inboxHandle,
+    language,
+    publishedAt,
+    title,
+  } = state
 
   const audios = state.attachments?.filter((a) => a.mime_type?.startsWith("audio") && a.url)
   const video = transformVideoUrl({
@@ -64,6 +73,7 @@ const entrySelector = (state: EntryModel) => {
     firstAudio,
     firstPhotoUrl,
     inboxId: inboxHandle,
+    language,
     publishedAt,
     title,
     video,
@@ -95,6 +105,8 @@ export function AllItem({ entryId, translation, currentFeedTitle }: UniversalIte
   const inbox = useInboxById(entry?.inboxId)
 
   const bilingual = useGeneralSettingKey("translationMode") === "bilingual"
+  const actionLanguage = useActionLanguage()
+  const titleCaseIfEnglish = useTitleCaseIfEnglish()
 
   const iconEntry: FeedIconEntry = useMemo(
     () => ({
@@ -134,6 +146,7 @@ export function AllItem({ entryId, translation, currentFeedTitle }: UniversalIte
   }, [simple, translation?.description, translation?.title, bilingual])
 
   const dimRead = useGeneralSettingKey("dimRead")
+  const autoPlayVideo = useGeneralSettingKey("autoPlayVideo")
   // NOTE: prevent 0 height element, react virtuoso will not stop render any more
   if (!entry || !(feed || inbox)) return null
 
@@ -155,7 +168,7 @@ export function AllItem({ entryId, translation, currentFeedTitle }: UniversalIte
       )}
       <div className={cn("flex h-fit min-w-0 flex-1 items-center truncate text-sm leading-tight")}>
         {entry.firstAudio && <AudioIcon entryId={entryId} src={entry.firstAudio.url} />}
-        {entry.video && <VideoIcon src={entry.video} />}
+        {entry.video && <VideoIcon src={entry.video} autoPlay={autoPlayVideo} />}
         <div
           className={cn(
             "relative flex items-center",
@@ -172,8 +185,14 @@ export function AllItem({ entryId, translation, currentFeedTitle }: UniversalIte
                   "inline-flex min-w-0 items-center hyphens-auto font-medium",
                   lineClamp.title,
                 )}
-                source={titleCase(normalizeRssTitleForRender(entry?.title))}
-                target={titleCase(normalizeRssTitleForRender(translation?.title))}
+                source={titleCaseIfEnglish(
+                  normalizeRssTitleForRender(entry?.title),
+                  entry?.language,
+                )}
+                target={titleCaseIfEnglish(
+                  normalizeRssTitleForRender(translation?.title),
+                  actionLanguage,
+                )}
               />
             ) : (
               <EntryTranslation
@@ -283,13 +302,14 @@ function AudioIcon({ entryId, src }: { entryId: string; src: string }) {
   )
 }
 
-function VideoIcon({ src }: { src: string }) {
+function VideoIcon({ src, autoPlay }: { src: string; autoPlay: boolean }) {
+  const icon = <i className="i-mgc-video-cute-fi mr-1 shrink-0 text-base text-text/90" />
+  if (!autoPlay) return icon
+
   return (
     <Tooltip>
       <TooltipRoot>
-        <TooltipTrigger asChild>
-          <i className="i-mgc-video-cute-fi mr-1 shrink-0 text-base text-text/90" />
-        </TooltipTrigger>
+        <TooltipTrigger asChild>{icon}</TooltipTrigger>
         <TooltipPortal>
           <TooltipContent className="flex-col gap-1" side={"bottom"}>
             <div className="flex items-center gap-1">

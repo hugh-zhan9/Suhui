@@ -6,10 +6,16 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { ListItem } from "../../entry-column/templates/list-item-template"
 import { EntryTitle } from "./EntryTitle"
 
-const fixture = vi.hoisted(() => ({ title: "", translatedTitle: "", mode: "bilingual" }))
+const fixture = vi.hoisted(() => ({
+  title: "",
+  translatedTitle: "",
+  mode: "bilingual",
+  language: null as string | null,
+  uiLanguage: "zh-CN",
+}))
 vi.mock("@suhui/store/entry/hooks", () => ({
   useEntry: (_id: string, selector: (entry: Partial<EntryModel>) => unknown) =>
-    selector({ title: fixture.title, feedId: "feed-1" }),
+    selector({ title: fixture.title, feedId: "feed-1", language: fixture.language }),
 }))
 vi.mock("@suhui/store/collection/hooks", () => ({
   useIsEntryStarred: () => false,
@@ -61,7 +67,9 @@ vi.mock("~/modules/feed/feed-title", () => ({ FeedTitle: () => null }))
 vi.mock("~/store/feed/hooks", () => ({ getPreferredTitle: () => "Feed" }))
 vi.mock("~/components/ui/button/CommandActionButton", () => ({ CommandActionButton: () => null }))
 vi.mock("@suhui/shared/constants", () => ({ IN_ELECTRON: true }))
-vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }))
+vi.mock("react-i18next", () => ({
+  useTranslation: () => ({ t: (key: string) => key, i18n: { language: fixture.uiLanguage } }),
+}))
 vi.mock("@suhui/components/ui/button/action-button.js", () => ({
   ActionButton: ({ id, tooltip, active }: any) => (
     <button id={id} data-tooltip={tooltip} aria-pressed={active} />
@@ -93,15 +101,32 @@ describe.each([
     fixture.title = "万万没想到 6202 年了我还用 crontab &#43; HTTP Header 同步时钟"
     fixture.translatedTitle = ""
     fixture.mode = "bilingual"
+    fixture.language = null
+    fixture.uiLanguage = "zh-CN"
   })
 
   it("decodes an already cached title without refetching it", () => {
     const container = renderTitle(element())
     expect(container.textContent).toContain(
-      "万万没想到 6202 年了我还用 Crontab + HTTP Header 同步时钟",
+      "万万没想到 6202 年了我还用 crontab + HTTP Header 同步时钟",
     )
     expect(container.textContent).not.toContain("&#43;")
     expect(fixture.title).toContain("&#43;")
+  })
+
+  it("title-cases English titles while leaving non-English titles unchanged", () => {
+    fixture.title = "why your coffee is a defense weapon &#43; notes"
+    fixture.language = "en"
+    expect(renderTitle(element()).textContent).toContain(
+      "Why Your Coffee Is a Defense Weapon + Notes",
+    )
+
+    fixture.title = "万万没想到 6202 年了我还用 crontab &#43; HTTP Header 同步时钟"
+    fixture.language = "zh-CN"
+    fixture.uiLanguage = "en"
+    expect(renderTitle(element()).textContent).toContain(
+      "万万没想到 6202 年了我还用 crontab + HTTP Header 同步时钟",
+    )
   })
 
   it.each(["&#43;", "&#x2b;", "&amp;#43;"])("decodes %s before title casing", (entity) => {

@@ -2,11 +2,13 @@ import { MemoedDangerousHTMLStyle } from "@suhui/components/common/MemoedDangero
 import { Checkbox } from "@suhui/components/ui/checkbox/index.jsx"
 import { LazyKateX } from "@suhui/components/ui/katex/lazy.js"
 import { hastToContent, parseHtml as parseHtmlGeneral } from "@suhui/utils/html"
-import type { Element, Root } from "hast"
+import { disableEmbedAutoPlay } from "@suhui/utils/url-for-video"
+import type { Element, ElementContent, Root } from "hast"
 import type { Components } from "hast-util-to-jsx-runtime"
 import { createElement, lazy, Suspense } from "react"
 import { renderToString } from "react-dom/server"
 
+import { useGeneralSettingKey } from "~/atoms/settings/general"
 import { ShadowDOM } from "~/components/common/ShadowDOM"
 import { MermaidDiagram } from "~/components/ui/markdown/MermaidDiagram"
 import { MarkdownBlockImage, MarkdownLink, MarkdownP } from "~/components/ui/markdown/renderers"
@@ -39,6 +41,22 @@ const LazyCodeHighlighter = lazy(() =>
     .then((module) => ({ default: module.LazyCodeHighlighter }))
     .catch(() => ({ default: PlainCodeBlock })),
 )
+
+// Elements whose renderers mark the images in them inline, see markInlineImage
+const inlineImageParents = new Set(["span", "b", "i"])
+// The img renderer below shows an image as block media unless it is inline and narrow, and
+// video is always block media; both render <div>s
+const isBlockMedia = (item: ElementContent, parentTagName?: string): boolean => {
+  if (item.type !== "element") return false
+  if (item.tagName === "video") return true
+  if (item.tagName === "img") {
+    const isInline =
+      (item.properties as any).inline || (!!parentTagName && inlineImageParents.has(parentTagName))
+    const widthPx = Number.parseInt(String(item.properties.width))
+    return !isInline || (!Number.isNaN(widthPx) && widthPx >= 600)
+  }
+  return item.children.some((child) => isBlockMedia(child, item.tagName))
+}
 
 function markInlineImage(node?: Element) {
   for (const item of node?.children ?? []) {
@@ -110,7 +128,11 @@ const createHtmlComponents = (): Components => ({
           ((item.properties as any).inline = true)
       }
     }
-    return createElement(MarkdownP, props, props.children)
+    return createElement(
+      MarkdownP,
+      { ...props, as: node?.children.some((child) => isBlockMedia(child)) ? "div" : "p" },
+      props.children,
+    )
   },
   span: ({ node, ...props }) => {
     markInlineImage(node)
@@ -145,38 +167,7 @@ const createHtmlComponents = (): Components => ({
     }
     return createElement("input", props)
   },
-  iframe: ({ node, ...props }) => {
-    const { width, height, src, referrerPolicy, ...rest } = props
-
-    // Feeds still carry protocol-relative embeds, and the renderer is served
-    // from `app://`, so `//player.bilibili.com/...` resolved to
-    // `app://player.bilibili.com/...` and the player came up blank.
-    const resolvedSrc = typeof src === "string" && src.startsWith("//") ? `https:${src}` : src
-
-    // Apply security sandbox attributes and responsive styling
-    return createElement("iframe", {
-      ...rest,
-      src: resolvedSrc,
-      width: width || "100%",
-      height: height || "315",
-      className: "max-w-full rounded",
-      sandbox: "allow-scripts allow-same-origin allow-popups allow-forms",
-      allowFullScreen: true,
-      loading: "lazy",
-      // Avoid YouTube Error 153 https://developers.google.com/youtube/terms/required-minimum-functionality#embedded-player-api-client-identity
-      ...(typeof resolvedSrc === "string" &&
-        youtubeEmbedRegex.test(resolvedSrc) && {
-          referrerPolicy:
-            !referrerPolicy || referrerPolicy === "no-referrer" || referrerPolicy === "same-origin"
-              ? "strict-origin-when-cross-origin"
-              : referrerPolicy,
-        }),
-      style: {
-        aspectRatio: width && height ? `${width} / ${height}` : "16 / 9",
-        ...rest.style,
-      },
-    })
-  },
+  iframe: Iframe,
   pre: ({ node, ...props }) => {
     const isMermaidClass = (value: unknown) =>
       (Array.isArray(value) ? value : String(value ?? "").split(/\s+/)).some(
@@ -297,6 +288,49 @@ export const parseHtml = (
     components: getHtmlComponents(),
   })
 
+const Iframe: Components["iframe"] = ({ node, ...props }) => {
+  const { width, height, src: originalSrc, referrerPolicy, ...rest } = props
+  const autoPlayVideo = useGeneralSettingKey("autoPlayVideo")
+
+  // Feeds still carry protocol-relative embeds, and the renderer is served
+  // from `app://`, so `//player.bilibili.com/...` resolved to
+  // `app://player.bilibili.com/...` and the player came up blank.
+  const normalizedSrc =
+    typeof originalSrc === "string" && originalSrc.startsWith("//")
+      ? `https:${originalSrc}`
+      : originalSrc
+
+  // Embedded players such as Bilibili's start on their own unless their src says otherwise
+  const src =
+    !autoPlayVideo && typeof normalizedSrc === "string"
+      ? disableEmbedAutoPlay(normalizedSrc)
+      : normalizedSrc
+
+  // Apply security sandbox attributes and responsive styling
+  return createElement("iframe", {
+    ...rest,
+    src,
+    width: width || "100%",
+    height: height || "315",
+    className: "max-w-full rounded",
+    sandbox: "allow-scripts allow-same-origin allow-popups allow-forms",
+    allowFullScreen: true,
+    loading: "lazy",
+    // Avoid YouTube Error 153 https://developers.google.com/youtube/terms/required-minimum-functionality#embedded-player-api-client-identity
+    ...(typeof src === "string" &&
+      youtubeEmbedRegex.test(src) && {
+        referrerPolicy:
+          !referrerPolicy || referrerPolicy === "no-referrer" || referrerPolicy === "same-origin"
+            ? "strict-origin-when-cross-origin"
+            : referrerPolicy,
+      }),
+    style: {
+      aspectRatio: width && height ? `${width} / ${height}` : "16 / 9",
+      ...rest.style,
+    },
+  })
+}
+
 const Img: Components["img"] = ({ node, ...props }) => {
   const nextProps = {
     ...props,
@@ -314,7 +348,9 @@ const Img: Components["img"] = ({ node, ...props }) => {
 }
 
 export function extractCodeFromHtml(htmlString: string) {
-  const tempDiv = document.createElement("div")
+  // Parse in a document without a browsing context, where markup loads nothing and runs no
+  // event handlers
+  const tempDiv = document.implementation.createHTMLDocument("").createElement("div")
   tempDiv.innerHTML = htmlString
 
   const hasPre = tempDiv.querySelector("pre")
