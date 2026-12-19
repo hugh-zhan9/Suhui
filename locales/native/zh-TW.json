@@ -26,6 +26,8 @@
   "dialog.openExternalApp.message": "確定要使用其他App開啟 {{url}} 嗎？",
   "dialog.openExternalApp.title": "開啟外部App？",
   "dialog.yes": "是",
+  "findBar.next": "下一個相符項目",
+  "findBar.previous": "上一個相符項目",
   "menu.about": "關於 {{name}}",
   "menu.actualSize": "實際大小",
   "menu.bringAllToFront": "將所有視窗移至最上層",

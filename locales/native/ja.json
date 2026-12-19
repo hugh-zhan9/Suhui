@@ -26,6 +26,8 @@
   "dialog.openExternalApp.message": "本当に他の外部アプリで \"{{url}}\" を開いてもよろしいですか？",
   "dialog.openExternalApp.title": "外部のアプリで開きますか？",
   "dialog.yes": "はい",
+  "findBar.next": "次の一致",
+  "findBar.previous": "前の一致",
   "menu.about": "{{name}} について",
   "menu.actualSize": "実際のサイズ",
   "menu.bringAllToFront": "すべてを前面に移動",

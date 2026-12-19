@@ -26,6 +26,8 @@
   "dialog.openExternalApp.message": "确定要使用其他应用打开 {{url}} 吗？",
   "dialog.openExternalApp.title": "打开外部应用？",
   "dialog.yes": "是",
+  "findBar.next": "下一个匹配项",
+  "findBar.previous": "上一个匹配项",
   "menu.about": "关于 {{name}}",
   "menu.actualSize": "实际大小",
   "menu.bringAllToFront": "全部置于顶层",

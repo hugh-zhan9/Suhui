@@ -26,6 +26,8 @@
   "dialog.openExternalApp.message": "Êtes-vous sûr de vouloir ouvrir \"{{url}}\" avec une autre application ?",
   "dialog.openExternalApp.title": "Ouvrir une application externe ?",
   "dialog.yes": "Oui",
+  "findBar.next": "Occurrence suivante",
+  "findBar.previous": "Occurrence précédente",
   "menu.about": "À propos de {{name}}",
   "menu.actualSize": "Taille réelle",
   "menu.bringAllToFront": "Tout mettre au premier plan",

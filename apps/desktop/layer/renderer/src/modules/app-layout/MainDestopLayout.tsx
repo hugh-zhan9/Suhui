@@ -1,5 +1,5 @@
 import { RootPortal } from "@suhui/components/ui/portal/index.jsx"
-import { IN_ELECTRON, PROD } from "@suhui/shared/constants"
+import { PROD } from "@suhui/shared/constants"
 import { preventDefault } from "@suhui/utils/dom"
 import type { PropsWithChildren } from "react"
 import * as React from "react"
@@ -15,7 +15,6 @@ import { ROOT_CONTAINER_ID } from "~/constants/dom"
 import { EnvironmentIndicator } from "~/modules/app/EnvironmentIndicator"
 import { DebugRegistry } from "~/modules/debug/registry"
 import { EntriesProvider } from "~/modules/entry-column/context/EntriesContext"
-import { CmdF } from "~/modules/panel/cmdf"
 import { SearchCmdK } from "~/modules/panel/cmdk"
 import { CmdNTrigger } from "~/modules/panel/cmdn"
 import { AppNotificationContainer } from "~/modules/upgrade/lazy/index"
@@ -185,7 +184,6 @@ export function MainDestopLayout() {
 
       <SearchCmdK />
       <CmdNTrigger />
-      {IN_ELECTRON && <CmdF />}
     </RootContainer>
   )
 }

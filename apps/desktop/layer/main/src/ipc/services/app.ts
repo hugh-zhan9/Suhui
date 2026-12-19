@@ -38,11 +38,6 @@ interface SwitchDbConfigInput {
   dbPassword?: string
 }
 
-interface SearchInput {
-  text: string
-  options: Electron.FindInPageOptions
-}
-
 interface RendererErrorLogInput {
   type: "window-error" | "unhandled-rejection"
   message: string
@@ -185,25 +180,6 @@ export class AppService extends IpcService {
   @IpcMethod()
   readClipboard(_context: IpcContext): string {
     return clipboard.readText()
-  }
-
-  @IpcMethod()
-  async search(context: IpcContext, input: SearchInput): Promise<Electron.Result | null> {
-    const { sender: webContents } = context
-
-    const { promise, resolve } = Promise.withResolvers<Electron.Result | null>()
-
-    let requestId = -1
-    webContents.once("found-in-page", (_, result) => {
-      resolve(result.requestId === requestId ? result : null)
-    })
-    requestId = webContents.findInPage(input.text, input.options)
-    return promise
-  }
-
-  @IpcMethod()
-  clearSearch(context: IpcContext): void {
-    context.sender.stopFindInPage("keepSelection")
   }
 
   @IpcMethod()

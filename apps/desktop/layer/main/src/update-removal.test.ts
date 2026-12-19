@@ -109,6 +109,7 @@ describe("remove app update entrypoints", () => {
     vi.doMock("./lib/cleaner", () => ({ clearAllDataAndConfirm: vi.fn() }))
     vi.doMock("./lib/i18n", () => ({ t: (key: string) => key }))
     vi.doMock("./logger", () => ({ revealLogFile: vi.fn() }))
+    vi.doMock("./manager/find-bar", () => ({ FindBarManager: { open: vi.fn() } }))
     vi.doMock("./manager/window", () => ({ WindowManager: { getMainWindow: vi.fn() } }))
     vi.doMock("./updater", () => ({
       checkForAppUpdates: vi.fn(),
@@ -116,7 +117,6 @@ describe("remove app update entrypoints", () => {
     }))
     vi.doMock("@suhui/shared/bridge", () => ({ callWindowExpose: vi.fn() }))
     vi.doMock("@suhui/shared/constants", () => ({ DEV: false }))
-    vi.doMock("@suhui/shared/event", () => ({ dispatchEventOnWindow: vi.fn() }))
     vi.doMock("@pkg", () => ({ name: "溯洄" }))
 
     const { registerAppMenu } = await import("./menu")
