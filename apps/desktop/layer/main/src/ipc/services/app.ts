@@ -1,3 +1,4 @@
+import { existsSync, statSync } from "node:fs"
 import fsp from "node:fs/promises"
 import { fileURLToPath } from "node:url"
 
@@ -8,8 +9,10 @@ import type { IpcContext } from "electron-ipc-decorator"
 import { IpcMethod, IpcService } from "electron-ipc-decorator"
 import path from "pathe"
 
-import { START_IN_TRAY_ARGS } from "~/constants/app"
 import { pdfApplicationService } from "~/application/pdf/service"
+import { START_IN_TRAY_ARGS } from "~/constants/app"
+import type { BatchImageDownloadInput, BatchImageDownloadResult } from "~/lib/batch-image-download"
+import { downloadImageBatch, normalizeBatchImageUrls } from "~/lib/batch-image-download"
 import { getCacheDir, getCacheSize } from "~/lib/cleaner"
 import { getDownloadFileName } from "~/lib/download-file-name"
 import { i18n } from "~/lib/i18n"
@@ -57,6 +60,30 @@ interface ExportEntryAsPDFInput {
 
 interface Sender extends Electron.WebContents {
   getOwnerBrowserWindow: () => Electron.BrowserWindow | null
+}
+
+const MAX_APPROVED_DOWNLOAD_FOLDERS = 50
+const approvedDownloadFolders = new Set<string>()
+
+function rememberApprovedDownloadFolder(dirPath: string): void {
+  const resolved = path.resolve(dirPath)
+  if (approvedDownloadFolders.has(resolved)) {
+    approvedDownloadFolders.delete(resolved)
+  }
+  approvedDownloadFolders.add(resolved)
+  while (approvedDownloadFolders.size > MAX_APPROVED_DOWNLOAD_FOLDERS) {
+    const oldest = approvedDownloadFolders.values().next().value
+    if (oldest === undefined) break
+    approvedDownloadFolders.delete(oldest)
+  }
+}
+
+function isExistingDirectory(dirPath: string): boolean {
+  try {
+    return existsSync(dirPath) && statSync(dirPath).isDirectory()
+  } catch {
+    return false
+  }
 }
 
 export class AppService extends IpcService {
@@ -210,6 +237,85 @@ export class AppService extends IpcService {
       }
       throw err
     }
+  }
+
+  @IpcMethod()
+  async downloadImages(
+    context: IpcContext,
+    input: BatchImageDownloadInput,
+  ): Promise<BatchImageDownloadResult> {
+    const validUrls = normalizeBatchImageUrls(input?.urls)
+    if (validUrls.length === 0) {
+      return {
+        canceled: false,
+        directory: null,
+        total: 0,
+        succeeded: 0,
+        failed: 0,
+        failedUrls: [],
+      }
+    }
+
+    const rememberedDir = store.get(StoreKey.LastImageDownloadDir)
+    const existingRememberedDir =
+      typeof rememberedDir === "string" &&
+      rememberedDir.trim().length > 0 &&
+      isExistingDirectory(rememberedDir)
+        ? rememberedDir
+        : null
+
+    const senderWindow = (context?.sender as Sender | undefined)?.getOwnerBrowserWindow?.() ?? null
+    const dialogOptions: Electron.OpenDialogOptions = {
+      title: "选择图片保存目录",
+      buttonLabel: "保存到此文件夹",
+      defaultPath: existingRememberedDir || app.getPath("downloads"),
+      properties: ["openDirectory", "createDirectory"],
+    }
+    const dialogResult = senderWindow
+      ? await dialog.showOpenDialog(senderWindow, dialogOptions)
+      : await dialog.showOpenDialog(dialogOptions)
+
+    const parentDir = dialogResult.filePaths[0]
+    if (dialogResult.canceled || !parentDir) {
+      return {
+        canceled: true,
+        directory: null,
+        total: validUrls.length,
+        succeeded: 0,
+        failed: 0,
+        failedUrls: [],
+      }
+    }
+
+    store.set(StoreKey.LastImageDownloadDir, parentDir)
+
+    const result = await downloadImageBatch({
+      urls: validUrls,
+      parentDir,
+      folderName: input?.folderName,
+      refererUrl: input?.refererUrl,
+    })
+
+    if (result.directory) {
+      rememberApprovedDownloadFolder(result.directory)
+    }
+
+    return result
+  }
+
+  @IpcMethod()
+  async openDownloadedFolder(_context: IpcContext, dirPath: string): Promise<boolean> {
+    if (typeof dirPath !== "string" || !dirPath.trim()) {
+      return false
+    }
+
+    const resolved = path.resolve(dirPath)
+    if (!approvedDownloadFolders.has(resolved) || !isExistingDirectory(resolved)) {
+      return false
+    }
+
+    const errorMessage = await shell.openPath(resolved)
+    return errorMessage === ""
   }
 
   @IpcMethod()
