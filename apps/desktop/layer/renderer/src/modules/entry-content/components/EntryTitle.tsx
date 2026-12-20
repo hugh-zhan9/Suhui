@@ -36,6 +36,7 @@ import { getPreferredTitle } from "~/store/feed/hooks"
 
 import { EntryTranslation } from "../../entry-column/translation"
 import { useEntryTranslationQuery } from "../use-entry-translation-query"
+import { DownloadEntryImagesButton } from "./DownloadEntryImagesButton"
 import {
   shouldShowOriginalActionButton,
   shouldShowReadabilityActionButton,
@@ -321,6 +322,10 @@ export const EntryTitle = ({
                 id={`${entryId}/${COMMAND_ID.entry.exportAsPDF}/detail-title`}
               />
             )}
+            <DownloadEntryImagesButton
+              entryId={entryId}
+              id={`${entryId}/download-images/detail-title`}
+            />
             <CommandActionButton
               commandId={COMMAND_ID.entry.star}
               active={isStarred}

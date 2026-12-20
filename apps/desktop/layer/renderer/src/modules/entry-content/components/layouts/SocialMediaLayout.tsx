@@ -44,6 +44,7 @@ import { WrappedElementProvider } from "~/providers/wrapped-element-provider"
 import { useEntryContent } from "../../hooks"
 import { refreshEntryAnnotations, useEntryAnnotations } from "../../hooks/useEntryAnnotations"
 import { DeferredEntryAnnotationsPanel } from "../DeferredEntryAnnotationsPanel"
+import { DownloadEntryImagesButton } from "../DownloadEntryImagesButton"
 import { EntryRenderError } from "../entry-content/EntryRenderError"
 import { EntryHighlightLayer } from "../EntryHighlightLayer"
 import { EntryTitleTranslationActions } from "../EntryTitle"
@@ -213,10 +214,16 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
         {(IN_ELECTRON || xEntry) && (
           <div className="flex shrink-0 flex-wrap items-center gap-2">
             {IN_ELECTRON && (
-              <EntryTitleTranslationActions
-                entryId={entryId}
-                translationEnabled={enableTranslation}
-              />
+              <>
+                <EntryTitleTranslationActions
+                  entryId={entryId}
+                  translationEnabled={enableTranslation}
+                />
+                <DownloadEntryImagesButton
+                  entryId={entryId}
+                  id={`${entryId}/download-images/social`}
+                />
+              </>
             )}
             {xEntry && (
               <>

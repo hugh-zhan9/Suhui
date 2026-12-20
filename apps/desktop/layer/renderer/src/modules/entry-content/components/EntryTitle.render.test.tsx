@@ -12,10 +12,19 @@ const fixture = vi.hoisted(() => ({
   mode: "bilingual",
   language: null as string | null,
   uiLanguage: "zh-CN",
+  content: null as string | null,
+  media: [] as EntryModel["media"],
 }))
 vi.mock("@suhui/store/entry/hooks", () => ({
   useEntry: (_id: string, selector: (entry: Partial<EntryModel>) => unknown) =>
-    selector({ title: fixture.title, feedId: "feed-1", language: fixture.language }),
+    selector({
+      title: fixture.title,
+      feedId: "feed-1",
+      language: fixture.language,
+      content: fixture.content,
+      media: fixture.media,
+      url: "https://example.com/article",
+    }),
 }))
 vi.mock("@suhui/store/collection/hooks", () => ({
   useIsEntryStarred: () => false,
@@ -28,15 +37,18 @@ vi.mock("@suhui/store/inbox/hooks", () => ({ useInboxById: vi.fn() }))
 vi.mock("@suhui/store/subscription/hooks", () => ({ useSubscriptionByFeedId: vi.fn() }))
 vi.mock("@suhui/store/translation/hooks", () => ({
   useEntryTranslation: () => ({ title: fixture.translatedTitle }),
-  useEntryTranslationProgress: () => undefined,
+  useEntryTranslationProgress: () => {},
 }))
 vi.mock("@suhui/store/runtime", () => ({ runtimeClient: {} }))
 vi.mock("~/atoms/ai-translation", () => ({
   setCurrentTranslationOverride: vi.fn(),
   useShowAITranslation: () => true,
 }))
+vi.mock("../hooks", () => ({
+  useEntryContent: () => ({ content: fixture.content }),
+}))
 vi.mock("../use-entry-translation-query", () => ({
-  useEntryTranslationQuery: () => undefined,
+  useEntryTranslationQuery: () => {},
 }))
 vi.mock("~/atoms/readability", () => ({ useEntryIsInReadability: () => false }))
 vi.mock("~/atoms/settings/general", () => ({
@@ -103,6 +115,8 @@ describe.each([
     fixture.mode = "bilingual"
     fixture.language = null
     fixture.uiLanguage = "zh-CN"
+    fixture.content = null
+    fixture.media = []
   })
 
   it("decodes an already cached title without refetching it", () => {
@@ -172,5 +186,24 @@ describe("translated article title", () => {
     expect(metaRow?.contains(button)).toBe(true)
     expect(titleLink).not.toBeNull()
     expect(metaRow?.contains(titleLink)).toBe(false)
+  })
+
+  it("mounts DownloadEntryImagesButton in detail title actions when images exist and hides it otherwise", () => {
+    fixture.content = null
+    fixture.media = []
+    const textOnly = renderTitle(<EntryTitle entryId="entry-1" noRecentReader />)
+    expect(textOnly.querySelector('button[id="entry-1/download-images/detail-title"]')).toBeNull()
+
+    fixture.content = '<p><img src="https://cdn.example.com/photo-1.jpg" /></p>'
+    const withImages = renderTitle(<EntryTitle entryId="entry-1" noRecentReader />)
+    const actions = withImages.querySelector("[data-entry-title-actions]")
+    const downloadButton = withImages.querySelector<HTMLButtonElement>(
+      'button[id="entry-1/download-images/detail-title"]',
+    )
+
+    expect(actions).not.toBeNull()
+    expect(downloadButton).not.toBeNull()
+    expect(actions?.contains(downloadButton)).toBe(true)
+    expect(downloadButton?.dataset.tooltip).toBe("下载全部图片（共 1 张）")
   })
 })

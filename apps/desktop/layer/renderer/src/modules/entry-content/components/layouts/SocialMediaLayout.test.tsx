@@ -52,6 +52,7 @@ const accountBannerSpy = vi.fn()
 const articleStatusBarSpy = vi.fn()
 const unfollowButtonSpy = vi.fn()
 const translationActionsSpy = vi.fn()
+const downloadImagesButtonSpy = vi.fn()
 const showAITranslationSpy = vi.fn()
 const presentSpy = vi.fn()
 const contentBodySpy = vi.fn()
@@ -134,6 +135,19 @@ vi.mock("../../hooks", () => ({
     content: mockResolvedEntryContent !== undefined ? mockResolvedEntryContent : mockEntry?.content,
     isPending: false,
   }),
+}))
+
+vi.mock("../DownloadEntryImagesButton", () => ({
+  DownloadEntryImagesButton: (props: any) => {
+    downloadImagesButtonSpy(props)
+    return (
+      <div
+        data-testid="download-entry-images-button-mock"
+        data-entry-id={props.entryId}
+        data-button-id={props.id ?? ""}
+      />
+    )
+  },
 }))
 
 vi.mock("../EntryTitle", () => ({
@@ -761,9 +775,17 @@ describe("SocialMediaLayout", () => {
       entryId: "entry-x-1",
       translationEnabled: true,
     })
+    expect(
+      container.querySelector('[data-testid="download-entry-images-button-mock"]'),
+    ).not.toBeNull()
+    expect(downloadImagesButtonSpy).toHaveBeenLastCalledWith({
+      entryId: "entry-x-1",
+      id: "entry-x-1/download-images/social",
+    })
 
     // Non-X social media entries also get translation actions in the header
     translationActionsSpy.mockClear()
+    downloadImagesButtonSpy.mockClear()
     mockShowAITranslation = false
     mockEntry = {
       feedId: "feed-masto-1",
@@ -785,6 +807,13 @@ describe("SocialMediaLayout", () => {
     expect(translationActionsSpy).toHaveBeenLastCalledWith({
       entryId: "entry-masto-1",
       translationEnabled: false,
+    })
+    expect(
+      container.querySelector('[data-testid="download-entry-images-button-mock"]'),
+    ).not.toBeNull()
+    expect(downloadImagesButtonSpy).toHaveBeenLastCalledWith({
+      entryId: "entry-masto-1",
+      id: "entry-masto-1/download-images/social",
     })
   })
 
