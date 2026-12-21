@@ -379,4 +379,122 @@ describe("XArticleStatusBar", () => {
     ])
     expect(container.querySelector('[data-testid="x-article-status-bar"]')).toBeNull()
   })
+
+  it("auto-hydrates bare quoted X Article stubs with target=quote and preserves outer tweet title/media", async () => {
+    const quoteStubHtml =
+      '<article class="x-tweet" data-x-tweet-id="2133563175652196616"><div class="x-tweet-body"><p>Outer commentary</p></div><blockquote class="x-quote-tweet" data-x-quote-id="2133511178219647145"><header class="x-quote-header"><strong>AlexZ</strong> <a href="https://x.com/blackanger/status/2133511178219647145">@blackanger</a></header><div class="x-quote-body"><p><a href="https://x.com/i/article/2133509957995892736">x.com/i/article/2133…</a></p></div></blockquote></article>'
+    const quoteFullHtml =
+      '<article class="x-tweet" data-x-tweet-id="2133563175652196616"><div class="x-tweet-body"><p>Outer commentary</p></div><blockquote class="x-quote-tweet" data-x-quote-id="2133511178219647145"><header class="x-quote-header"><strong>AlexZ</strong></header><section class="x-quote-article" data-x-quote-article-id="2133509957995892736" data-x-quote-article-state="full"><h2>Quoted Full</h2><div class="x-quote-article-body"><p>Body</p></div></section></blockquote></article>'
+    const stored = makeStoredEntry({
+      id: "entry-quote-stub-1",
+      title: "Outer commentary",
+      description: "Outer description",
+      content: quoteStubHtml,
+      media: [{ url: "https://pbs.twimg.com/outer.jpg", type: "photo" }],
+    })
+    mockEntriesById.set(stored.id, stored)
+
+    fetchEntryArticleSpy.mockResolvedValueOnce({
+      entryId: stored.id,
+      articleId: "2133509957995892736",
+      articleState: "full",
+      title: "Should not overwrite outer",
+      description: "Should not overwrite desc",
+      content: quoteFullHtml,
+      media: null,
+    })
+
+    await act(async () =>
+      root.render(
+        <XArticleStatusBar
+          entryId={stored.id}
+          content={quoteStubHtml}
+          title={stored.title}
+          externalUrl={stored.url}
+        />,
+      ),
+    )
+
+    expect(fetchEntryArticleSpy).toHaveBeenCalledTimes(1)
+    expect(fetchEntryArticleSpy).toHaveBeenCalledWith(stored.id, { target: "quote" })
+    expect(upsertManyInSessionSpy).toHaveBeenCalledWith([
+      expect.objectContaining({
+        id: stored.id,
+        title: "Outer commentary",
+        description: "Outer description",
+        content: quoteFullHtml,
+        media: [{ url: "https://pbs.twimg.com/outer.jpg", type: "photo" }],
+      }),
+    ])
+    expect(container.querySelector('[data-testid="x-article-status-bar"]')).toBeNull()
+  })
+
+  it("shows on-demand expand button for quoted X Article previews without auto-fetching", async () => {
+    const quotePreviewHtml =
+      '<article class="x-tweet"><div class="x-tweet-body"><p>Great breakdown</p></div><blockquote class="x-quote-tweet" data-x-quote-id="2132089128166776885"><header class="x-quote-header"><strong>Author</strong></header><div class="x-quote-article" data-x-quote-article-id="2132084496115580928" data-x-quote-article-state="preview"><div class="x-quote-article-title"><strong>Quoted Title</strong></div><p class="x-quote-article-preview">Snippet</p></div></blockquote></article>'
+    const stored = makeStoredEntry({
+      id: "entry-quote-prev-1",
+      title: "Great breakdown",
+      content: quotePreviewHtml,
+    })
+    mockEntriesById.set(stored.id, stored)
+
+    await act(async () =>
+      root.render(
+        <XArticleStatusBar entryId={stored.id} content={quotePreviewHtml} title={stored.title} />,
+      ),
+    )
+
+    expect(fetchEntryArticleSpy).not.toHaveBeenCalled()
+    const bar = container.querySelector('[data-testid="x-article-status-bar"]') as HTMLElement
+    expect(bar?.dataset.target).toBe("quote")
+    expect(bar?.dataset.state).toBe("preview")
+    const btn = container.querySelector('[data-testid="x-article-retry-btn"]') as HTMLButtonElement
+    expect(btn.textContent).toContain("展开引用长文")
+    const openLink = container.querySelector(
+      '[data-testid="x-article-open-in-x"]',
+    ) as HTMLAnchorElement
+    expect(openLink.getAttribute("href")).toBe("https://x.com/i/article/2132084496115580928")
+
+    fetchEntryArticleSpy.mockResolvedValueOnce({
+      entryId: stored.id,
+      articleId: "2132084496115580928",
+      articleState: "full",
+      title: "Great breakdown",
+      description: null,
+      content: quotePreviewHtml.replace(
+        'data-x-quote-article-state="preview"',
+        'data-x-quote-article-state="full"',
+      ),
+      media: null,
+    })
+
+    await act(async () => {
+      btn.click()
+    })
+    expect(fetchEntryArticleSpy).toHaveBeenCalledWith(stored.id, { target: "quote" })
+    expect(container.querySelector('[data-testid="x-article-status-bar"]')).toBeNull()
+  })
+
+  it("silently suppresses X_ARTICLE_NOT_FOUND when auto-hydrating commentary tweets with an inline X Article link", async () => {
+    const commentaryHtml =
+      '<article class="x-tweet"><div class="x-tweet-body"><p>Long commentary recommending someone else article end to end <a href="https://x.com/i/article/2134115503853748224">x.com/i/article/2134…</a></p></div></article>'
+    fetchEntryArticleSpy.mockRejectedValueOnce(
+      new Error("X_ARTICLE_NOT_FOUND: 未找到该推文对应的 X 长文内容"),
+    )
+
+    await act(async () =>
+      root.render(
+        <XArticleStatusBar
+          entryId="entry-commentary-1"
+          content={commentaryHtml}
+          title="Long commentary"
+        />,
+      ),
+    )
+
+    expect(fetchEntryArticleSpy).toHaveBeenCalledTimes(1)
+    expect(fetchEntryArticleSpy).toHaveBeenCalledWith("entry-commentary-1")
+    expect(container.querySelector('[data-testid="x-article-status-bar"]')).toBeNull()
+  })
 })

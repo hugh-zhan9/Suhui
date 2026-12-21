@@ -4,13 +4,17 @@ import { describe, expect, it, vi } from "vitest"
 import {
   buildXProfileUrl,
   buildXReplyPermalink,
+  extractExternalLinksFromTweetHtml,
+  extractQuotedXArticleUrl,
   extractXArticleUrl,
   extractXAuthorHandle,
   fetchXEntryArticle,
   formatCompactCount,
   formatXRateLimitReset,
+  getQuotedXArticleState,
   getXArticleContentState,
   getXConnectionState,
+  hasLinkedMainXArticle,
   htmlToPlainText,
   isXAccountWarningState,
   isXArticleContent,
@@ -310,5 +314,57 @@ describe("modules/x/utils", () => {
         xBag.fetchEntryArticle = previous
       }
     }
+  })
+
+  it("detects commentary-linked main X Articles and quoted X Article states cleanly", () => {
+    const commentaryTweet =
+      '<article class="x-tweet"><div class="x-tweet-body"><p>如果你喜欢用 Antigravity 一定要看看这篇长文 <a href="https://x.com/i/article/2134115503853748224">x.com/i/article/2134…</a></p></div></article>'
+    expect(hasLinkedMainXArticle(commentaryTweet)).toBe(true)
+    expect(
+      hasLinkedMainXArticle(
+        '<article class="x-tweet"><section class="x-article" data-x-article-state="full"><p>https://x.com/i/article/1</p></section></article>',
+      ),
+    ).toBe(false)
+
+    const quoteStub =
+      '<article class="x-tweet"><div class="x-tweet-body"><p>Outer</p></div><blockquote class="x-quote-tweet" data-x-quote-id="2133511178219647145"><div class="x-quote-body"><p><a href="https://x.com/i/article/2133509957995892736">x.com/i/article/2133…</a></p></div></blockquote></article>'
+    expect(hasLinkedMainXArticle(quoteStub)).toBe(false)
+    expect(getQuotedXArticleState(quoteStub)).toBe("stub")
+    expect(extractQuotedXArticleUrl(quoteStub)).toBe("https://x.com/i/article/2133509957995892736")
+
+    const quotePreview =
+      '<article class="x-tweet"><blockquote class="x-quote-tweet" data-x-quote-id="2132"><div class="x-quote-article" data-x-quote-article-id="2131"><p>Snippet</p></div></blockquote></article>'
+    expect(getQuotedXArticleState(quotePreview)).toBe("preview")
+    expect(extractQuotedXArticleUrl(quotePreview)).toBe("https://x.com/i/article/2131")
+
+    const quoteFull =
+      '<article class="x-tweet"><blockquote class="x-quote-tweet" data-x-quote-id="2132"><section class="x-quote-article" data-x-quote-article-id="2131" data-x-quote-article-state="full"><p>Body</p></section></blockquote></article>'
+    expect(getQuotedXArticleState(quoteFull)).toBe("full")
+  })
+
+  it("extracts deduplicated public external web links while filtering X, media, and private addresses", () => {
+    const html = `<article class="x-tweet"><div class="x-tweet-body"><p>
+      Read <a href="https://www.paulgraham.com/superlinear.html#top">Superlinear Returns</a>
+      and <a href="https://www.paulgraham.com/superlinear.html#other">duplicate</a>
+      and <a href="https://arxiv.org/abs/2612.28623">arxiv.org/abs/2612…</a>
+      ignoring <a href="https://x.com/i/article/123">x article</a>,
+      <a href="https://t.co/short">t.co</a>,
+      <a href="https://example.com/pic.png">img</a>,
+      <a href="http://localhost:3000/secret">local</a>,
+      <a href="http://192.168.1.5/router">lan</a>
+    </p></div></article>`
+
+    expect(extractExternalLinksFromTweetHtml(html)).toEqual([
+      {
+        url: "https://www.paulgraham.com/superlinear.html",
+        hostname: "paulgraham.com",
+        displayLabel: "Superlinear Returns",
+      },
+      {
+        url: "https://arxiv.org/abs/2612.28623",
+        hostname: "arxiv.org",
+        displayLabel: "arxiv.org/abs/2612.28623",
+      },
+    ])
   })
 })

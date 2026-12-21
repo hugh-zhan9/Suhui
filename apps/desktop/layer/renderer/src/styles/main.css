@@ -67,17 +67,70 @@
 
 .x-article-tweet-embed,
 .x-link-card,
-.x-quote-tweet {
-  @apply border border-border bg-fill-quaternary/50;
-  margin-block: 1.25rem;
+.x-quote-tweet,
+.x-tweet-prose blockquote {
+  @apply border border-border/80 bg-fill-quaternary/45;
+  margin-block: 1.125rem;
+  border-inline-start-width: 3px;
   border-radius: 0.75rem;
-  padding: 0.875rem 1rem;
+  padding: 0.875rem 1.0625rem;
   font-style: normal;
+  quotes: none;
+}
+
+.x-tweet-prose blockquote p::before,
+.x-tweet-prose blockquote p::after,
+.x-quote-tweet p::before,
+.x-quote-tweet p::after {
+  content: none;
+}
+
+.x-tweet-prose blockquote > header {
+  @apply text-text-secondary;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.375rem;
+  margin-top: 0;
+  margin-bottom: 0.5rem;
+  font-size: 0.875rem;
+  line-height: 1.4;
+}
+
+.x-tweet-prose blockquote > header strong {
+  @apply text-text;
+  font-weight: 600;
+}
+
+.x-tweet-prose blockquote > :last-child {
+  margin-bottom: 0;
+}
+
+.x-tweet-prose blockquote h2 {
+  margin-top: 0.375rem;
+  margin-bottom: 0.75rem;
+  font-size: 1.25rem;
+  line-height: 1.35;
+  font-weight: 700;
+}
+
+.x-tweet-prose blockquote figure {
+  margin-block: 0.875rem;
+}
+
+.x-tweet-prose blockquote figure img {
+  border-radius: 0.625rem;
 }
 
 .x-article-prose blockquote {
   @apply border-border;
   font-style: normal;
+  quotes: none;
+}
+
+.x-article-prose blockquote p::before,
+.x-article-prose blockquote p::after {
+  content: none;
 }
 
 @media print {

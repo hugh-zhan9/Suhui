@@ -309,6 +309,13 @@ export interface XArticleHydrateResult {
 
 export interface FetchXEntryArticleOptions {
   forceRefresh?: boolean
+  target?: "main" | "quote"
+}
+
+export interface XExternalLinkItem {
+  url: string
+  hostname: string
+  displayLabel: string
 }
 
 type RuntimeXArticleClient = {
@@ -324,13 +331,31 @@ const X_ARTICLE_DATA_ID_ATTR_RE = /<[^>]+\bdata-x-article-id\s*=/i
 const X_ARTICLE_DATA_ID_VALUE_RE = /<[^>]+\bdata-x-article-id=["'](\d{1,32})["']/i
 const X_ARTICLE_STATE_FULL_RE = /<[^>]+\bdata-x-article-state=["']full["']/i
 const X_ARTICLE_STATE_PREVIEW_RE = /<[^>]+\bdata-x-article-state=["']preview["']/i
+const X_QUOTE_ID_ATTR_RE = /\bdata-x-quote-id=["'](\d{1,32})["']/i
+const X_QUOTE_STATUS_URL_RE =
+  /https?:\/\/(?:www\.|mobile\.|m\.)?(?:x|twitter)\.com\/\w{1,15}\/status\/(\d{1,32})\b/i
+const X_QUOTE_ARTICLE_STATE_FULL_RE = /<[^>]+\bdata-x-quote-article-state=["']full["']/i
+const X_QUOTE_ARTICLE_BLOCK_RE =
+  /<(?:div|section)\b[^>]+\bclass=["'][^"']*\bx-quote-article\b[^"']*["']|<[^>]+\bdata-x-quote-article-id=/i
+const X_QUOTE_ARTICLE_ID_VALUE_RE = /<[^>]+\bdata-x-quote-article-id=["'](\d{1,32})["']/i
 const X_ARTICLE_URL_RE =
-  /https?:\/\/(?:www\.|mobile\.|m\.)?(?:x|twitter)\.com\/i\/article\/(\d{1,32})\b/i
+  /https?:\/\/(?:www\.|mobile\.|m\.)?(?:x|twitter)\.com\/(?:i|\w{1,15})\/articles?\/(\d{1,32})\b/i
 const X_ARTICLE_DISPLAY_LINK_RE =
-  /(?:https?:\/\/)?(?:www\.|mobile\.|m\.)?(?:x|twitter)\.com\/i\/article\/[^\s<"'()]+/gi
+  /(?:https?:\/\/)?(?:www\.|mobile\.|m\.)?(?:x|twitter)\.com\/(?:i|\w{1,15})\/articles?\/[^\s<"'()]+/gi
 const X_ARTICLE_EXACT_DISPLAY_LINK_RE =
-  /^(?:https?:\/\/)?(?:www\.|mobile\.|m\.)?(?:x|twitter)\.com\/i\/article\/\S*$/i
+  /^(?:https?:\/\/)?(?:www\.|mobile\.|m\.)?(?:x|twitter)\.com\/(?:i|\w{1,15})\/articles?\/\S*$/i
 const X_ARTICLE_STUB_MAX_EXTRA_CHARS = 15
+const X_EXTERNAL_IGNORED_HOSTS = new Set([
+  ...X_WEB_HOSTS,
+  "t.co",
+  "pbs.twimg.com",
+  "video.twimg.com",
+  "pic.twitter.com",
+  "pic.x.com",
+])
+const X_EXTERNAL_BINARY_EXT_RE =
+  /\.(?:jpe?g|png|gif|webp|avif|svg|ico|bmp|mp4|mov|m4v|webm|m3u8|mp3|wav|ogg|m4a|pdf|zip|tar|gz|dmg|pkg|exe)$/i
+const MAX_EXTERNAL_LINKS_PER_TWEET = 6
 
 const xArticleAutoAttemptedEntryIds = new Set<string>()
 const xArticleInFlightRequests = new Map<string, Promise<XArticleHydrateResult>>()
@@ -501,6 +526,193 @@ export function needsXArticleHydration(input: {
 }): boolean {
   const state = getXArticleContentState(input.content, input.title)
   return state === "stub" || state === "preview"
+}
+
+function findQuoteBlockRange(content: string): { start: number; end: number } | null {
+  const opening = /<blockquote\b[^>]*\bclass=["'][^"']*\bx-quote-tweet\b[^"']*["'][^>]*>/i.exec(
+    content,
+  )
+  if (!opening) return null
+  let depth = 1
+  const afterOpen = opening.index + opening[0].length
+  for (const tag of content.slice(afterOpen).matchAll(/<\/?blockquote\b[^>]*>/gi)) {
+    depth += tag[0].startsWith("</") ? -1 : 1
+    if (depth === 0) {
+      return { start: opening.index, end: afterOpen + tag.index + tag[0].length }
+    }
+  }
+  return { start: opening.index, end: content.length }
+}
+
+function stripQuoteBlocksHtml(content: string): string {
+  let result = content
+  while (true) {
+    const range = findQuoteBlockRange(result)
+    if (!range) break
+    result = `${result.slice(0, range.start)} ${result.slice(range.end)}`
+  }
+  return result
+}
+
+export function hasLinkedMainXArticle(content?: string | null, title?: string | null): boolean {
+  if (
+    content &&
+    (X_ARTICLE_STATE_FULL_RE.test(content) || X_ARTICLE_STATE_PREVIEW_RE.test(content))
+  ) {
+    return false
+  }
+  const trimmed = content?.trim() ?? ""
+  if (trimmed) {
+    const withoutQuote = stripQuoteBlocksHtml(trimmed)
+    if (X_ARTICLE_URL_RE.test(withoutQuote)) return true
+  }
+  if (title && X_ARTICLE_URL_RE.test(title) && !findQuoteBlockRange(trimmed)) {
+    return true
+  }
+  return false
+}
+
+function extractQuoteBlockHtml(content?: string | null): string | null {
+  if (!content) return null
+  const range = findQuoteBlockRange(content)
+  return range ? content.slice(range.start, range.end) : null
+}
+
+function extractQuoteTweetId(quoteHtml: string): string | null {
+  const attrMatch = X_QUOTE_ID_ATTR_RE.exec(quoteHtml)
+  if (attrMatch?.[1]) return attrMatch[1]
+  const statusMatch = X_QUOTE_STATUS_URL_RE.exec(quoteHtml)
+  return statusMatch?.[1] ?? null
+}
+
+export function getQuotedXArticleState(content?: string | null): XArticleContentState | null {
+  const quoteHtml = extractQuoteBlockHtml(content)
+  if (!quoteHtml) return null
+  if (X_QUOTE_ARTICLE_STATE_FULL_RE.test(quoteHtml)) return "full"
+  const quoteTweetId = extractQuoteTweetId(quoteHtml)
+  if (!quoteTweetId) return null
+  if (X_QUOTE_ARTICLE_BLOCK_RE.test(quoteHtml)) return "preview"
+  if (X_ARTICLE_URL_RE.test(quoteHtml)) return "stub"
+  return null
+}
+
+export function extractQuotedXArticleUrl(content?: string | null): string | null {
+  const quoteHtml = extractQuoteBlockHtml(content)
+  if (!quoteHtml) return null
+  const urlMatch = X_ARTICLE_URL_RE.exec(quoteHtml)
+  if (urlMatch?.[1]) return `https://x.com/i/article/${urlMatch[1]}`
+  const idMatch = X_QUOTE_ARTICLE_ID_VALUE_RE.exec(quoteHtml)
+  if (idMatch?.[1]) return `https://x.com/i/article/${idMatch[1]}`
+  const quoteTweetId = extractQuoteTweetId(quoteHtml)
+  return quoteTweetId ? `https://x.com/i/web/status/${quoteTweetId}` : null
+}
+
+function isPrivateOrLocalHostname(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase()
+  if (!host || host === "localhost" || host.endsWith(".local") || host.endsWith(".internal")) {
+    return true
+  }
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
+    const [a, b] = host.split(".").map(Number)
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 172 && b !== undefined && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 169 && b === 254) ||
+      (a === 100 && b !== undefined && b >= 64 && b <= 127)
+    ) {
+      return true
+    }
+  }
+  if (host.includes(":")) {
+    const clean = host.split("%")[0] ?? host
+    if (
+      clean === "::1" ||
+      clean === "::" ||
+      /^fe[89ab][0-9a-f]:/i.test(clean) ||
+      /^f[cd][0-9a-f]{2}:/i.test(clean)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+function formatExternalLinkLabel(parsed: URL, anchorText: string): string {
+  const cleanAnchor = anchorText.replaceAll(/\s+/g, " ").trim()
+  const looksLikeRawOrTruncatedUrl =
+    !cleanAnchor ||
+    /^https?:\/\//i.test(cleanAnchor) ||
+    /^[a-z0-9.-]+\.[a-z]{2,}(?:\/|\u2026|\.\.\.)/i.test(cleanAnchor)
+  if (!looksLikeRawOrTruncatedUrl && cleanAnchor.length >= 3 && cleanAnchor.length <= 120) {
+    return cleanAnchor
+  }
+  const decodedPath = (() => {
+    try {
+      return decodeURIComponent(parsed.pathname)
+    } catch {
+      return parsed.pathname
+    }
+  })().replace(/\/+$/, "")
+  const shortHost = parsed.hostname.replace(/^www\./i, "")
+  if (!decodedPath || decodedPath === "/") return shortHost
+  const combined = `${shortHost}${decodedPath}`
+  return combined.length > 72 ? `${combined.slice(0, 69)}…` : combined
+}
+
+export function extractExternalLinksFromTweetHtml(html?: string | null): XExternalLinkItem[] {
+  const trimmed = html?.trim()
+  if (!trimmed) return []
+
+  const candidates: Array<{ href: string; text: string }> = []
+  if (typeof DOMParser !== "undefined") {
+    const doc = new DOMParser().parseFromString(trimmed, "text/html")
+    for (const anchor of doc.body.querySelectorAll("a[href]")) {
+      const href = anchor.getAttribute("href")?.trim() ?? ""
+      if (!href) continue
+      candidates.push({ href, text: anchor.textContent ?? "" })
+    }
+  } else {
+    for (const match of trimmed.matchAll(
+      /<a\b[^>]*\bhref=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi,
+    )) {
+      const href = match[1]?.trim() ?? ""
+      const text = (match[2] ?? "").replaceAll(/<[^>]+>/g, " ")
+      if (href) candidates.push({ href, text })
+    }
+  }
+
+  const seen = new Set<string>()
+  const result: XExternalLinkItem[] = []
+  for (const item of candidates) {
+    let parsed: URL
+    try {
+      parsed = new URL(item.href)
+    } catch {
+      continue
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue
+    const hostnameLower = parsed.hostname.toLowerCase()
+    if (X_EXTERNAL_IGNORED_HOSTS.has(hostnameLower)) continue
+    if (isPrivateOrLocalHostname(hostnameLower)) continue
+    if (X_EXTERNAL_BINARY_EXT_RE.test(parsed.pathname)) continue
+
+    parsed.hash = ""
+    const normalized = parsed.toString()
+    if (seen.has(normalized)) continue
+    seen.add(normalized)
+
+    result.push({
+      url: normalized,
+      hostname: hostnameLower.replace(/^www\./i, ""),
+      displayLabel: formatExternalLinkLabel(parsed, item.text),
+    })
+    if (result.length >= MAX_EXTERNAL_LINKS_PER_TWEET) break
+  }
+
+  return result
 }
 
 export function sanitizeXArticleErrorMessage(raw: string): string {

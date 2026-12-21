@@ -29,6 +29,7 @@ import { extractSurroundingSentence } from "~/lib/vocab-echo"
 import { EntryVocabEchoLayer } from "~/modules/vocab/EntryVocabEchoLayer"
 import { VocabLookupPopover } from "~/modules/vocab/VocabLookupPopover"
 import {
+  getQuotedXArticleState,
   getXArticleContentState,
   isXArticleContent,
   isXEntry,
@@ -36,6 +37,7 @@ import {
 } from "~/modules/x/utils"
 import { XAccountBanner } from "~/modules/x/XAccountBanner"
 import { XArticleStatusBar } from "~/modules/x/XArticleStatusBar"
+import { XExternalLinksPanel } from "~/modules/x/XExternalLinksPanel"
 import type { XReplyVocabLookupRequest } from "~/modules/x/XRepliesSection"
 import { XRepliesSection } from "~/modules/x/XRepliesSection"
 import { XUnfollowButton } from "~/modules/x/XUnfollowButton"
@@ -196,11 +198,14 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
   const effectiveContent = resolvedContent ?? entry.content
   const isArticle = xEntry && isXArticleContent(effectiveContent)
   const articleState = xEntry ? getXArticleContentState(effectiveContent, entry.title) : null
+  const hasFullQuotedArticle = xEntry && getQuotedXArticleState(effectiveContent) === "full"
+  const hasOuterVideoMedia = Boolean(entry?.media?.some((m) => m.type === "video"))
+  const renderInlineArticleMedia = isArticle || (hasFullQuotedArticle && !hasOuterVideoMedia)
 
   const disableInlineMedia = shouldDisableInlineMediaInSocialLayout({
     noMedia: !!noMedia,
     mediaCount: entry?.media?.length ?? 0,
-    isXArticle: isArticle,
+    isXArticle: renderInlineArticleMedia,
   })
 
   return (
@@ -280,6 +285,7 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
                   compact={compact}
                   className={cn(
                     "text-base leading-relaxed",
+                    xEntry && "x-tweet-prose",
                     isArticle && "x-article-prose",
                     articleState === "preview" && "x-article-prose-preview",
                   )}
@@ -379,8 +385,8 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
         </div>
       </WrappedElementProvider>
 
-      {/* Media gallery (skipped for X Articles where cover & inline figures render in-place) */}
-      {!isArticle &&
+      {/* Media gallery (skipped when inline article/quoted-article media renders in-place) */}
+      {!renderInlineArticleMedia &&
         entry.media &&
         entry.media.length > 0 &&
         !noMedia &&
@@ -405,6 +411,9 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
             )}
           </div>
         ))}
+
+      {/* On-demand Readability preview for external web links inside X tweets */}
+      {xEntry && <XExternalLinksPanel entryId={entryId} content={effectiveContent} />}
 
       {/* On-demand Top Replies for X entries */}
       {xEntry && (
