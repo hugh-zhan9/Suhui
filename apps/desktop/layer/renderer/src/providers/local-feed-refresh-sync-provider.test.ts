@@ -26,7 +26,9 @@ it("hydrates feed preferences on mount and refreshes desktop state on IPC events
   vi.stubGlobal("window", domWindow)
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
   const queueUpdated = vi.fn()
+  const vocabUpdated = vi.fn()
   domWindow.addEventListener("suhui:reading-queue-updated", queueUpdated)
+  domWindow.addEventListener("suhui:vocab-updated", vocabUpdated)
   const root = createRoot(document.createElement("div"))
 
   try {
@@ -40,11 +42,17 @@ it("hydrates feed preferences on mount and refreshes desktop state on IPC events
     listener({}, "reading-queue.updated", {})
     expect(queueUpdated).toHaveBeenCalledTimes(1)
 
+    listener({}, "vocab.updated", { vocabId: "v1" })
+    expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ["vocab-library"] })
+    expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ["vocab-due-count"] })
+    expect(vocabUpdated).toHaveBeenCalledTimes(1)
+
     listener({}, "settings.updated", {})
     expect(hydrateFeedReadability).toHaveBeenCalledTimes(2)
   } finally {
     await act(async () => root.unmount())
     domWindow.removeEventListener("suhui:reading-queue-updated", queueUpdated)
+    domWindow.removeEventListener("suhui:vocab-updated", vocabUpdated)
     Reflect.deleteProperty(domWindow, "electron")
     vi.unstubAllGlobals()
   }

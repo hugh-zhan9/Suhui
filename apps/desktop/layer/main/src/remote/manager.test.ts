@@ -1,10 +1,121 @@
-import { createServer, get } from "node:http"
+import { createServer, get, type IncomingMessage, request } from "node:http"
 import type { AddressInfo } from "node:net"
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { remoteAuthService } from "./auth"
-import { isLocalPeerRequest, isLoopbackPeer, isPrivateLocalReadingRoute } from "./manager"
+import {
+  isDirectPrivateLanRequest,
+  isLocalPeerRequest,
+  isLoopbackPeer,
+  isPrivateLanPeer,
+  isPrivateLocalReadingRoute,
+} from "./manager"
+
+describe("direct private LAN access", () => {
+  it("accepts only loopback, private, shared and link-local addresses", () => {
+    for (const address of [
+      "127.0.0.2",
+      "10.0.0.1",
+      "172.16.0.1",
+      "172.31.255.255",
+      "192.168.1.42",
+      "::ffff:192.168.1.42",
+      "100.64.0.5",
+      "100.127.255.255",
+      "169.254.1.2",
+      "::1",
+      "0:0:0:0:0:0:0:1",
+      "fe80::1%en0",
+      "febf::1",
+      "fc00::1",
+      " FD00::1 ",
+    ]) {
+      expect(isPrivateLanPeer(address), address).toBe(true)
+    }
+    for (const address of [
+      undefined,
+      "",
+      "invalid",
+      "10.0.0.256",
+      "10.0.0.1%en0",
+      "172.15.255.255",
+      "172.32.0.1",
+      "100.63.255.255",
+      "100.128.0.1",
+      "192.0.2.1",
+      "8.8.8.8",
+      "::ffff:8.8.8.8",
+      "2001:db8::1",
+      "fe7f::1",
+      "fec0::1",
+      "::",
+      "fd00::invalid",
+    ]) {
+      expect(isPrivateLanPeer(address), address).toBe(false)
+    }
+  })
+
+  const direct = (
+    headers: Record<string, string>,
+    method = "GET",
+    remoteAddress = "192.168.1.42",
+  ) => isDirectPrivateLanRequest({ socket: { remoteAddress }, headers, method } as IncomingMessage)
+
+  it("requires a private peer and a strictly local Host without forwarding headers", () => {
+    for (const host of [
+      "localhost",
+      "192.168.1.1:41595",
+      "macbook.local:41595",
+      "My-Mac.home.LOCAL",
+      "[fd00::1]",
+      "[fe80::1%en0]:41595",
+      "[fe80::1%25en0]:41595",
+    ]) {
+      expect(direct({ host }), host).toBe(true)
+    }
+    expect(direct({})).toBe(false)
+    for (const host of [
+      "non-local.example.test",
+      "8.8.8.8",
+      "[2001:db8::1]",
+      "[localhost]",
+      "[10.0.0.1]",
+      "fe80::1",
+      "[fe80::1%en0]/",
+      "macbook.local:abc",
+      "macbook.local:",
+      "-mac.local",
+      "mac..local",
+      "user@mac.local",
+      "mac.local/path",
+    ]) {
+      expect(direct({ host }), host).toBe(false)
+    }
+    const host = "macbook.local:41595"
+    expect(direct({ host }, "GET", "192.0.2.1")).toBe(false)
+    for (const header of [
+      "forwarded",
+      "x-forwarded-for",
+      "x-forwarded-host",
+      "x-forwarded-proto",
+      "x-real-ip",
+    ]) {
+      expect(direct({ host, [header]: "" }), header).toBe(false)
+    }
+  })
+
+  it("checks the Origin host and port for writes when present", () => {
+    const host = "macbook.local:41595"
+    expect(direct({ host }, "POST")).toBe(true)
+    expect(direct({ host, origin: "http://MACBOOK.local:41595" }, "POST")).toBe(true)
+    for (const origin of ["null", "https://evil.example", "http://macbook.local:4000"]) {
+      expect(direct({ host, origin }, "POST"), origin).toBe(false)
+    }
+    expect(direct({ host, origin: "https://evil.example" }, "GET")).toBe(true)
+    expect(direct({ host, origin: "https://evil.example" }, "HEAD")).toBe(true)
+  })
+})
 
 describe("remote local-reading boundary", () => {
   it("recognizes loopback peers including IPv4-mapped IPv6", () => {
@@ -303,6 +414,7 @@ import {
 } from "~/application/x/types"
 import { DbService } from "~/ipc/services/db"
 import { SyncService } from "~/ipc/services/sync"
+import { getMainRuntime } from "~/runtime/registry"
 
 describe("RemoteServerManager", () => {
   const readChunkWithTimeout = async (
@@ -3389,6 +3501,83 @@ describe("Phase 2B remote routes", () => {
     const delSessionRes = await fetch(`${baseUrl}/api/x/session`, { method: "DELETE" })
     expect(delSessionRes.status).toBe(200)
     expect(await delSessionRes.json()).toMatchObject({ ok: true, data: { connected: false } })
+  })
+
+  it("relays vocabulary updates to the desktop runtime", () => {
+    const broadcast = vi.spyOn(getMainRuntime(), "broadcastRemoteEvent")
+    RemoteServerManager.broadcast("vocab.updated", { vocabId: "v1" })
+    expect(broadcast).toHaveBeenCalledExactlyOnceWith("vocab.updated", { vocabId: "v1" })
+  })
+
+  it("limits direct LAN access to X read/fetch routes and vocabulary AI explain", async () => {
+    vi.stubEnv("SUHUI_PASSWORD", undefined)
+    vi.stubEnv("SUHUI_AUTH_TOKEN", undefined)
+    const { baseUrl } = await RemoteServerManager.start({
+      ...listen,
+      getXStatus: vi.fn().mockReturnValue({ connected: true }),
+      listXLists: vi.fn().mockResolvedValue([]),
+      getXCachedReplies: vi.fn().mockResolvedValue([]),
+      fetchXEntryReplies: vi.fn().mockResolvedValue([]),
+      fetchXEntryArticle: vi.fn().mockResolvedValue({ entryId: "e1" }),
+      explainVocabInContext: vi.fn().mockResolvedValue({ explanation: {}, savedItem: null }),
+    })
+    const status = (method: string, path: string, headers: Record<string, string> = {}) =>
+      new Promise((resolve, reject) => {
+        const req = request(
+          baseUrl + path,
+          {
+            method,
+            headers: { Host: "macbook.local:41595", ...headers },
+          },
+          (res) => {
+            res.resume()
+            resolve(res.statusCode)
+          },
+        )
+        req.on("error", reject)
+        if (path === "/api/vocab/ai-explain") {
+          req.write(JSON.stringify({ term: "test", sentence: "This is a test." }))
+        } else if (path === "/api/sync/batch-content") {
+          req.write(JSON.stringify({ entryIds: ["e1"], translationLanguage: "ja" }))
+        }
+        req.end()
+      })
+
+    for (const [method, path] of [
+      ["GET", "/api/x/status"],
+      ["GET", "/api/x/lists"],
+      ["GET", "/api/x/entries/e1/replies"],
+      ["POST", "/api/x/entries/e1/replies"],
+      ["POST", "/api/x/entries/e1/article"],
+      ["POST", "/api/vocab/ai-explain"],
+    ] as const) {
+      expect(await status(method, path), path).toBe(200)
+      expect(await status(method, path, { Host: "non-local.example.test" }), path).toBe(403)
+      expect(await status(method, path, { "X-Forwarded-For": "192.168.1.42" }), path).toBe(403)
+      if (method === "POST") {
+        expect(await status(method, path, { Origin: "https://evil.example" }), path).toBe(403)
+      }
+    }
+    for (const [method, path] of [
+      ["PUT", "/api/x/session"],
+      ["DELETE", "/api/x/session"],
+      ["POST", "/api/x/unfollow"],
+      ["POST", "/api/x/status"],
+      ["GET", "/api/x/entries/e1/article"],
+      ["GET", "/api/x"],
+      ["GET", "/api/x/unknown"],
+      ["GET", "/api/translation/config"],
+      ["GET", "/api/entries/e1/translation"],
+      ["POST", "/api/entries/e1/translation/retranslate-matches"],
+      ["POST", "/api/sync/batch-content"],
+      ["POST", "/api/dictionary/packs/en/download"],
+      ["DELETE", "/api/dictionary/packs/en"],
+      ["GET", "/pair"],
+      ["POST", "/api/auth/pair/create"],
+    ] as const) {
+      expect(await status(method, path), path).toBe(403)
+      expect(await status(method, path, { "X-Forwarded-For": "192.168.1.42" }), path).toBe(403)
+    }
   })
 
   it("enforces auth or direct local loopback guards on AI explain, X, and dictionary pack mutations", async () => {

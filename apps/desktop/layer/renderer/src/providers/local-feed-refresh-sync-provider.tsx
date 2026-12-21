@@ -4,6 +4,7 @@ import { useEffect, useRef } from "react"
 
 import { hydrateFeedReadability } from "~/atoms/readability"
 import { syncLocalFeedRefreshCompleted } from "~/lib/local-feed-refresh-sync"
+import { dispatchVocabUpdated } from "~/lib/vocab-echo"
 import { refreshEntryAnnotations } from "~/modules/entry-content/hooks/useEntryAnnotations"
 
 export const LocalFeedRefreshSyncProvider = () => {
@@ -33,12 +34,16 @@ export const LocalFeedRefreshSyncProvider = () => {
     )
     const disposeRemote = ipc.on(
       "remote-data-updated",
-      (_event, event: string, payload?: { entryId?: string }) => {
+      (_event, event: string, payload?: { entryId?: string; vocabId?: string }) => {
         if (event === "annotations.updated") {
           if (payload?.entryId) void refreshEntryAnnotations(payload.entryId)
           void queryClient().invalidateQueries({ queryKey: ["annotation-library"] })
         } else if (event === "reading-queue.updated") {
           window.dispatchEvent(new CustomEvent("suhui:reading-queue-updated"))
+        } else if (event === "vocab.updated") {
+          void queryClient().invalidateQueries({ queryKey: ["vocab-library"] })
+          void queryClient().invalidateQueries({ queryKey: ["vocab-due-count"] })
+          dispatchVocabUpdated()
         } else if (event === "settings.updated") {
           void hydrateFeedReadability()
         }

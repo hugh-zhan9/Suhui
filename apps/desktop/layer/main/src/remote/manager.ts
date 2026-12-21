@@ -759,12 +759,71 @@ const isLocalBrowserSafeRequest = (request: IncomingMessage) =>
   isLocalPeerRequest(request) &&
   /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(request.headers.host ?? "")
 
-const canUseTranslation = (request: IncomingMessage) => {
-  if (remoteAuthService.isAuthEnabled()) return remoteAuthService.authenticateRequest(request).ok
-  if (!isLocalBrowserSafeRequest(request)) return false
+const hasSafeOrigin = (request: IncomingMessage) => {
   const { origin, host } = request.headers
   if (request.method === "GET" || request.method === "HEAD" || origin === undefined) return true
   return URL.canParse(origin) && new URL(origin).host.toLowerCase() === (host ?? "").toLowerCase()
+}
+
+const canUseTranslation = (request: IncomingMessage) => {
+  if (remoteAuthService.isAuthEnabled()) return remoteAuthService.authenticateRequest(request).ok
+  return isLocalBrowserSafeRequest(request) && hasSafeOrigin(request)
+}
+
+export const isPrivateLanPeer = (address: string | undefined): boolean => {
+  let ip = address?.trim().toLowerCase()
+  if (!ip) return false
+  if (ip.includes(":")) ip = ip.replace(/%[a-z0-9_.~-]+$/, "")
+  if (ip.includes("%")) return false
+  if (ip.startsWith("::ffff:") && isIP(ip.slice(7)) === 4) ip = ip.slice(7)
+
+  const version = isIP(ip)
+  if (version === 4) {
+    const octets = ip.split(".")
+    const first = Number(octets[0])
+    const second = Number(octets[1])
+    return (
+      first === 127 ||
+      first === 10 ||
+      (first === 172 && second >= 16 && second <= 31) ||
+      (first === 192 && second === 168) ||
+      (first === 100 && second >= 64 && second <= 127) ||
+      (first === 169 && second === 254)
+    )
+  }
+  return (
+    version === 6 &&
+    (ip === "::1" ||
+      ip === "0:0:0:0:0:0:0:1" ||
+      /^fe[89ab][0-9a-f]:/.test(ip) ||
+      /^f[cd][0-9a-f]{2}:/.test(ip))
+  )
+}
+
+const MDNS_HOSTNAME =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.local$/i
+
+const isPrivateLanHost = (host: string): boolean => {
+  const ipv6 = /^\[([a-f0-9:.]+(?:%[a-z0-9_.~-]+)?)\](?::\d+)?$/i.exec(host)?.[1]
+  if (ipv6) return ipv6.includes(":") && isPrivateLanPeer(ipv6)
+  const hostname = /^([a-z0-9.-]+)(?::\d+)?$/i.exec(host)?.[1]
+  if (!hostname) return false
+  return (
+    hostname.toLowerCase() === "localhost" ||
+    MDNS_HOSTNAME.test(hostname) ||
+    isPrivateLanPeer(hostname)
+  )
+}
+
+export const isDirectPrivateLanRequest = (request: IncomingMessage): boolean =>
+  isPrivateLanPeer(request.socket.remoteAddress) &&
+  !FORWARDING_HEADERS.some((header) => request.headers[header] !== undefined) &&
+  isPrivateLanHost(request.headers.host ?? "") &&
+  hasSafeOrigin(request)
+
+const canUseDirectLanAccess = (request: IncomingMessage): boolean => {
+  if (remoteAuthService.isAuthEnabled()) return remoteAuthService.authenticateRequest(request).ok
+  return isDirectPrivateLanRequest(request)
 }
 
 export const isPrivateLocalReadingRoute = (pathname: string) =>
@@ -1271,7 +1330,7 @@ ${renderQrSvg(pairUri)}
       return
     }
 
-    if (url.pathname === "/api/vocab/ai-explain" && !canUseTranslation(request)) {
+    if (url.pathname === "/api/vocab/ai-explain" && !canUseDirectLanAccess(request)) {
       json(response, 403, {
         error: {
           code: "REMOTE_AUTH_REQUIRED_FOR_AI_EXPLAIN",
@@ -1281,17 +1340,23 @@ ${renderQrSvg(pairUri)}
       return
     }
 
-    if (
-      (url.pathname === "/api/x" || url.pathname.startsWith("/api/x/")) &&
-      !canUseTranslation(request)
-    ) {
-      json(response, 403, {
-        error: {
-          code: "REMOTE_AUTH_REQUIRED_FOR_X",
-          message: "Authentication or direct local access is required for X routes",
-        },
-      })
-      return
+    if (url.pathname === "/api/x" || url.pathname.startsWith("/api/x/")) {
+      const isReadOrFetch =
+        (method === "GET" && url.pathname === "/api/x/status") ||
+        (method === "GET" && url.pathname === "/api/x/lists") ||
+        ((method === "GET" || method === "POST") &&
+          /^\/api\/x\/entries\/[^/]+\/replies$/.test(url.pathname)) ||
+        (method === "POST" && /^\/api\/x\/entries\/[^/]+\/article$/.test(url.pathname))
+      const allowed = isReadOrFetch ? canUseDirectLanAccess(request) : canUseTranslation(request)
+      if (!allowed) {
+        json(response, 403, {
+          error: {
+            code: "REMOTE_AUTH_REQUIRED_FOR_X",
+            message: "Authentication or direct local access is required for X routes",
+          },
+        })
+        return
+      }
     }
 
     if (
@@ -3363,7 +3428,9 @@ class RemoteServerManagerStatic {
 
   broadcast(event: RemoteEventName, payload: RemoteEventPayload = {}) {
     if (
-      (event === "annotations.updated" || event === "reading-queue.updated") &&
+      (event === "annotations.updated" ||
+        event === "reading-queue.updated" ||
+        event === "vocab.updated") &&
       hasMainRuntime()
     ) {
       getMainRuntime().broadcastRemoteEvent?.(event, payload)

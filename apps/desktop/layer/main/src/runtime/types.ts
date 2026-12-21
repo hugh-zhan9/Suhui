@@ -107,8 +107,8 @@ export interface MainRuntime {
   showErrorBox(title: string, content: string): void
   broadcastFeedRefresh(payload: EntryChangeEventV1): void
   broadcastRemoteEvent?(
-    event: "annotations.updated" | "reading-queue.updated" | "settings.updated",
-    payload: { entryId?: string },
+    event: "annotations.updated" | "reading-queue.updated" | "settings.updated" | "vocab.updated",
+    payload: { entryId?: string; vocabId?: string },
   ): void
   renderHtmlToPdf?(html: string): Promise<Buffer>
 }
