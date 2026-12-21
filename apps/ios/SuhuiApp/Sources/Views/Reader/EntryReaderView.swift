@@ -28,6 +28,7 @@ struct EntryReaderView: View {
     @State private var xReplies: [XReplyItem] = []
     @State private var xRepliesFetched = false
     @State private var xRepliesLoading = false
+    @State private var xRepliesCacheTask: Task<Void, Never>?
     @State private var xRepliesError: String?
     @State private var showingXLogin = false
     @State private var copiedToast: String?
@@ -486,6 +487,8 @@ struct EntryReaderView: View {
             }
         }
         .onDisappear {
+            xRepliesCacheTask?.cancel()
+            xRepliesCacheTask = nil
             translationTask?.cancel()
             translationTask = nil
             copiedToastTask?.cancel()
@@ -1202,6 +1205,8 @@ struct EntryReaderView: View {
         vocabEchoTargets = []
         vocabLookupContext = nil
         vocabEchoTap = nil
+        xRepliesCacheTask?.cancel()
+        xRepliesCacheTask = nil
         xReplies = []
         xRepliesFetched = false
         xRepliesLoading = false
@@ -1323,6 +1328,13 @@ struct EntryReaderView: View {
                 isRead = cached.read
                 applyDetail(cached)
             }
+            let cachedReplies = await state.loadCachedXReplies(entryId: id)
+            guard current() else { return }
+            if !xRepliesLoading {
+                xReplies = cachedReplies
+                xRepliesFetched = !cachedReplies.isEmpty
+                xRepliesError = nil
+            }
             if state.isOnline {
                 do {
                     guard let remote = try await state.requireClient().getEntry(id: id), remote.id == id else {
@@ -1340,13 +1352,22 @@ struct EntryReaderView: View {
             }
             guard current() else { return }
             loading = false
-            let cachedReplies = await state.loadCachedXReplies(entryId: id)
-            guard current() else { return }
-            xReplies = cachedReplies
-            xRepliesFetched = !cachedReplies.isEmpty
-            xRepliesError = nil
             try await loadAnnotations(id)
+            guard current() else { return }
             applyInitialVocabTracebackIfNeeded()
+            if (isXEntry || pendingVocabTraceback?.source == .xReply), state.canUseServer, !xRepliesLoading {
+                xRepliesCacheTask?.cancel()
+                xRepliesCacheTask = Task {
+                    let serverCached = await state.loadServerCachedXReplies(entryId: id)
+                    guard current(), !Task.isCancelled, !xRepliesLoading else { return }
+                    xRepliesCacheTask = nil
+                    if !serverCached.isEmpty {
+                        applyXReplies(serverCached)
+                    } else if pendingVocabTraceback?.source == .xReply {
+                        Task { await loadXReplies(force: false) }
+                    }
+                }
+            }
         } catch {
             guard current() else { return }
             self.error = AppState.message(for: error)
@@ -1387,22 +1408,28 @@ struct EntryReaderView: View {
         let id = entryID
         let session = state.sessionID
         guard !xRepliesLoading else { return }
+        xRepliesCacheTask?.cancel()
+        xRepliesCacheTask = nil
         xRepliesLoading = true
         xRepliesError = nil
         defer { if id == entryID && session == state.sessionID { xRepliesLoading = false } }
         do {
             let fetched = try await state.fetchXReplies(entryId: id, force: force)
             guard id == entryID, session == state.sessionID, !Task.isCancelled else { return }
-            xReplies = fetched
-            xRepliesFetched = true
-            xRepliesError = nil
-            if let ctx = pendingVocabTraceback, ctx.source == .xReply {
-                pendingVocabTraceback = nil
-                vocabTracebackRequest = .init(context: ctx)
-            }
+            applyXReplies(fetched)
         } catch {
             guard id == entryID, session == state.sessionID, !(error is CancellationError) else { return }
             xRepliesError = AppState.message(for: error)
+        }
+    }
+
+    private func applyXReplies(_ replies: [XReplyItem]) {
+        xReplies = replies
+        xRepliesFetched = true
+        xRepliesError = nil
+        if let ctx = pendingVocabTraceback, ctx.source == .xReply {
+            pendingVocabTraceback = nil
+            vocabTracebackRequest = .init(context: ctx)
         }
     }
 
@@ -1421,7 +1448,6 @@ struct EntryReaderView: View {
                 vocabTracebackRequest = .init(context: ctx)
             } else if state.canUseServer {
                 pendingVocabTraceback = ctx
-                Task { await loadXReplies(force: false) }
             } else {
                 error = "该例句位于 X 热门回复中，当前离线且未缓存回复。"
             }

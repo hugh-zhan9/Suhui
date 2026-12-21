@@ -60,6 +60,29 @@ final class SSEParserTests: XCTestCase {
         ])
     }
 
+    func testVocabUpdated() {
+        var parser = SSELineParser()
+        let events = parser.feed(Data("""
+            event: vocab.updated
+            data: {"vocabId":"v-1"}
+
+            event: vocab.updated
+            data: {}
+
+            event: vocab.updated
+            data: {"vocabId":""}
+
+            event: vocab.updated
+            data: {"vocabId":1}
+
+
+            """.utf8))
+        XCTAssertEqual(events, [
+            .vocabUpdated(vocabId: "v-1"), .vocabUpdated(vocabId: nil), .vocabUpdated(vocabId: nil),
+            .unknown(event: "vocab.updated", data: Data(#"{"vocabId":1}"#.utf8)),
+        ])
+    }
+
     func testTranslationProgressAndTruncatedEvent() throws {
         var parser = SSELineParser()
         let payload = """

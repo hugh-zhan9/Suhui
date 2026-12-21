@@ -58,6 +58,10 @@ public struct SSELineParser: Sendable {
             if let value = try? JSONDecoder().decode(TranslationProgressEvent.self, from: data) {
                 return .translationProgress(value)
             }
+        case "vocab.updated":
+            if let value = try? JSONDecoder().decode(VocabUpdate.self, from: data) {
+                return .vocabUpdated(vocabId: value.vocabId == "" ? nil : value.vocabId)
+            }
         case "annotations.updated", "reading-queue.updated":
             if let value = try? JSONDecoder().decode(EntryUpdate.self, from: data) {
                 return name == "annotations.updated"
@@ -70,6 +74,7 @@ public struct SSELineParser: Sendable {
     }
 
     private struct EntryUpdate: Decodable { let entryId: String? }
+    private struct VocabUpdate: Decodable { let vocabId: String? }
 }
 
 public struct SSEClient: Sendable {

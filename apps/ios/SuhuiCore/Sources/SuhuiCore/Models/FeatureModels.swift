@@ -748,5 +748,6 @@ public enum SSEEvent: Sendable, Equatable {
     case translationProgress(TranslationProgressEvent)
     case annotationsUpdated(entryId: String?)
     case readingQueueUpdated(entryId: String?)
+    case vocabUpdated(vocabId: String?)
     case unknown(event: String, data: Data)
 }

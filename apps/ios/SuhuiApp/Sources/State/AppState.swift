@@ -1207,7 +1207,7 @@ final class AppState {
                 _ = runSync()
             }
             scheduleEventSync()
-        case .subscriptionsUpdated, .annotationsUpdated, .readingQueueUpdated:
+        case .subscriptionsUpdated, .annotationsUpdated, .readingQueueUpdated, .vocabUpdated:
             scheduleEventSync()
         case let .translationProgress(progress):
             latestTranslationProgress = progress
@@ -1253,17 +1253,29 @@ final class AppState {
         case SuhuiAPIError.unauthorized: "密码或 Token 无效，或者登录已过期。"
         case SuhuiAPIError.invalidURL: "服务器地址无效。"
         case SuhuiAPIError.httpError(409, "NOTE_CONFLICT", _): "笔记已被修改。请刷新后重试。"
-        case SuhuiAPIError.httpError(403, "REMOTE_AUTH_REQUIRED_FOR_TRANSLATION", _):
-            "服务端未开启鉴权时禁止远程调用服务端翻译，建议在翻译配置中切换为「本机直连」。"
+        case let SuhuiAPIError.forbidden(message): forbiddenMessage(message) ?? message
+        case let SuhuiAPIError.httpError(403, code, message):
+            forbiddenMessage(code) ?? forbiddenMessage(message) ?? message ?? "服务器返回 HTTP 403。"
         case let SuhuiAPIError.httpError(status, _, message): message ?? "服务器返回 HTTP \(status)。"
-        case let SuhuiAPIError.forbidden(message), let SuhuiAPIError.networkError(message),
-             let SuhuiAPIError.decodingError(message): message
+        case let SuhuiAPIError.networkError(message), let SuhuiAPIError.decodingError(message): message
         case let error as LocalTranslationError: error.localizedDescription
         case let error as OfflineDictionaryError: error.localizedDescription
         case let error as XSourceURLError: error.localizedDescription
         case let error as FSRSSchedulerError: error.localizedDescription
         case let error as SQLiteStore.StoreError: error.message
         default: error.localizedDescription
+        }
+    }
+
+    private static func forbiddenMessage(_ value: String?) -> String? {
+        switch value {
+        case "REMOTE_AUTH_REQUIRED_FOR_TRANSLATION":
+            "服务端未开启鉴权时禁止远程调用服务端翻译，建议在翻译配置中切换为「本机直连」。"
+        case "REMOTE_AUTH_REQUIRED_FOR_X", "Authentication or direct local access is required for X routes":
+            "当前服务端拒绝了该 X 接口请求。查看 X 评论请确保手机与 Mac 处于同一局域网直连（非反向代理），或先更新 Mac 桌面端；修改 X 登录凭据请在 Mac 桌面端操作或开启远程密码鉴权。"
+        case "REMOTE_AUTH_REQUIRED_FOR_AI_EXPLAIN", "Authentication or direct local access is required for AI explain":
+            "当前服务端拒绝了 AI 语境解析请求。请确保手机与 Mac 处于同一局域网直连（非反向代理），或开启服务端远程鉴权。"
+        default: nil
         }
     }
 
@@ -1353,6 +1365,22 @@ final class AppState {
     func loadCachedXReplies(entryId: String) async -> [XReplyItem] {
         guard let sqliteStore else { return [] }
         return (try? await sqliteStore.loadXReplies(entryId: entryId, orderByLikes: true)) ?? []
+    }
+
+    func loadServerCachedXReplies(entryId: String) async -> [XReplyItem] {
+        guard !isChangingConnection, canUseServer else { return [] }
+        let session = sessionID
+        do {
+            let remote = try await requireClient().getXEntryReplies(entryId: entryId, orderBy: "likes")
+            guard session == sessionID, !Task.isCancelled, !remote.isEmpty else { return [] }
+            guard let sqliteStore else { return remote }
+            try await sqliteStore.replaceXReplies(entryId: entryId, replies: remote)
+            let stored = try await sqliteStore.loadXReplies(entryId: entryId, orderByLikes: true)
+            guard session == sessionID, !Task.isCancelled else { return [] }
+            return stored.isEmpty ? remote : stored
+        } catch {
+            return []
+        }
     }
 
     func fetchXReplies(entryId: String, force: Bool = false) async throws -> [XReplyItem] {
