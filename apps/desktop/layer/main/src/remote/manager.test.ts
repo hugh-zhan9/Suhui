@@ -3481,6 +3481,23 @@ describe("Phase 2B remote routes", () => {
     })
     expect(fetchXEntryArticle).toHaveBeenCalledWith("e-1", { forceRefresh: true })
 
+    const quoteRes = await fetch(`${baseUrl}/api/x/entries/e-1/article`, {
+      method: "POST",
+      body: JSON.stringify({ target: "quote" }),
+    })
+    expect(quoteRes.status).toBe(200)
+    expect(fetchXEntryArticle).toHaveBeenLastCalledWith("e-1", { target: "quote" })
+
+    const invalidTarget = await fetch(`${baseUrl}/api/x/entries/e-1/article`, {
+      method: "POST",
+      body: JSON.stringify({ target: "other" }),
+    })
+    expect(invalidTarget.status).toBe(400)
+    expect(await invalidTarget.json()).toEqual({
+      error: { code: "INVALID_X_ARTICLE_PAYLOAD", message: "target must be main or quote" },
+    })
+    expect(fetchXEntryArticle).toHaveBeenCalledTimes(2)
+
     const unfollowRes = await fetch(`${baseUrl}/api/x/unfollow`, {
       method: "POST",
       body: JSON.stringify({ screenName: "karpathy" }),

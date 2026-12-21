@@ -2918,10 +2918,22 @@ ${renderQrSvg(pairUri)}
               : payload.force !== undefined
                 ? payload.force
                 : undefined
+          const { target } = payload
+          if (target !== undefined && target !== "main" && target !== "quote") {
+            json(response, 400, {
+              error: {
+                code: "INVALID_X_ARTICLE_PAYLOAD",
+                message: "target must be main or quote",
+              },
+            })
+            return
+          }
           response.setHeader("Cache-Control", "no-store")
           const data = await deps.fetchXEntryArticle(
             entryId,
-            forceRefresh !== undefined ? { forceRefresh } : undefined,
+            forceRefresh !== undefined || target !== undefined
+              ? { forceRefresh, target }
+              : undefined,
           )
           json(response, 200, { data })
           return

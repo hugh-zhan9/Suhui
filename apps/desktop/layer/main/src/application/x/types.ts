@@ -165,6 +165,8 @@ export type XArticleData = {
   publishedAt: number
 }
 
+export type XArticleHydrateTarget = "main" | "quote"
+
 export type XArticleState = "full" | "preview"
 
 export type XArticleTweetDetail = {

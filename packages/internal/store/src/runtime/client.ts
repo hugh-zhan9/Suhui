@@ -1523,6 +1523,9 @@ export const runtimeClient = {
         if (options?.forceRefresh !== undefined) {
           body.forceRefresh = options.forceRefresh
         }
+        if (options?.target !== undefined) {
+          body.target = options.target
+        }
         const { data } = await apiJsonRequest<{ data: RuntimeXArticleHydrateResult }>(
           `/api/x/entries/${encodeURIComponent(entryId)}/article`,
           {

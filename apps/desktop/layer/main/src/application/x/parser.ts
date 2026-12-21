@@ -660,6 +660,9 @@ const X_ARTICLE_URL_EXTRACT_PATTERN =
 const X_ARTICLE_URL_GLOBAL_PATTERN =
   /https?:\/\/(?:(?:www|mobile|m)\.)?(?:x|twitter)\.com\/\w{1,15}\/articles?\/(\d{1,32})(?:[/?#][^\s"'<>)]*)?/gi
 
+const X_ARTICLE_ANCHOR_PATTERN =
+  /<a\s[^>]*href=(["'])https?:\/\/(?:(?:www|mobile|m)\.)?(?:x|twitter)\.com\/\w{1,15}\/articles?\/\d[^"']*\1[^>]*>[\s\S]*?<\/a>/gi
+
 function isXArticleUrl(raw: string | null | undefined): boolean {
   const safe = sanitizeHttpUrl(raw)
   if (!safe) return false
@@ -1629,18 +1632,17 @@ function renderArticleSectionHtml(article: XArticleData, fallbackUrl?: string | 
   return `<section class="x-article"${idAttr} data-x-article-state="${stateAttr}">${parts.join("")}</section>`
 }
 
-function renderQuoteArticlePreviewHtml(article: XArticleData, fallbackUrl: string): string {
-  const parts: string[] = []
+function renderQuoteArticleCoverHtml(article: XArticleData): string {
   const coverUrl = sanitizeHttpUrl(article.coverImage?.url)
-  if (coverUrl) {
-    const dimAttrs = renderImageDimensionAttrs(
-      article.coverImage?.width,
-      article.coverImage?.height,
-    )
-    parts.push(
-      `<figure class="x-quote-article-cover"><img src="${escapeHtml(coverUrl)}"${dimAttrs} loading="lazy" alt="${escapeHtml(article.coverImage?.altText ?? article.title ?? "")}" /></figure>`,
-    )
-  }
+  if (!coverUrl) return ""
+  const dimAttrs = renderImageDimensionAttrs(article.coverImage?.width, article.coverImage?.height)
+  return `<figure class="x-quote-article-cover"><img src="${escapeHtml(coverUrl)}"${dimAttrs} loading="lazy" alt="${escapeHtml(article.coverImage?.altText ?? article.title ?? "")}" /></figure>`
+}
+
+function renderQuoteArticlePreviewHtml(article: XArticleData, fallbackUrl?: string | null): string {
+  const parts: string[] = []
+  const cover = renderQuoteArticleCoverHtml(article)
+  if (cover) parts.push(cover)
   const safeUrl = sanitizeHttpUrl(article.url) ?? sanitizeHttpUrl(fallbackUrl)
   if (article.title) {
     parts.push(
@@ -1655,7 +1657,7 @@ function renderQuoteArticlePreviewHtml(article: XArticleData, fallbackUrl: strin
   }
   if (parts.length === 0) return ""
   const idAttr = article.id ? ` data-x-quote-article-id="${escapeHtml(article.id)}"` : ""
-  return `<div class="x-quote-article"${idAttr}>${parts.join("")}</div>`
+  return `<div class="x-quote-article"${idAttr} data-x-quote-article-state="preview">${parts.join("")}</div>`
 }
 
 function buildTitleFromTweet(tweet: XNormalizedTweet): string {
@@ -1951,12 +1953,11 @@ export function normalizeTweetResult(raw: unknown, depth = 0): XNormalizedTweet 
   }
 }
 
-export function applyHydratedArticleToTweet(
-  tweet: XNormalizedTweet,
+function mergeHydratedArticle(
+  existing: XArticleData | null | undefined,
   hydrated: XArticleData,
-): XNormalizedTweet {
-  const existing = tweet.article ?? null
-  const mergedArticle: XArticleData = {
+): XArticleData {
+  return {
     id: hydrated.id || existing?.id || "",
     url:
       hydrated.url ||
@@ -1971,7 +1972,27 @@ export function applyHydratedArticleToTweet(
     media: hydrated.media.length > 0 ? hydrated.media : (existing?.media ?? []),
     publishedAt: hydrated.publishedAt || existing?.publishedAt || 0,
   }
+}
 
+export function applyHydratedArticleToQuotedTweet(
+  quote: XQuotedTweet,
+  hydrated: XArticleData,
+): XQuotedTweet {
+  const article = mergeHydratedArticle(quote.article, hydrated)
+  return {
+    ...quote,
+    text: stripBareArticleUrlsFromText(quote.text.replaceAll(X_ARTICLE_ANCHOR_PATTERN, "")),
+    html: cleanQuoteBodyHtml(quote.html),
+    media: quote.media.filter((item) => item.url !== article.coverImage?.url),
+    article,
+  }
+}
+
+export function applyHydratedArticleToTweet(
+  tweet: XNormalizedTweet,
+  hydrated: XArticleData,
+): XNormalizedTweet {
+  const mergedArticle = mergeHydratedArticle(tweet.article, hydrated)
   const visibleLinks = tweet.links.filter(
     (link) => !isXArticleUrl(link.expandedUrl) && !isXArticleUrl(link.url),
   )
@@ -2046,12 +2067,12 @@ function extractPreservedTweetCommentaryHtml(existingContent: string | null | un
   if (!inner && !/<article\b/i.test(prefix) && !/<section\b/i.test(prefix)) {
     inner = prefix
   }
-  if (!inner) return ""
-  // Remove anchor tags pointing directly to X Article URLs.
-  inner = inner.replaceAll(
-    /<a\s[^>]*href=(["'])https?:\/\/(?:(?:www|mobile|m)\.)?(?:x|twitter)\.com\/\w{1,15}\/articles?\/\d[^"']*\1[^>]*>[\s\S]*?<\/a>/gi,
-    "",
-  )
+  const cleaned = stripArticleLinksFromHtml(inner)
+  return cleaned ? `<div class="x-tweet-body">${cleaned}</div>` : ""
+}
+
+function stripArticleLinksFromHtml(inner: string): string {
+  inner = inner.replaceAll(X_ARTICLE_ANCHOR_PATTERN, "")
   // Remove any remaining bare X Article URLs.
   inner = inner.replaceAll(X_ARTICLE_URL_GLOBAL_PATTERN, "")
   // Clean empty paragraphs and dangling line breaks created by URL removal.
@@ -2068,9 +2089,94 @@ function extractPreservedTweetCommentaryHtml(existingContent: string | null | un
     .replaceAll(/&nbsp;/gi, " ")
     .replaceAll(/\s+/g, " ")
     .trim()
-  if (!remainingText) return ""
+  return remainingText ? inner : ""
+}
 
-  return `<div class="x-tweet-body">${inner}</div>`
+function cleanQuoteBodyHtml(html: string): string {
+  return stripArticleLinksFromHtml(html)
+    .replaceAll(/^(?:\s*<br\s*\/?>)+|(?:<br\s*\/?>\s*)+$/gi, "")
+    .trim()
+}
+
+function findQuoteOpening(html: string) {
+  const opening = /<blockquote\b[^>]*\sclass=(["'])[^"']*\bx-quote-tweet\b[^"']*\1[^>]*>/i.exec(
+    html,
+  )
+  if (!opening) return null
+  const start = opening.index + opening[0].length
+  const id = /\sdata-x-quote-id=(["'])(\d{1,32})\1/i.exec(opening[0])?.[2]
+  return { start, id }
+}
+
+function findQuoteEnd(html: string, start: number): number {
+  // Full articles can themselves contain Draft.js blockquotes on a forced refresh.
+  let depth = 1
+  for (const tag of html.slice(start).matchAll(/<\/?blockquote\b[^>]*>/gi)) {
+    depth += tag[0].startsWith("</") ? -1 : 1
+    if (depth === 0) return start + tag.index
+  }
+  return -1
+}
+
+export function extractQuotedTweetIdFromHtml(html: string | null | undefined): string | null {
+  if (!html) return null
+  const quote = findQuoteOpening(html)
+  if (!quote) return null
+  if (quote.id) return quote.id
+  const end = findQuoteEnd(html, quote.start)
+  if (end < 0) return null
+  const inner = html.slice(quote.start, end)
+  return /\bhref=(["'])https:\/\/x\.com\/\w+\/status\/(\d{1,32})\1/i.exec(inner)?.[2] ?? null
+}
+
+export function renderHydratedQuoteArticleInEntryHtml(params: {
+  existingContent: string
+  quoteTweetId: string
+  article: XArticleData
+  fallbackUrl?: string | null
+}): string {
+  const { existingContent, quoteTweetId, article, fallbackUrl } = params
+  const quote = findQuoteOpening(existingContent)
+  if (!quote || (quote.id && quote.id !== quoteTweetId)) return existingContent
+  const { start } = quote
+  const end = findQuoteEnd(existingContent, start)
+  if (end < 0) return existingContent
+  const inner = existingContent.slice(start, end)
+  const header =
+    /<header\b[^>]*class=["']x-quote-header["'][^>]*>[\s\S]*?<\/header>/i.exec(inner)?.[0] ?? ""
+  const body =
+    /<div\b[^>]*class=["']x-quote-body["'][^>]*>([\s\S]*?)<\/div>/i.exec(inner)?.[1] ?? ""
+  const commentary = cleanQuoteBodyHtml(body)
+  const bodyHtml = commentary ? `<div class="x-quote-body">${commentary}</div>` : ""
+  const media =
+    inner.match(/<figure\b[^>]*class=["']x-tweet-media["'][^>]*>[\s\S]*?<\/figure>/gi)?.join("") ??
+    ""
+  const coverUrl = sanitizeHttpUrl(article.coverImage?.url)
+  const hasCover =
+    coverUrl &&
+    Array.from(media.matchAll(/<img\b[^>]*\ssrc=(["'])([^"']+)\1/gi)).some(
+      (match) => match[2] === escapeHtml(coverUrl),
+    )
+  const visibleArticle = hasCover ? { ...article, coverImage: null } : article
+  let articleHtml: string
+  if (article.hasFullContent && article.contentHtml) {
+    const idAttr = article.id ? ` data-x-quote-article-id="${escapeHtml(article.id)}"` : ""
+    const cover = renderQuoteArticleCoverHtml(visibleArticle)
+    const title = article.title
+      ? `<h2 class="x-quote-article-title">${escapeHtml(article.title)}</h2>`
+      : ""
+    articleHtml = `<section class="x-quote-article"${idAttr} data-x-quote-article-state="full">${cover}${title}<div class="x-quote-article-body">${article.contentHtml}</div></section>`
+  } else {
+    articleHtml = renderQuoteArticlePreviewHtml(visibleArticle, fallbackUrl)
+  }
+  return (
+    existingContent.slice(0, start) +
+    header +
+    bodyHtml +
+    articleHtml +
+    media +
+    existingContent.slice(end)
+  )
 }
 
 export function renderHydratedEntryArticleHtml(params: {

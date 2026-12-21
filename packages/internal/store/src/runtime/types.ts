@@ -225,6 +225,7 @@ export interface RuntimeXFetchEntryRepliesOptions {
 }
 
 export interface RuntimeXFetchEntryArticleOptions {
+  target?: "main" | "quote"
   forceRefresh?: boolean
 }
 

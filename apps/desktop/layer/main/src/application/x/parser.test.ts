@@ -3,10 +3,12 @@ import { describe, expect, it } from "vitest"
 import { articleText } from "~/application/annotations/anchor"
 
 import {
+  applyHydratedArticleToQuotedTweet,
   applyHydratedArticleToTweet,
   buildThreadEntry,
   detectXArticleLinkInText,
   extractArticleFromTweet,
+  extractQuotedTweetIdFromHtml,
   extractUserProfileFromResponse,
   mergeSelfThreads,
   normalizeTweetResult,
@@ -16,6 +18,7 @@ import {
   parseUserListsResponse,
   renderDraftJsContentStateToHtml,
   renderHydratedEntryArticleHtml,
+  renderHydratedQuoteArticleInEntryHtml,
 } from "./parser"
 
 function makeUser(overrides: {
@@ -1788,7 +1791,7 @@ describe("X GraphQL response parser", () => {
       expect(entry.contentHtml).not.toContain("https://t.co/artMain")
       // Quoted article renders compact preview card with quote-scoped attributes & classes
       expect(entry.contentHtml).toContain(
-        '<div class="x-quote-article" data-x-quote-article-id="77002">',
+        '<div class="x-quote-article" data-x-quote-article-id="77002" data-x-quote-article-state="preview">',
       )
       expect(entry.contentHtml).toContain(
         '<figure class="x-quote-article-cover"><img src="https://pbs.twimg.com/media/quoted-cover.jpg" width="1200" height="630" loading="lazy" alt="Quoted Deep Dive" /></figure>',
@@ -1828,6 +1831,123 @@ describe("X GraphQL response parser", () => {
       expect(normalEntry.contentHtml).not.toContain("data-x-article-id=")
       expect(normalEntry.contentHtml).not.toContain("x-article-tweet")
       expect(normalEntry.contentHtml).not.toContain('class="x-article')
+    })
+
+    it("reads the quote ID in either attribute order or from a permalink inside the quote", () => {
+      const link = '<a href="https://x.com/alice/status/42">@alice</a>'
+      expect(
+        extractQuotedTweetIdFromHtml(
+          `<blockquote class="x-quote-tweet" data-x-quote-id="123">${link}</blockquote>`,
+        ),
+      ).toBe("123")
+      expect(
+        extractQuotedTweetIdFromHtml(
+          "<blockquote data-x-quote-id='456' class='extra x-quote-tweet'></blockquote>",
+        ),
+      ).toBe("456")
+      expect(
+        extractQuotedTweetIdFromHtml(`<blockquote class="x-quote-tweet">${link}</blockquote>`),
+      ).toBe("42")
+      expect(
+        extractQuotedTweetIdFromHtml(`<blockquote class="x-quote-tweet"></blockquote>${link}`),
+      ).toBeNull()
+      expect(extractQuotedTweetIdFromHtml(null)).toBeNull()
+    })
+
+    it("merges quoted article fields and removes article links and redundant cover media", () => {
+      const url = "https://x.com/i/article/9001"
+      const quote = normalizeTweetResult(makeTweet({ id: "42", user: alice, fullText: url }))!
+      const cover = { type: "photo" as const, url: "https://pbs.twimg.com/cover.jpg" }
+      const article = extractArticleFromTweet({
+        article: {
+          article_results: { result: { rest_id: "9001", title: "Title", plain_text: "Body" } },
+        },
+      })!
+      expect(applyHydratedArticleToQuotedTweet(quote, article)).toMatchObject({
+        text: "",
+        html: "",
+        article,
+      })
+      const merged = applyHydratedArticleToQuotedTweet(
+        {
+          ...quote,
+          text: `Worth reading!\n${url}`,
+          html: `<p>Worth reading!<br /><a href="${url}">link</a></p><p>${url}</p>`,
+          article: { ...article, coverImage: cover, hasFullContent: false, contentHtml: "" },
+          media: [cover, { type: "video", url: "https://example.com/video.mp4" }],
+        },
+        article,
+      )
+      expect(merged).toMatchObject({
+        text: "Worth reading!",
+        html: "<p>Worth reading!</p>",
+        article: { coverImage: cover, hasFullContent: true, contentHtml: "<p>Body</p>" },
+        media: [{ type: "video", url: "https://example.com/video.mp4" }],
+      })
+    })
+
+    it("replaces bare links, previews and full articles strictly inside the quote", () => {
+      const prefix =
+        '<article class="x-tweet"><div class="x-retweet-banner">RT</div>  <div class="x-tweet-body">Outer</div><figure class="x-tweet-media"><img src="outer.jpg" /></figure>'
+      const suffix = "\n<aside>Outer card</aside></article>"
+      const header =
+        '<blockquote data-x-quote-id="42" class="x-quote-tweet"><header class="x-quote-header">Alice</header>'
+      const media =
+        '<figure class="x-tweet-media"><img src="https://pbs.twimg.com/cover.jpg" /><img src="other.jpg" /></figure>'
+      const body =
+        '<div class="x-quote-body"><p><a href="https://x.com/alice/articles/9001">Read</a><br /></p></div>'
+      const existingContent = prefix + header + body + media + "</blockquote>" + suffix
+      const article = {
+        ...extractArticleFromTweet({
+          article: {
+            article_results: {
+              result: { rest_id: "9001", title: "A & B", preview_text: "Excerpt" },
+            },
+          },
+        })!,
+        coverImage: { type: "photo" as const, url: "https://pbs.twimg.com/cover.jpg" },
+      }
+      const preview = renderHydratedQuoteArticleInEntryHtml({
+        existingContent,
+        quoteTweetId: "42",
+        article,
+      })
+      expect(preview).toContain('data-x-quote-article-state="preview"')
+      expect(preview).not.toContain("x-quote-body")
+      const params = {
+        quoteTweetId: "42",
+        article: {
+          ...article,
+          hasFullContent: true,
+          contentHtml: "<blockquote>Nested</blockquote><p>Body</p>",
+        },
+      }
+      const full = renderHydratedQuoteArticleInEntryHtml({ ...params, existingContent: preview })
+      expect(full).toBe(
+        prefix +
+          header +
+          '<section class="x-quote-article" data-x-quote-article-id="9001" data-x-quote-article-state="full"><h2 class="x-quote-article-title">A &amp; B</h2><div class="x-quote-article-body"><blockquote>Nested</blockquote><p>Body</p></div></section>' +
+          media +
+          "</blockquote>" +
+          suffix,
+      )
+      expect(full).not.toMatch(/data-x-article-|x-article-tweet|class="x-article"/)
+      expect(renderHydratedQuoteArticleInEntryHtml({ ...params, existingContent })).toBe(full)
+      expect(renderHydratedQuoteArticleInEntryHtml({ ...params, existingContent: full })).toBe(full)
+      expect(
+        renderHydratedQuoteArticleInEntryHtml({ ...params, existingContent: prefix + suffix }),
+      ).toBe(prefix + suffix)
+      const commented = renderHydratedQuoteArticleInEntryHtml({
+        ...params,
+        existingContent: existingContent
+          .replace(media, "")
+          .replace(
+            body,
+            '<div class="x-quote-body"><p>Note<br />https://x.com/i/article/9001</p></div>',
+          ),
+      })
+      expect(commented).toContain('<div class="x-quote-body"><p>Note</p></div>')
+      expect(commented).toContain('<figure class="x-quote-article-cover">')
     })
 
     it("parses ArticleByTweetId responses (including TweetWithVisibilityResults & plain_text fallback) and hydrates stub entries preserving commentary", () => {

@@ -292,7 +292,7 @@ describe("runtimeClient", () => {
     await runtimeClient.x.openLoginWindow({ clearExistingCookies: true })
     await runtimeClient.x.fetchEntryReplies("e1", { forceRefresh: true })
     await expect(
-      runtimeClient.x.fetchEntryArticle("e1", { forceRefresh: true }),
+      runtimeClient.x.fetchEntryArticle("e1", { forceRefresh: true, target: "quote" }),
     ).resolves.toMatchObject({
       entryId: "e1",
       articleId: "art1",
@@ -313,7 +313,10 @@ describe("runtimeClient", () => {
     expect(invoke).toHaveBeenCalledWith("x.getAccountStatus")
     expect(invoke).toHaveBeenCalledWith("x.openLoginWindow", { clearExistingCookies: true })
     expect(invoke).toHaveBeenCalledWith("x.fetchEntryReplies", "e1", { forceRefresh: true })
-    expect(invoke).toHaveBeenCalledWith("x.fetchEntryArticle", "e1", { forceRefresh: true })
+    expect(invoke).toHaveBeenCalledWith("x.fetchEntryArticle", "e1", {
+      forceRefresh: true,
+      target: "quote",
+    })
     expect(invoke).toHaveBeenCalledWith("x.unfollowUser", { screenName: "karpathy" })
   })
 
@@ -410,7 +413,7 @@ describe("runtimeClient", () => {
     await runtimeClient.x.getAccountStatus()
     await runtimeClient.x.fetchEntryReplies("e-1", { forceRefresh: true })
     await expect(
-      runtimeClient.x.fetchEntryArticle("e-1", { forceRefresh: true }),
+      runtimeClient.x.fetchEntryArticle("e-1", { forceRefresh: true, target: "quote" }),
     ).resolves.toMatchObject({
       entryId: "e-1",
       articleId: "art-1",
@@ -444,7 +447,7 @@ describe("runtimeClient", () => {
       "/api/x/entries/e-1/article",
       expect.objectContaining({
         method: "POST",
-        body: JSON.stringify({ forceRefresh: true }),
+        body: JSON.stringify({ forceRefresh: true, target: "quote" }),
       }),
     )
     expect(fetchMock).toHaveBeenCalledWith(

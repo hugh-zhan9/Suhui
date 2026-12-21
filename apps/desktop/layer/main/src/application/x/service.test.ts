@@ -968,6 +968,158 @@ describe("XApplicationService", () => {
       expect(entry5006.content).toContain('data-x-article-state="preview"')
     })
 
+    it("uses the remaining sync budget for bare quotes, keeps previews compact and tolerates failures", async () => {
+      const quotes = ["41", "42", "43", "44"].map((id, index) => ({
+        ...makeTweetResult({ id: String(100 + index), text: "Outer comment" }),
+        quoted_status_result: {
+          result: {
+            ...makeTweetResult({ id, text: `https://x.com/i/article/9${id}` }),
+            ...(id === "41"
+              ? {
+                  article: {
+                    article_results: { result: { rest_id: "941", title: "Existing preview" } },
+                  },
+                }
+              : {}),
+          },
+        },
+      }))
+      const direct = ["21", "22", "23"].map((id) =>
+        makeTweetResult({ id, text: `https://x.com/i/article/8${id}` }),
+      )
+      const ids: string[] = []
+      const { service } = setupService(async (url) => {
+        if (url.includes("/HomeLatestTimeline"))
+          return jsonResponse(makeTimelinePayload([...quotes, ...direct]))
+        const { restId } = JSON.parse(new URL(url).searchParams.get("variables")!)
+        ids.push(restId)
+        if (restId === "43") return new Response("Upstream failure", { status: 500 })
+        return jsonResponse({
+          data: {
+            tweet_result_by_rest_id: {
+              result: {
+                __typename: "Tweet",
+                rest_id: restId,
+                article: {
+                  article_results: {
+                    result: {
+                      rest_id: `9${restId}`,
+                      title: "Quote title",
+                      preview_text: "Short excerpt",
+                      plain_text: "Full article body",
+                    },
+                  },
+                },
+              },
+            },
+          },
+        })
+      })
+      await service.saveSession({ authToken: "tok", ct0: "ct0", verify: false })
+      const { entries } = await service.fetchSourceEntries(X_FOLLOWING_URL)
+      expect(ids).toEqual(["21", "22", "23", "42", "43"])
+      const entry = entries.find((e) => e.guid === "x:tweet:101")!
+      expect(entry.title).toBe("Outer comment")
+      expect(entry.content).toContain(
+        'class="x-quote-article" data-x-quote-article-id="942" data-x-quote-article-state="preview"',
+      )
+      expect(entry.content).toContain("Short excerpt")
+      expect(entry.content).not.toMatch(/Full article body|x-quote-body|x-article-tweet/)
+      expect(entries.find((e) => e.guid === "x:tweet:100")?.content).toContain("Existing preview")
+      expect(entries.find((e) => e.guid === "x:tweet:102")?.content).toContain(
+        "https://x.com/i/article/943",
+      )
+      expect(entries.find((e) => e.guid === "x:tweet:103")?.content).toContain(
+        "https://x.com/i/article/944",
+      )
+    })
+
+    it("patches only quote content in SQLite and caches it independently of the main article", async () => {
+      raw.exec("INSERT INTO feeds (id, url) VALUES ('feed-q', 'x://timeline/following')")
+      const outer = {
+        title: "Outer title",
+        description: "Outer description",
+        media: [{ type: "photo" as const, url: "https://example.com/outer.jpg" }],
+      }
+      const main =
+        '<article class="x-tweet"><section class="x-article" data-x-article-id="111" data-x-article-state="full">Outer body</section>'
+      await EntryService.upsertMany([
+        {
+          ...outer,
+          id: "entry-q",
+          feedId: "feed-q",
+          guid: "x:tweet:12",
+          url: "https://x.com/alice/status/12",
+          content:
+            main +
+            '<blockquote class="x-quote-tweet" data-x-quote-id="42"><div class="x-quote-body"><p>https://x.com/i/article/942</p></div></blockquote></article>',
+          publishedAt: nowMs,
+          insertedAt: nowMs,
+          read: true,
+        },
+      ])
+      raw.exec(
+        "INSERT INTO entry_notes (id, entry_id, content, created_at, updated_at) VALUES ('note-q', 'entry-q', 'Keep me', 1000, 1000)",
+      )
+      const patch = vi.spyOn(EntryService, "patch")
+      const ids: string[] = []
+      const { service } = setupService(async (url) => {
+        const { restId } = JSON.parse(new URL(url).searchParams.get("variables")!)
+        ids.push(restId)
+        return jsonResponse({
+          data: {
+            tweet_result_by_rest_id: {
+              result: {
+                __typename: "Tweet",
+                rest_id: restId,
+                article:
+                  ids.length > 2
+                    ? null
+                    : {
+                        article_results: {
+                          result: {
+                            rest_id: "942",
+                            title: "Quoted article",
+                            plain_text: `Updated body ${ids.length}`,
+                          },
+                        },
+                      },
+              },
+            },
+          },
+        })
+      })
+      await service.saveSession({ authToken: "tok", ct0: "ct0", verify: false })
+      const result = await service.fetchEntryArticle(" entry-q ", { target: "quote" })
+      expect(result).toMatchObject({
+        ...outer,
+        entryId: "entry-q",
+        articleId: "942",
+        articleState: "full",
+      })
+      expect(result.content).toContain(main)
+      expect(result.content).toContain('data-x-quote-article-state="full"')
+      expect(result.content).toContain("Updated body 1")
+      expect(patch).toHaveBeenCalledWith({ id: "entry-q", content: result.content })
+      expect(await service.fetchEntryArticle("entry-q", { target: "quote" })).toEqual(result)
+      expect(ids).toEqual(["42"])
+      const force = { target: "quote" as const, forceRefresh: true }
+      const refreshed = await service.fetchEntryArticle("entry-q", force)
+      expect(refreshed.content).toContain("Updated body 2")
+      expect(refreshed.content).not.toContain("Updated body 1")
+      await expect(service.fetchEntryArticle("entry-q", force)).rejects.toMatchObject({
+        code: "X_ARTICLE_NOT_FOUND",
+        message: "未找到引用推文对应的 X 长文内容",
+      })
+      expect(ids).toEqual(["42", "42", "42"])
+      expect(patch).toHaveBeenCalledTimes(2)
+      const [entry] = await EntryService.getEntryMany(["entry-q"])
+      expect(entry).toMatchObject({ ...outer, read: true, content: refreshed.content })
+      expect(
+        raw.prepare("SELECT content FROM entry_notes WHERE id = 'note-q'").get(),
+      ).toMatchObject({ content: "Keep me" })
+    })
+
     it("hydrates an existing SQLite entry on demand, caches full content, supports forceRefresh, preserves commentary, read status, and annotations", async () => {
       raw.exec("INSERT INTO feeds (id, url) VALUES ('feed-x-art', 'x://timeline/following')")
       await EntryService.upsertMany([
@@ -1114,6 +1266,13 @@ describe("XApplicationService", () => {
       expect(notFoundErr).toBeInstanceOf(XClientError)
       expect(notFoundErr.code).toBe("X_ARTICLE_NOT_FOUND")
       expect(notFoundErr.message).toBe("未找到该推文对应的 X 长文内容")
+
+      await expect(
+        service.fetchEntryArticle("entry-no-art", { target: "quote" }),
+      ).rejects.toMatchObject({
+        code: "X_ARTICLE_NOT_FOUND",
+        message: "未找到引用推文对应的 X 长文内容",
+      })
 
       // Missing entry throws Entry not found
       await expect(service.fetchEntryArticle("missing-entry")).rejects.toThrow(/Entry not found/)

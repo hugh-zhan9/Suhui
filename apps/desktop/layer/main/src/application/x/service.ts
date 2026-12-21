@@ -13,11 +13,14 @@ import { DBManager } from "~/manager/db"
 import type { XClient } from "./client"
 import { createXClient, xClient } from "./client"
 import {
+  applyHydratedArticleToQuotedTweet,
   applyHydratedArticleToTweet,
   buildArticleDescription,
   detectXArticleLinkInText,
+  extractQuotedTweetIdFromHtml,
   mergeSelfThreads,
   renderHydratedEntryArticleHtml,
+  renderHydratedQuoteArticleInEntryHtml,
 } from "./parser"
 import type { XSessionStore } from "./session"
 import { xSessionStore } from "./session"
@@ -25,9 +28,11 @@ import type {
   XAccountStatus,
   XArticleData,
   XArticleHydrateResult,
+  XArticleHydrateTarget,
   XListSummary,
   XNormalizedTweet,
   XPollTrigger,
+  XQuotedTweet,
   XSourceDescriptor,
   XThreadEntry,
   XTimelineCursors,
@@ -139,6 +144,7 @@ export type XFetchEntryRepliesOptions = {
 }
 
 export type XFetchEntryArticleOptions = {
+  target?: XArticleHydrateTarget
   forceRefresh?: boolean
 }
 
@@ -164,6 +170,13 @@ function tweetNeedsArticleHydration(tweet: XNormalizedTweet): boolean {
     return true
   }
   return detectXArticleLinkInText(tweet.text) !== null
+}
+
+function quoteNeedsArticleHydration(quote: XQuotedTweet): boolean {
+  return (
+    !quote.article &&
+    Boolean(detectXArticleLinkInText(quote.text) || detectXArticleLinkInText(quote.html))
+  )
 }
 
 function toSafeAccountStatus(raw: XAccountStatus): XServiceAccountStatus {
@@ -490,15 +503,17 @@ export class XApplicationService {
       return null
     }
 
-    const candidates: XNormalizedTweet[] = []
-    const seenTweetIds = new Set<string>()
+    const candidateIds = new Set<string>()
     for (const tweet of rawTweets) {
-      if (seenTweetIds.has(tweet.id)) continue
-      if (!tweetNeedsArticleHydration(tweet)) continue
-      seenTweetIds.add(tweet.id)
-      candidates.push(tweet)
-      if (candidates.length >= MAX_AUTO_HYDRATE_ARTICLES_PER_SYNC) break
+      if (tweetNeedsArticleHydration(tweet)) candidateIds.add(tweet.id)
+      if (candidateIds.size >= MAX_AUTO_HYDRATE_ARTICLES_PER_SYNC) break
     }
+    // Direct articles get first use of the shared request budget.
+    for (const { quotedTweet: quote } of rawTweets) {
+      if (candidateIds.size >= MAX_AUTO_HYDRATE_ARTICLES_PER_SYNC) break
+      if (quote && quoteNeedsArticleHydration(quote)) candidateIds.add(quote.id)
+    }
+    const candidates = [...candidateIds]
     if (candidates.length === 0) return null
 
     const hydratedByTweetId = new Map<string, XArticleData>()
@@ -509,11 +524,11 @@ export class XApplicationService {
     await Promise.all(
       Array.from({ length: workerCount }, async () => {
         while (!stopHydrating && cursor < candidates.length) {
-          const candidate = candidates[cursor++]!
+          const tweetId = candidates[cursor++]!
           try {
-            const detail = await this.client.fetchArticleByTweetId(candidate.id)
+            const detail = await this.client.fetchArticleByTweetId(tweetId)
             if (detail?.article) {
-              hydratedByTweetId.set(candidate.id, detail.article)
+              hydratedByTweetId.set(tweetId, detail.article)
             }
           } catch (error) {
             if (
@@ -533,7 +548,15 @@ export class XApplicationService {
 
     return rawTweets.map((tweet) => {
       const hydrated = hydratedByTweetId.get(tweet.id)
-      return hydrated ? applyHydratedArticleToTweet(tweet, hydrated) : tweet
+      const result =
+        hydrated && tweetNeedsArticleHydration(tweet)
+          ? applyHydratedArticleToTweet(tweet, hydrated)
+          : tweet
+      const quote = tweet.quotedTweet
+      const quotedArticle = quote && hydratedByTweetId.get(quote.id)
+      return quote && quotedArticle && quoteNeedsArticleHydration(quote)
+        ? { ...result, quotedTweet: applyHydratedArticleToQuotedTweet(quote, quotedArticle) }
+        : result
     })
   }
 
@@ -590,6 +613,52 @@ export class XApplicationService {
       throw new Error(`Entry not found: ${normalizedEntryId}`)
     }
 
+    const target = options.target ?? "main"
+    const existingContent = entry.content ?? ""
+    if (target === "quote") {
+      const quoteTweetId = extractQuotedTweetIdFromHtml(existingContent)
+      if (!quoteTweetId) {
+        throw new XClientError("X_ARTICLE_NOT_FOUND", "未找到引用推文对应的 X 长文内容")
+      }
+      const outerEntry = {
+        entryId: normalizedEntryId,
+        title: entry.title ?? "",
+        description: entry.description ?? null,
+        media: Array.isArray(entry.media) ? entry.media : null,
+      }
+      if (
+        !options.forceRefresh &&
+        /data-x-quote-article-state=(["'])full\1/i.test(existingContent)
+      ) {
+        return {
+          ...outerEntry,
+          articleId: /data-x-quote-article-id=(["'])([^"']+)\1/i.exec(existingContent)?.[2] ?? null,
+          articleState: "full",
+          content: existingContent,
+        }
+      }
+
+      const detail = await this.client.fetchArticleByTweetId(quoteTweetId)
+      if (!detail?.article) {
+        throw new XClientError("X_ARTICLE_NOT_FOUND", "未找到引用推文对应的 X 长文内容")
+      }
+      const content = renderHydratedQuoteArticleInEntryHtml({
+        existingContent,
+        quoteTweetId,
+        article: detail.article,
+        fallbackUrl: detail.tweet?.url ?? `https://x.com/i/web/status/${quoteTweetId}`,
+      })
+      await this.runTrackedOperation(() =>
+        this.entryService.patch({ id: normalizedEntryId, content }),
+      )
+      return {
+        ...outerEntry,
+        articleId: detail.article.id || null,
+        articleState: detail.article.hasFullContent ? "full" : "preview",
+        content,
+      }
+    }
+
     const tweetId = extractTweetIdFromEntry(entry)
     if (!tweetId) {
       throw new XClientError(
@@ -598,7 +667,6 @@ export class XApplicationService {
       )
     }
 
-    const existingContent = entry.content ?? ""
     if (!options.forceRefresh && /data-x-article-state=(["'])full\1/i.test(existingContent)) {
       const idMatch = /data-x-article-id=(["'])([^"']+)\1/i.exec(existingContent)
       return {
