@@ -133,6 +133,26 @@
   content: none;
 }
 
+.prose [data-suhui-article-meta="reactions"] {
+  @apply border-border/60 text-text-secondary;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.5rem;
+  margin-top: 1.5rem;
+  margin-bottom: 0;
+  padding-top: 0.875rem;
+  border-top-width: 1px;
+  border-top-style: dashed;
+  font-size: 0.875em;
+  line-height: 1.5;
+}
+
+.prose [data-suhui-article-meta="reactions"] strong {
+  @apply text-text;
+  font-weight: 600;
+}
+
 @media print {
   html,
   body,

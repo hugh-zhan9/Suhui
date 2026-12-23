@@ -252,6 +252,22 @@
       article ol {
         margin: 0 0 1em;
       }
+      article p[data-suhui-article-meta="reactions"] {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 0.45em;
+        margin: 1.5em 0 0;
+        padding-top: 0.85em;
+        border-top: 1px dashed var(--rule);
+        color: var(--muted);
+        font-size: 0.875em;
+        line-height: 1.5;
+      }
+      article p[data-suhui-article-meta="reactions"] strong {
+        color: var(--ink);
+        font-weight: 600;
+      }
       article h1,
       article h2,
       article h3,

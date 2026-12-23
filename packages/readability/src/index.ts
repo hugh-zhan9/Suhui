@@ -78,6 +78,23 @@ const LAYOUT_SIDEBAR_CLASS_PATTERN =
 const LAYOUT_COMMENT_CLASS_PATTERN =
   /\b(?:comments-open|comments-closed|has-comments|allow-comments|no-comments)\b/i
 
+const SKIP_LINK_ID_PATTERN = /^skip[-_]?(?:to[-_]?)?(?:main[-_]?)?(?:content|nav|link)$/i
+const SKIP_LINK_TEXT_PATTERN = /^skip\s+to\s+(?:main\s+)?content$/i
+const SR_ONLY_CLASS_TOKEN_PATTERN = /(?:^|:)(?:sr-only|visually-hidden|screen-reader-text)$/i
+const NAV_CONTROL_ID_PATTERN = /^(?:back-button|back-to-top|post-fab)$/i
+const NAV_CONTROL_CLASS_TOKENS = new Set([
+  "back-button",
+  "back-to-top",
+  "post-fab",
+  "add-comment-btn",
+  "skip-link",
+  "skip-to-content",
+])
+const STANDALONE_COMMENT_CTA_TEXT_PATTERN =
+  /^(?:(?:add|leave|post|write|view)\s+(?:a\s+|your\s+)?comments?|comment\s+on\s+github|(?:添加|发表|写|查看)评论)$/i
+const COMMENT_CTA_HASH_PATTERN = /#(?:new_comment_field|respond|leave-a-comment|comment-form)$/i
+const HEADING_ANCHOR_ONLY_TEXT_PATTERN = /^[#¶§]*$/
+
 type ExtractedPageMetadata = {
   title: string | null
   siteName: string | null
@@ -555,6 +572,216 @@ function stripBoilerplateElements(document: Document) {
   }
 }
 
+function stripAuxiliaryChrome(document: Document, baseUrl: string) {
+  let basePath = ""
+  try {
+    const parsed = new URL(baseUrl)
+    basePath = `${parsed.origin}${parsed.pathname}`
+  } catch {
+    basePath = ""
+  }
+
+  const toRemove: Element[] = []
+  for (const el of document.querySelectorAll("*")) {
+    const tag = el.tagName?.toLowerCase() ?? ""
+    if (tag === "html" || tag === "body" || tag === "article" || tag === "main") continue
+
+    const id = (el.getAttribute("id") ?? "").trim()
+    const classTokens = (el.getAttribute("class") ?? "").trim().split(/\s+/).filter(Boolean)
+    const lowerTokens = classTokens.map((token) => token.toLowerCase())
+
+    // 1. Off-screen accessibility skip links (e.g. "Skip to content")
+    if (tag === "a") {
+      const href = (el.getAttribute("href") ?? "").trim()
+      const text = normalizeText(el.textContent ?? "")
+      const isHashTarget =
+        href.startsWith("#") || (Boolean(basePath) && href.startsWith(`${basePath}#`))
+      if (
+        SKIP_LINK_ID_PATTERN.test(id) ||
+        lowerTokens.includes("skip-link") ||
+        lowerTokens.includes("skip-to-content") ||
+        (isHashTarget && SKIP_LINK_TEXT_PATTERN.test(text))
+      ) {
+        toRemove.push(el)
+        continue
+      }
+    }
+
+    // 2. Screen-reader-only helper nodes (only short non-container elements)
+    if (
+      (tag === "span" || tag === "a" || tag === "button" || tag === "p" || tag === "div") &&
+      classTokens.some((token) => SR_ONLY_CLASS_TOKEN_PATTERN.test(token)) &&
+      !el.querySelector("article, main, img, video, iframe, pre, table, ul, ol") &&
+      normalizeText(el.textContent ?? "").length <= 120
+    ) {
+      toRemove.push(el)
+      continue
+    }
+
+    // 3. Page navigation controls & comment CTA buttons (e.g. "Go back", back-to-top FAB, "Add comment")
+    if (
+      NAV_CONTROL_ID_PATTERN.test(id) ||
+      lowerTokens.some((token) => NAV_CONTROL_CLASS_TOKENS.has(token))
+    ) {
+      if (!el.querySelector("article, main")) {
+        toRemove.push(el)
+        continue
+      }
+    }
+
+    // 4. Standalone comment CTA links/buttons regardless of CSS class names
+    if ((tag === "a" || tag === "button") && !el.querySelector("img, picture, video")) {
+      const text = normalizeText(el.textContent ?? "")
+      const href = (el.getAttribute("href") ?? "").trim()
+      const matchesCta =
+        STANDALONE_COMMENT_CTA_TEXT_PATTERN.test(text) ||
+        (tag === "a" && text.length <= 40 && COMMENT_CTA_HASH_PATTERN.test(href))
+      if (matchesCta) {
+        const parent = el.parentElement
+        const parentTag = parent?.tagName?.toLowerCase() ?? ""
+        const parentText = normalizeText(parent?.textContent ?? "")
+        // Only strip when standalone in its container, never an inline link inside a prose sentence.
+        if (parent && parentTag !== "article" && parentTag !== "main" && parentText === text) {
+          toRemove.push(el)
+        }
+      }
+    }
+  }
+
+  for (const el of toRemove) {
+    const parent = el.parentElement
+    el.remove()
+    if (
+      parent &&
+      (parent.tagName?.toLowerCase() === "div" || parent.tagName?.toLowerCase() === "p") &&
+      normalizeText(parent.textContent ?? "").length === 0 &&
+      !parent.querySelector("img, video, iframe, audio, picture, svg, hr")
+    ) {
+      parent.remove()
+    }
+  }
+}
+
+function hasLeakedPageChrome(html: string): boolean {
+  const { document } = parseHTML(wrapHtmlFragment(html))
+  if (document.querySelector("header, #skip-to-content, #back-button")) {
+    return true
+  }
+  const mainEl = document.querySelector("main")
+  const articleEl = document.querySelector("article")
+  if (mainEl && articleEl && mainEl.contains(articleEl)) {
+    const mainText = normalizeText(mainEl.textContent ?? "")
+    const articleText = normalizeText(articleEl.textContent ?? "")
+    if (articleText.length > 0 && mainText.length > articleText.length) {
+      return true
+    }
+    if (
+      Array.from(mainEl.children).some(
+        (child) =>
+          child !== articleEl &&
+          !child.contains(articleEl) &&
+          child.tagName?.toLowerCase() === "hr",
+      )
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+function findUniqueArticleCandidate(document: Document): Element | null {
+  for (const selector of ARTICLE_BODY_SELECTORS) {
+    const matches = Array.from(document.querySelectorAll(selector))
+    if (matches.length !== 1) continue
+    const candidate = matches[0]!
+    const textLength = normalizeText(candidate.textContent ?? "").length
+    if (textLength >= 20 || countRealImages(candidate) > 0) {
+      return candidate
+    }
+  }
+  return null
+}
+
+function isReactionCountsText(text: string): boolean {
+  if (!text || text.length > 200) return false
+  if (!/\d/.test(text)) return false
+  // Exclude regular prose headings/paragraphs containing letters in any script.
+  return !/\p{L}/u.test(text)
+}
+
+function findNextSignificantSibling(node: Element): Element | null {
+  let cursor = node.nextSibling
+  while (cursor) {
+    if (cursor.nodeType === 3) {
+      if (normalizeText(cursor.textContent ?? "").length > 0) return null
+    } else if (cursor.nodeType === 1) {
+      return cursor as Element
+    }
+    cursor = cursor.nextSibling
+  }
+  return null
+}
+
+function normalizeExtractedArticleHtml(html: string): {
+  content: string
+  textContent: string
+  length: number
+} {
+  const { document } = parseHTML(wrapHtmlFragment(html))
+
+  // 1. Strip empty or permalink-symbol-only heading anchor links (e.g. `#`, `¶`)
+  for (const link of Array.from(document.querySelectorAll("h1 a, h2 a, h3 a, h4 a, h5 a, h6 a"))) {
+    if (link.querySelector("img, svg, picture, video")) continue
+    const text = normalizeText(link.textContent ?? "")
+    if (HEADING_ANCHOR_ONLY_TEXT_PATTERN.test(text)) {
+      link.remove()
+    }
+  }
+
+  // 2. Compact trailing "Reactions" heading + emoji counts into a single semantic meta paragraph
+  for (const heading of Array.from(document.querySelectorAll("h2, h3, h4, h5, h6"))) {
+    const id = (heading.getAttribute("id") ?? "").trim().toLowerCase()
+    const headingText = normalizeText(heading.textContent ?? "")
+    if (id !== "reactions" && headingText.toLowerCase() !== "reactions") continue
+
+    const nextEl = findNextSignificantSibling(heading)
+    if (!nextEl) continue
+    const nextTag = nextEl.tagName?.toLowerCase() ?? ""
+    if (nextTag !== "p" && nextTag !== "div") continue
+
+    const countsText = normalizeText(nextEl.textContent ?? "")
+    if (!isReactionCountsText(countsText)) continue
+
+    const metaParagraph = document.createElement("p")
+    metaParagraph.setAttribute("data-suhui-article-meta", "reactions")
+    const label = document.createElement("strong")
+    label.textContent = headingText || "Reactions"
+    metaParagraph.append(label)
+    metaParagraph.append(document.createTextNode(` ${countsText}`))
+
+    heading.replaceWith(metaParagraph)
+    nextEl.remove()
+  }
+
+  // 3. Remove empty decorative <header> elements left behind after stripping navigation
+  for (const header of Array.from(document.querySelectorAll("header"))) {
+    if (
+      normalizeText(header.textContent ?? "").length === 0 &&
+      !header.querySelector("img, video, iframe, audio, picture")
+    ) {
+      header.remove()
+    }
+  }
+
+  const content = (document.body?.innerHTML ?? html).trim()
+  const textContent = document.body?.textContent ?? ""
+  return {
+    content,
+    textContent,
+    length: textContent.length,
+  }
+}
+
 function findImageRichArticleCandidate(document: Document): Element | null {
   for (const selector of ARTICLE_BODY_SELECTORS) {
     let bestElement: Element | null = null
@@ -623,8 +850,16 @@ function attachMetadataAndDates(
   pageMeta: ExtractedPageMetadata,
   dates: ExtractedArticleDates,
 ) {
+  const normalized = parsed.content ? normalizeExtractedArticleHtml(parsed.content) : null
   return {
     ...parsed,
+    ...(normalized
+      ? {
+          content: normalized.content,
+          textContent: normalized.textContent,
+          length: normalized.length,
+        }
+      : {}),
     title: parsed.title || pageMeta.title || "",
     byline: parsed.byline || pageMeta.byline || null,
     siteName: parsed.siteName || pageMeta.siteName || null,
@@ -753,6 +988,8 @@ export function readabilityFromHtml(baseUrl: string, dirtyDocumentString: string
     })
   })
 
+  stripAuxiliaryChrome(document, baseUrl)
+
   // Snapshot the prepared DOM before Mozilla Readability mutates it in-place.
   const preparedDocumentHtml = document.toString()
 
@@ -761,8 +998,11 @@ export function readabilityFromHtml(baseUrl: string, dirtyDocumentString: string
 
   const parsedTextLength = (parsed?.textContent ?? "").trim().length
   const parsedHasRealImage = parsed?.content ? hasRealImageInHtml(parsed.content) : false
+  const leakedPageChrome = Boolean(parsed?.content && hasLeakedPageChrome(parsed.content))
   const isPotentiallyDegraded =
-    !parsed || (!parsedHasRealImage && parsedTextLength < DEGRADED_TEXT_THRESHOLD)
+    !parsed ||
+    leakedPageChrome ||
+    (!parsedHasRealImage && parsedTextLength < DEGRADED_TEXT_THRESHOLD)
 
   if (!isPotentiallyDegraded) {
     return attachMetadataAndDates(parsed, pageMeta, dates)
@@ -787,6 +1027,21 @@ export function readabilityFromHtml(baseUrl: string, dirtyDocumentString: string
       dates,
     })
     if (recovered) return recovered
+  }
+
+  if (leakedPageChrome || isFooterFallback || !parsed) {
+    const articleCandidate = findUniqueArticleCandidate(cloneDoc)
+    if (articleCandidate) {
+      const recovered = buildRecoveredArticleResult({
+        candidate: articleCandidate,
+        cloneDoc,
+        parsed,
+        isFooterFallback,
+        pageMeta,
+        dates,
+      })
+      if (recovered) return recovered
+    }
   }
 
   if (isFooterFallback) {

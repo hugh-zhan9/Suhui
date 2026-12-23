@@ -25,6 +25,19 @@ describe("translation presentation metadata", () => {
     expect(output).toContain(`"dataSuhuiTranslationRetry":"${id}"`)
     expect(output).not.toMatch(/onclick|onClick|arbitrary/)
   })
+
+  it.each([false, true])(
+    "preserves only the reactions article meta marker without broadening sanitization (noMedia: %s)",
+    (noMedia) => {
+      const tree = parseHtmlToHast(
+        '<p data-suhui-article-meta="reactions" onclick="alert(1)"><strong>Reactions</strong> 👍 27</p><p data-suhui-article-meta="arbitrary">Other</p>',
+        { noMedia },
+      )
+      const output = JSON.stringify(tree)
+      expect(output).toContain('"dataSuhuiArticleMeta":"reactions"')
+      expect(output).not.toMatch(/onclick|onClick|arbitrary/)
+    },
+  )
 })
 
 describe("Mermaid code block metadata", () => {

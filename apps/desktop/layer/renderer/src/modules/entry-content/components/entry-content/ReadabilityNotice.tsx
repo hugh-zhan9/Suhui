@@ -24,8 +24,8 @@ export const ReadabilityNotice = ({ entryId }: { entryId: string }) => {
   return (
     <div className="grow">
       {result ? (
-        <p className="mb-4 flex items-center gap-2 rounded-lg border border-blue-100 bg-blue-50/30 p-3 text-sm text-blue-700 shadow-sm dark:border-blue-800/30 dark:bg-blue-900/10 dark:text-blue-300">
-          <i className="i-mgc-information-cute-re self-baseline text-lg" />
+        <p className="mb-3 flex items-center gap-1.5 rounded-md border border-blue-200/50 bg-blue-50/25 px-2.5 py-1.5 text-xs text-blue-700/85 dark:border-blue-800/30 dark:bg-blue-950/20 dark:text-blue-300/80">
+          <i className="i-mgc-information-cute-re shrink-0 text-sm" />
           {t("entry_content.readability_notice")}
         </p>
       ) : (

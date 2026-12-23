@@ -466,3 +466,154 @@ describe("readability existing behavior preservation", () => {
     expect(parsed?.content).not.toContain("private")
   })
 })
+
+describe("readability short-post chrome stripping and reactions compacting", () => {
+  it("strips skip-link, back-button, duplicate date, tag footer, and compacts reactions on short AstroPaper posts", () => {
+    const html = `<!doctype html>
+<html lang="en">
+  <head>
+    <title>Be a human, not a claw. | Demo Blog</title>
+    <meta property="og:title" content="Be a human, not a claw.">
+  </head>
+  <body>
+    <a id="skip-to-content" href="#main-content" class="absolute -top-full">Skip to content</a>
+    <header class="app-layout">
+      <a href="/">Demo Blog</a>
+      <nav id="nav-menu"><a href="/posts/">Posts</a><span class="sr-only">Search</span></nav>
+    </header>
+    <div class="app-layout">
+      <a id="back-button" href="/"><svg viewBox="0 0 24 24"><path d="m15 6-6 6 6 6" /></svg><span>Go back</span></a>
+    </div>
+    <main id="main-content" class="app-layout">
+      <h1>Be a human, not a claw.</h1>
+      <div class="my-2"><time datetime="2026-03-07T10:09:47.000Z">7 Mar, 2026</time></div>
+      <div class="post-body">
+        <article id="article" class="app-prose">
+          <ul>
+            <li>Don’t panic.</li>
+            <li>Don’t FOMO.</li>
+            <li>Spend more time with family and friends, less time with LLMs.</li>
+            <li>A bot is just a bot, even a claw bot.</li>
+            <li>Enjoy real life; if not, enjoy the moment.</li>
+          </ul>
+          <h2 id="reactions" class="group">Reactions<a class="heading-link" href="#reactions"><span aria-hidden="true">#</span></a></h2>
+          <p>👍 27 · ❤️ 3 · 👀 1</p>
+          <div class="not-prose mt-8">
+            <a href="https://github.com/example/blog/issues/339#new_comment_field" class="add-comment-btn">Add comment</a>
+          </div>
+        </article>
+      </div>
+      <hr class="my-8 border-dashed">
+      <div id="post-fab" class="post-fab"><button type="button">Back to top</button></div>
+      <div><ul><li><a href="/tags/生活/">生活</a></li></ul></div>
+      <hr class="my-8 border-dashed">
+      <div><a href="/posts/issue-338/">Previous Post</a><a href="/posts/issue-341/">Next Post</a></div>
+    </main>
+    <footer><p>Copyright 2026</p></footer>
+  </body>
+</html>`
+
+    const parsed = readabilityFromHtml("https://blog.example.me/posts/issue-339/", html)
+    expect(parsed).not.toBeNull()
+    const content = parsed?.content ?? ""
+
+    expect(content).toContain("Don’t panic.")
+    expect(content).toContain("Enjoy real life; if not, enjoy the moment.")
+    expect(content).toContain(
+      '<p data-suhui-article-meta="reactions"><strong>Reactions</strong> 👍 27 · ❤️ 3 · 👀 1</p>',
+    )
+
+    expect(content).not.toContain("Skip to content")
+    expect(content).not.toContain("Go back")
+    expect(content).not.toContain("7 Mar, 2026")
+    expect(content).not.toContain("Add comment")
+    expect(content).not.toContain("Previous Post")
+    expect(content).not.toContain("生活")
+    expect(content).not.toContain("<h2")
+    expect(content).not.toContain("heading-link")
+    expect(content).not.toContain("<hr")
+  })
+
+  it("compacts trailing reactions and strips heading anchor links on long posts while preserving regular headings", () => {
+    const html = `<!doctype html>
+<html>
+  <head><title>Long Essay</title></head>
+  <body>
+    <main>
+      <article id="article">
+        <h2 id="section-one">Notes<a class="heading-link" href="#section-one"><span aria-hidden="true">#</span></a></h2>
+        <p>${longProse}</p>
+        <h2 id="reactions" class="group">Reactions<a class="heading-link" href="#reactions">#</a></h2>
+        <p>🎉 3 · ❤️ 16</p>
+        <div class="post-comment"><p>Reader comment text</p></div>
+        <div class="not-prose"><a href="https://github.com/example/issues/1" class="add-comment-btn">Add comment</a></div>
+      </article>
+    </main>
+  </body>
+</html>`
+
+    const parsed = readabilityFromHtml("https://blog.example.me/posts/issue-353/", html)
+    expect(parsed).not.toBeNull()
+    const content = parsed?.content ?? ""
+
+    expect(content).toContain("<h2")
+    expect(content).toContain("Notes")
+    expect(content).not.toContain('href="https://blog.example.me/posts/issue-353/#section-one"')
+    expect(content).toContain(
+      '<p data-suhui-article-meta="reactions"><strong>Reactions</strong> 🎉 3 · ❤️ 16</p>',
+    )
+    expect(content).not.toContain("Add comment")
+    expect(content).not.toContain("Reader comment text")
+  })
+
+  it("does not compact a regular prose section titled Reactions", () => {
+    const html = `<!doctype html>
+<html>
+  <head><title>Chemistry Basics</title></head>
+  <body>
+    <article>
+      <p>${longProse}</p>
+      <h2 id="reactions">Reactions</h2>
+      <p>Chemical reactions combine 2 hydrogen atoms with 1 oxygen atom to form water.</p>
+    </article>
+  </body>
+</html>`
+
+    const parsed = readabilityFromHtml("https://science.example.com/water/", html)
+    expect(parsed).not.toBeNull()
+    const content = parsed?.content ?? ""
+
+    expect(content).toContain("<h2")
+    expect(content).toContain("Reactions")
+    expect(content).toContain("Chemical reactions combine 2 hydrogen atoms")
+    expect(content).not.toContain('data-suhui-article-meta="reactions"')
+  })
+
+  it("strips standalone comment CTA links without special classes while keeping inline prose links intact", () => {
+    const html = `<!doctype html>
+<html>
+  <head><title>Comment CTA Guard</title></head>
+  <body>
+    <article>
+      <p>${longProse}</p>
+      <p>If you disagree, feel free to <a href="https://example.com/post#comments">leave a comment</a> explaining why.</p>
+      <div><a href="https://github.com/example/blog/issues/1#new_comment_field">Add comment</a></div>
+      <p><a href="https://example.com/post#respond">Leave a comment</a></p>
+      <div><button type="button">发表评论</button></div>
+    </article>
+  </body>
+</html>`
+
+    const parsed = readabilityFromHtml("https://example.com/post/", html)
+    expect(parsed).not.toBeNull()
+    const content = parsed?.content ?? ""
+
+    // Inline sentence link is preserved
+    expect(content).toContain("If you disagree, feel free to")
+    expect(content).toContain("leave a comment")
+    // Standalone CTA controls are removed
+    expect(content).not.toContain("Add comment")
+    expect(content).not.toContain("Leave a comment")
+    expect(content).not.toContain("发表评论")
+  })
+})

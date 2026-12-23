@@ -19,7 +19,7 @@ const useReadPercent = () => {
   const { h } = useWrappedElementSize()
 
   const scrollElement = useScrollViewElement()
-  const [readState, setReadState] = useState({ percent: 0, scrollTop: 0 })
+  const [readState, setReadState] = useState({ percent: 0, scrollTop: 0, scrollable: false })
 
   const store = useStore()
   useEffect(() => {
@@ -28,20 +28,25 @@ const useReadPercent = () => {
     let frame = 0
     let lastPercent = -1
     let lastScrollTop = -1
+    let lastScrollable: boolean | null = null
 
     const update = () => {
       frame = 0
       const scrollTop = scrollElement.scrollTop
+      const scrollable = scrollElement.scrollHeight > scrollElement.clientHeight + 24
       const winHeight = getViewport(store).h
       const deltaHeight = Math.min(scrollTop, winHeight)
       const percent =
         Math.floor(Math.min(Math.max(0, ((scrollTop - y + deltaHeight) / h) * 100), 100)) || 0
 
-      if (percent === lastPercent && scrollTop === lastScrollTop) return
+      if (percent === lastPercent && scrollTop === lastScrollTop && scrollable === lastScrollable) {
+        return
+      }
 
       lastPercent = percent
       lastScrollTop = scrollTop
-      setReadState({ percent, scrollTop })
+      lastScrollable = scrollable
+      setReadState({ percent, scrollTop, scrollable })
     }
 
     const handler = () => {
@@ -59,13 +64,15 @@ const useReadPercent = () => {
     }
   }, [h, scrollElement, store])
 
-  return [readState.percent, readState.scrollTop]
+  return [readState.percent, readState.scrollTop, readState.scrollable] as const
 }
 
 const BackTopIndicator: Component = memo(({ className }) => {
-  const [readPercent] = useReadPercent()
+  const [readPercent, , scrollable] = useReadPercent()
   const scrollElement = useScrollViewElement()
   const aiEnabled = useFeature("ai")
+
+  if (!scrollable) return null
 
   return (
     <span

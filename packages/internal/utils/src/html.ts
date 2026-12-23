@@ -169,6 +169,7 @@ export const parseHtmlToHast = (content: string, options?: ParseHtmlTreeOptions)
       ...(rehypeSchema.attributes?.["*"] ?? []),
       ["dataSuhuiTranslation", "true"],
       ["dataSuhuiTranslationRetry", /^[a-f0-9-]{36}:(?:content|readabilityContent):[1-9]\d*$/],
+      ["dataSuhuiArticleMeta", "reactions"],
     ],
   }
 
