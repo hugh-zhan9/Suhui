@@ -616,4 +616,32 @@ describe("readability short-post chrome stripping and reactions compacting", () 
     expect(content).not.toContain("Leave a comment")
     expect(content).not.toContain("发表评论")
   })
+
+  it("handles HTML comments and custom unwrapped tags without throwing linkedom DOMPurify TypeErrors", () => {
+    const html = `<!doctype html>
+<html>
+  <head>
+    <!-- meta -->
+    <title>Museum Guide</title>
+  </head>
+  <body>
+    <!-- header comment -->
+    <article>
+      <!-- inline comment -->
+      <p>${longProse}</p>
+      <custom-callout>Preserved text inside a custom tag that DOMPurify unwraps.</custom-callout>
+      <script>window.__bad = 1</script>
+    </article>
+    <!-- footer comment -->
+  </body>
+</html>`
+
+    const parsed = readabilityFromHtml("https://blog.example.com/museum/", html)
+    expect(parsed).not.toBeNull()
+    const content = parsed?.content ?? ""
+    expect(content).toContain("Preserved text inside a custom tag")
+    expect(content).not.toContain("<!--")
+    expect(content).not.toContain("<script")
+    expect(content).not.toContain("custom-callout")
+  })
 })

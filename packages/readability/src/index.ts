@@ -140,6 +140,66 @@ function createPurifier() {
     },
     configurable: true,
   })
+  // DOMPurify caches `Element.prototype.{parentNode,remove,cloneNode}` and invokes
+  // them via `.call(node)` on Comment/Text nodes as well as Elements. In linkedom,
+  // `parentNode` is an own instance property (not on prototypes) and Element's
+  // `remove`/`cloneNode` read internal `[END]` markers that CharacterData nodes lack,
+  // throwing `TypeError` on any HTML comment or unwrapped text node. Shim only the
+  // temporary purifier window without mutating linkedom's global prototypes.
+  const RealElement = parser.window.Element
+  const RealCharacterData = parser.window.CharacterData
+  const RealComment = parser.window.Comment
+  const RealText = parser.window.Text
+  const RealNode = parser.window.Node
+  const realElementRemove = RealElement.prototype.remove
+  const realCharacterDataRemove = RealCharacterData?.prototype?.remove
+  const realElementCloneNode = RealElement.prototype.cloneNode
+  const realCommentCloneNode = RealComment?.prototype?.cloneNode
+  const realTextCloneNode = RealText?.prototype?.cloneNode
+  const realNodeCloneNode = RealNode?.prototype?.cloneNode
+
+  const elementProtoShim = Object.create(RealElement.prototype)
+  Object.defineProperties(elementProtoShim, {
+    parentNode: {
+      get(this: Node) {
+        return Object.getOwnPropertyDescriptor(this, "parentNode")?.value ?? null
+      },
+      configurable: true,
+    },
+    remove: {
+      value(this: ChildNode) {
+        if (this instanceof RealElement) return realElementRemove.call(this)
+        if (realCharacterDataRemove && (this.nodeType === 3 || this.nodeType === 8)) {
+          return realCharacterDataRemove.call(this)
+        }
+        const parent = Object.getOwnPropertyDescriptor(this, "parentNode")?.value as Node | null
+        if (parent) parent.removeChild(this)
+      },
+      configurable: true,
+    },
+    cloneNode: {
+      value(this: Node, deep?: boolean) {
+        if (this instanceof RealElement) return realElementCloneNode.call(this, deep)
+        if (this.nodeType === 8 && realCommentCloneNode)
+          return realCommentCloneNode.call(this, deep)
+        if (this.nodeType === 3 && realTextCloneNode) return realTextCloneNode.call(this, deep)
+        if (realNodeCloneNode) return realNodeCloneNode.call(this, deep)
+        return this.cloneNode(deep)
+      },
+      configurable: true,
+    },
+  })
+
+  function ShimElement() {}
+  ShimElement.prototype = elementProtoShim
+  Object.defineProperty(ShimElement, Symbol.hasInstance, {
+    value: (instance: unknown) => instance instanceof RealElement,
+  })
+  Object.defineProperty(win, "Element", {
+    value: ShimElement,
+    configurable: true,
+  })
+
   const purify = DOMPurify(win)
   purify.addHook("uponSanitizeElement", (node, data) => {
     if (data.tagName !== "iframe") return
