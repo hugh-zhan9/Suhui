@@ -79,6 +79,7 @@ export const XRepliesSection = ({ entryId, className, onLookupVocab }: XRepliesS
   const [replies, setReplies] = useState<XReplyItem[]>([])
   const [hasLoadedCache, setHasLoadedCache] = useState(false)
   const [hasFetchedRemote, setHasFetchedRemote] = useState(false)
+  const [isCollapsed, setIsCollapsed] = useState(false)
   const [isLoading, setIsLoading] = useState(false)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [copiedId, setCopiedId] = useState<string | null>(null)
@@ -97,6 +98,7 @@ export const XRepliesSection = ({ entryId, className, onLookupVocab }: XRepliesS
     setReplies([])
     setHasLoadedCache(false)
     setHasFetchedRemote(false)
+    setIsCollapsed(false)
     setIsLoading(false)
     setErrorMessage(null)
     setCopiedId(null)
@@ -216,6 +218,7 @@ export const XRepliesSection = ({ entryId, className, onLookupVocab }: XRepliesS
   const handleFetchReplies = useCallback(
     async (forceRefresh: boolean) => {
       const targetEntryId = entryId
+      setIsCollapsed(false)
       setIsLoading(true)
       setErrorMessage(null)
       try {
@@ -304,43 +307,80 @@ export const XRepliesSection = ({ entryId, className, onLookupVocab }: XRepliesS
 
   const hasReplies = replies.length > 0
   const showRefreshAction = hasReplies || hasFetchedRemote
+  const toggleCollapsed = useCallback(() => {
+    setIsCollapsed((prev) => {
+      if (!prev) setActiveReplySelection(null)
+      return !prev
+    })
+  }, [])
 
   return (
     <section
       data-testid="x-replies-section"
       className={cn(
-        "mt-6 space-y-3 rounded-xl border border-border bg-material-ultra-thin p-4",
+        "mt-6 rounded-xl border border-border bg-material-ultra-thin p-4",
+        !isCollapsed && "space-y-3",
         className,
       )}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <i className="i-mgc-social-x-cute-re size-4 text-text-secondary" />
-          <h3 className="text-sm font-semibold text-text">热门回复</h3>
-          {hasReplies && (
-            <span className="rounded-full bg-fill-secondary px-2 py-0.5 text-xs tabular-nums text-text-secondary">
-              {replies.length} 条
-            </span>
-          )}
-        </div>
-
-        <Button
-          size="sm"
-          variant={showRefreshAction ? "outline" : "primary"}
-          isLoading={isLoading}
-          onClick={() => void handleFetchReplies(showRefreshAction)}
-        >
-          <i
-            className={cn(
-              "mr-1.5 size-3.5",
-              showRefreshAction ? "i-mgc-refresh-2-cute-re" : "i-mingcute-down-line",
+        {showRefreshAction ? (
+          <button
+            type="button"
+            onClick={toggleCollapsed}
+            aria-expanded={!isCollapsed}
+            className="flex items-center gap-2 rounded-md py-0.5 text-left transition-opacity hover:opacity-80"
+          >
+            <i className="i-mgc-social-x-cute-re size-4 text-text-secondary" />
+            <h3 className="text-sm font-semibold text-text">热门回复</h3>
+            {hasReplies && (
+              <span className="rounded-full bg-fill-secondary px-2 py-0.5 text-xs tabular-nums text-text-secondary">
+                {replies.length} 条
+              </span>
             )}
-          />
-          <span>{showRefreshAction ? "刷新回复" : "展开热门回复"}</span>
-        </Button>
+          </button>
+        ) : (
+          <div className="flex items-center gap-2">
+            <i className="i-mgc-social-x-cute-re size-4 text-text-secondary" />
+            <h3 className="text-sm font-semibold text-text">热门回复</h3>
+          </div>
+        )}
+
+        <div className="flex items-center gap-2">
+          {showRefreshAction && (
+            <Button
+              size="sm"
+              variant="outline"
+              aria-expanded={!isCollapsed}
+              onClick={toggleCollapsed}
+            >
+              <i
+                className={cn(
+                  "mr-1 size-3.5",
+                  isCollapsed ? "i-mingcute-down-line" : "i-mingcute-up-line",
+                )}
+              />
+              <span>{isCollapsed ? "展开" : "收起"}</span>
+            </Button>
+          )}
+          <Button
+            size="sm"
+            variant={showRefreshAction ? "outline" : "primary"}
+            isLoading={isLoading}
+            onClick={() => void handleFetchReplies(showRefreshAction)}
+          >
+            <i
+              className={cn(
+                "mr-1.5 size-3.5",
+                showRefreshAction ? "i-mgc-refresh-2-cute-re" : "i-mingcute-down-line",
+              )}
+            />
+            <span>{showRefreshAction ? "刷新回复" : "展开热门回复"}</span>
+          </Button>
+        </div>
       </div>
 
-      {errorMessage && (
+      {!isCollapsed && errorMessage && (
         <div
           role="alert"
           className="flex items-start justify-between gap-2 rounded-lg border border-red/30 bg-red/5 px-3 py-2 text-xs text-text-secondary"
@@ -356,17 +396,22 @@ export const XRepliesSection = ({ entryId, className, onLookupVocab }: XRepliesS
         </div>
       )}
 
-      {!hasReplies && hasFetchedRemote && !isLoading && !errorMessage && (
+      {!isCollapsed && !hasReplies && hasFetchedRemote && !isLoading && !errorMessage && (
         <p className="py-2 text-center text-xs text-text-tertiary">暂无热门回复</p>
       )}
 
-      {!hasReplies && !hasFetchedRemote && hasLoadedCache && !isLoading && !errorMessage && (
-        <p className="text-xs text-text-tertiary">
-          按需加载该推文下的热门回复，列表刷新不会自动拉取评论。
-        </p>
-      )}
+      {!isCollapsed &&
+        !hasReplies &&
+        !hasFetchedRemote &&
+        hasLoadedCache &&
+        !isLoading &&
+        !errorMessage && (
+          <p className="text-xs text-text-tertiary">
+            按需加载该推文下的热门回复，列表刷新不会自动拉取评论。
+          </p>
+        )}
 
-      {hasReplies && (
+      {!isCollapsed && hasReplies && (
         <div className="space-y-3">
           {replies.map((reply) => {
             const replyTranslation = translations[reply.id]

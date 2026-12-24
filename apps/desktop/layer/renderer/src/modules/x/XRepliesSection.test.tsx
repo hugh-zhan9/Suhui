@@ -190,6 +190,50 @@ describe("XRepliesSection", () => {
     )
   })
 
+  it("collapses and re-expands loaded replies without refetching, and expands on refresh or entry switch", async () => {
+    getCachedRepliesSpy.mockResolvedValueOnce([sampleReply]).mockResolvedValueOnce([sampleReply])
+
+    await act(async () => root.render(<XRepliesSection entryId="entry-x-1" />))
+
+    expect(container.querySelectorAll('[data-testid="x-reply-card"]')).toHaveLength(1)
+    expect(findButton("收起")).toBeDefined()
+
+    // Collapse hides reply cards while keeping the header and count visible
+    await act(async () => {
+      findButton("收起")!.click()
+    })
+    expect(container.querySelectorAll('[data-testid="x-reply-card"]')).toHaveLength(0)
+    expect(container.textContent).toContain("1 条")
+    expect(findButton("展开")).toBeDefined()
+
+    // Re-expand shows cached replies immediately without a network call
+    await act(async () => {
+      findButton("展开")!.click()
+    })
+    expect(container.querySelectorAll('[data-testid="x-reply-card"]')).toHaveLength(1)
+    expect(fetchEntryRepliesSpy).not.toHaveBeenCalled()
+
+    // Collapse again, then click 刷新回复 -> expands and forces refresh
+    await act(async () => {
+      findButton("收起")!.click()
+    })
+    expect(container.querySelectorAll('[data-testid="x-reply-card"]')).toHaveLength(0)
+
+    fetchEntryRepliesSpy.mockResolvedValueOnce([sampleReply])
+    await act(async () => {
+      findButton("刷新回复")!.click()
+    })
+    expect(fetchEntryRepliesSpy).toHaveBeenCalledWith("entry-x-1", { forceRefresh: true })
+    expect(container.querySelectorAll('[data-testid="x-reply-card"]')).toHaveLength(1)
+
+    // Collapse then switch entry -> resets collapsed state
+    await act(async () => {
+      findButton("收起")!.click()
+    })
+    await act(async () => root.render(<XRepliesSection entryId="entry-x-2" />))
+    expect(container.querySelectorAll('[data-testid="x-reply-card"]')).toHaveLength(1)
+  })
+
   it("shows copyable error toast on failure and ignores stale responses after switching entries", async () => {
     let resolveStale!: (items: XReplyItem[]) => void
     getCachedRepliesSpy.mockResolvedValueOnce([]).mockResolvedValueOnce([])

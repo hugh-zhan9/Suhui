@@ -397,6 +397,15 @@
         gap: 10px;
         margin-bottom: 0.9em;
       }
+      .suhui-x-replies-header.is-collapsed {
+        margin-bottom: 0;
+      }
+      .suhui-x-replies-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex: 0 0 auto;
+      }
       .suhui-x-replies-title {
         font-size: 0.92em;
         font-weight: 700;
@@ -844,6 +853,7 @@
       let highlights = []
       let vocabEchoTargets = []
       let xRepliesState = null
+      let xRepliesCollapsed = false
       let tracebackTimer = null
       let reportedScroll = false
 
@@ -1591,11 +1601,25 @@
         }
 
         const header = document.createElement("div")
-        header.className = "suhui-x-replies-header"
+        header.className = "suhui-x-replies-header" + (xRepliesCollapsed ? " is-collapsed" : "")
         const titleEl = document.createElement("div")
         titleEl.className = "suhui-x-replies-title"
         titleEl.textContent = replies.length ? "热门回复（" + replies.length + "）" : "热门回复"
         header.append(titleEl)
+
+        const actions = document.createElement("div")
+        actions.className = "suhui-x-replies-actions"
+
+        const toggleBtn = document.createElement("button")
+        toggleBtn.type = "button"
+        toggleBtn.className = "suhui-x-replies-btn-subtle"
+        toggleBtn.textContent = xRepliesCollapsed ? "展开" : "收起"
+        toggleBtn.setAttribute("aria-expanded", String(!xRepliesCollapsed))
+        toggleBtn.addEventListener("click", () => {
+          xRepliesCollapsed = !xRepliesCollapsed
+          setXReplies(xRepliesState)
+        })
+        actions.append(toggleBtn)
 
         const actionBtn = document.createElement("button")
         actionBtn.type = "button"
@@ -1603,13 +1627,19 @@
         actionBtn.textContent = state.loading ? "正在加载…" : "刷新"
         actionBtn.disabled = !!state.loading
         actionBtn.addEventListener("click", () => {
+          xRepliesCollapsed = false
           window.webkit.messageHandlers.suhuiReader.postMessage({
             type: "loadXReplies",
             force: true,
           })
         })
-        header.append(actionBtn)
+        actions.append(actionBtn)
+        header.append(actions)
         xReplies.append(header)
+
+        if (xRepliesCollapsed) {
+          return
+        }
 
         if (state.error) {
           const errBox = document.createElement("div")
@@ -1760,6 +1790,10 @@
 
       function scrollToXReplies() {
         if (!xReplies.hidden) {
+          if (xRepliesCollapsed && xRepliesState) {
+            xRepliesCollapsed = false
+            setXReplies(xRepliesState)
+          }
           xReplies.scrollIntoView({ behavior: "smooth", block: "start" })
         }
       }
@@ -2180,6 +2214,8 @@
           }
           return
         }
+
+        xRepliesCollapsed = false
 
         sourceHTML = documentData.html
         baseURL = documentData.baseURL
