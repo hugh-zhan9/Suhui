@@ -31,7 +31,7 @@ public actor SQLiteStore {
             CREATE TABLE IF NOT EXISTS entries (
                 id TEXT PRIMARY KEY, feed_id TEXT, title TEXT, url TEXT, description TEXT, author TEXT,
                 author_url TEXT, published_at INTEGER NOT NULL, inserted_at INTEGER NOT NULL,
-                read INTEGER NOT NULL, has_readability INTEGER NOT NULL, readability_updated_at INTEGER,
+                read INTEGER NOT NULL, read_updated_at INTEGER, has_readability INTEGER NOT NULL, readability_updated_at INTEGER,
                 media_json TEXT, content TEXT, readability_content TEXT, content_cached_at INTEGER
             );
             CREATE INDEX IF NOT EXISTS entries_recency ON entries (published_at DESC, inserted_at DESC, id DESC);
@@ -87,12 +87,17 @@ public actor SQLiteStore {
             );
             CREATE INDEX IF NOT EXISTS idx_x_entry_replies_entry_published ON x_entry_replies (entry_id, published_at);
             """)
+        let columns = try db.rows("PRAGMA table_info(entries)") { $0.text(1) }
+        if !columns.contains("read_updated_at") {
+            try db.execute("ALTER TABLE entries ADD COLUMN read_updated_at INTEGER")
+        }
         try db.registerSearchFunctions()
         self.db = db
     }
 
-    public func lastSyncTime() throws -> Int64? {
-        try db.rows("SELECT CAST(value AS INTEGER) FROM sync_meta WHERE key = 'last_sync_time'") {
+    public func lastSyncTime(nodeId: String? = nil) throws -> Int64? {
+        let key = nodeId.flatMap { $0.isEmpty ? nil : "last_sync_time:\($0)" } ?? "last_sync_time"
+        return try db.rows("SELECT CAST(value AS INTEGER) FROM sync_meta WHERE key = ?", [.text(key)]) {
             $0.integer(0)!
         }.first
     }
@@ -101,7 +106,7 @@ public actor SQLiteStore {
         try applySyncDelta(delta, checkpoint: delta.serverTime)
     }
 
-    func applySyncDelta(_ delta: RemoteSyncDelta, checkpoint: Int64) throws {
+    func applySyncDelta(_ delta: RemoteSyncDelta, checkpoint: Int64, nodeId: String? = nil) throws {
         try db.transaction {
             let allPending = try loadPendingOps()
             let pending = allPending.filter { !$0.hasConflict }
@@ -150,10 +155,13 @@ public actor SQLiteStore {
             for item in delta.readingQueue.filter({ !pendingQueueIDs.contains($0.entryId) }) + localQueue {
                 try upsertReadingQueueItem(item)
             }
+            var affectedFeedIDs = Set(try feedIDs(for: pendingReads))
             for entry in delta.entries {
-                try saveEntrySummary(entry, read: pendingReads[entry.id] ?? entry.read)
+                let pending = pendingReads[entry.id]
+                let read = try saveEntrySummary(entry, read: pending ?? entry.read, preserveReadState: pending != nil)
+                if read != entry.read, let feedId = entry.feedId { affectedFeedIDs.insert(feedId) }
             }
-            try recalculateUnreadCounts(feedIDs: feedIDs(for: pendingReads))
+            try recalculateUnreadCounts(feedIDs: affectedFeedIDs)
             let queuedAnnotations = Set(allPending.compactMap(\.annotationID))
             for note in delta.annotations.notes where !queuedAnnotations.contains(note.id) {
                 try db.run("""
@@ -210,6 +218,11 @@ public actor SQLiteStore {
             // Partial pages are safe to reapply if the next request fails.
             if !delta.hasMoreEntries {
                 try db.run("INSERT OR REPLACE INTO sync_meta VALUES ('last_sync_time', ?)", [.text(String(checkpoint))])
+                if let nodeId, !nodeId.isEmpty {
+                    try db.run("INSERT OR REPLACE INTO sync_meta VALUES (?, ?)", [
+                        .text("last_sync_time:\(nodeId)"), .text(String(checkpoint)),
+                    ])
+                }
             }
         }
     }
@@ -217,19 +230,33 @@ public actor SQLiteStore {
     public func applyReadStates(_ states: [String: RemoteReadState]) throws {
         try db.transaction {
             let pendingReads = try readOverrides(loadPendingOps().filter { !$0.hasConflict })
-            let affectedFeedIDs = try feedIDs(for: pendingReads)
+            var affectedFeedIDs = Set<String>()
             for (id, state) in states {
                 if state.deleted {
-                    try db.run("DELETE FROM entries WHERE id = ?", [.text(id)])
-                } else {
-                    try db.run("""
-                        UPDATE entries SET read = ?, readability_updated_at = ?,
-                            has_readability = has_readability OR ? IS NOT NULL WHERE id = ?
-                        """, [
-                            .bool(pendingReads[id] ?? state.read), .integer(state.readabilityUpdatedAt),
-                            .integer(state.readabilityUpdatedAt), .text(id),
-                        ])
+                    let deleted = try db.rows("DELETE FROM entries WHERE id = ? RETURNING feed_id", [.text(id)]) {
+                        $0.text(0)
+                    }
+                    affectedFeedIDs.formUnion(deleted.compactMap { $0 })
+                    continue
                 }
+                // A feed may only be partially cached. Metadata alone must not replace its server count.
+                let local = try db.rows("""
+                    UPDATE entries SET readability_updated_at = ?1, has_readability = has_readability OR ?1 IS NOT NULL
+                    WHERE id = ?2 AND (read <> ?3 OR read_updated_at IS NOT ?4 OR readability_updated_at IS NOT ?1)
+                    RETURNING feed_id, read, read_updated_at
+                    """, [
+                        .integer(state.readabilityUpdatedAt), .text(id), .bool(state.read), .integer(state.readUpdatedAt),
+                    ]) { (feedId: $0.text(0), read: $0.bool(1), timestamp: $0.integer(2)) }.first
+                guard let local else { continue }
+                if local.read != state.read, let feedId = local.feedId { affectedFeedIDs.insert(feedId) }
+                guard pendingReads[id] == nil,
+                      local.read != state.read || local.timestamp != state.readUpdatedAt else { continue }
+                if let timestamp = local.timestamp {
+                    guard let incoming = state.readUpdatedAt, incoming >= timestamp else { continue }
+                }
+                try db.run("UPDATE entries SET read = ?, read_updated_at = ? WHERE id = ?", [
+                    .bool(state.read), .integer(state.readUpdatedAt), .text(id),
+                ])
             }
             try recalculateUnreadCounts(feedIDs: affectedFeedIDs)
         }
@@ -282,29 +309,32 @@ public actor SQLiteStore {
     public func saveEntrySummaries(_ entries: [EntrySummary]) throws {
         try db.transaction {
             for entry in entries {
-                try saveEntrySummary(entry, read: entry.read, preserveReadState: true)
+                _ = try saveEntrySummary(entry, read: entry.read, preserveReadState: true)
             }
         }
     }
 
-    private func saveEntrySummary(_ entry: EntrySummary, read: Bool, preserveReadState: Bool = false) throws {
-        try db.run("""
+    private func saveEntrySummary(_ entry: EntrySummary, read: Bool, preserveReadState: Bool) throws -> Bool {
+        let acceptRead = "NOT :preserve AND (entries.read_updated_at IS NULL OR excluded.read_updated_at >= entries.read_updated_at)"
+        return try db.rows("""
             INSERT INTO entries (
                 id, feed_id, title, url, description, author, published_at, inserted_at,
-                read, has_readability, readability_updated_at, media_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                read, read_updated_at, has_readability, readability_updated_at, media_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET feed_id = excluded.feed_id, title = excluded.title, url = excluded.url,
                 description = excluded.description, author = excluded.author, published_at = excluded.published_at,
                 inserted_at = excluded.inserted_at,
-                read = CASE WHEN ? THEN entries.read ELSE excluded.read END,
+                read = CASE WHEN \(acceptRead) THEN excluded.read ELSE entries.read END,
+                read_updated_at = CASE WHEN \(acceptRead) THEN excluded.read_updated_at ELSE entries.read_updated_at END,
                 has_readability = excluded.has_readability OR NULLIF(entries.readability_content, '') IS NOT NULL,
                 readability_updated_at = excluded.readability_updated_at, media_json = excluded.media_json
+            RETURNING read
             """, [
                 .text(entry.id), .text(entry.feedId), .text(entry.title), .text(entry.url), .text(entry.description),
                 .text(entry.author), .integer(entry.publishedAt), .integer(entry.insertedAt),
-                .bool(read),
+                .bool(read), .integer(entry.readUpdatedAt),
                 .bool(entry.hasReadability), .integer(entry.readabilityUpdatedAt), .text(try entry.media.map(json)), .bool(preserveReadState),
-            ])
+            ]) { $0.bool(0) }[0]
     }
 
     public func saveEntryDetail(_ detail: EntryDetail, preserveReadState: Bool = false) throws {
@@ -316,7 +346,8 @@ public actor SQLiteStore {
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET feed_id = excluded.feed_id, title = excluded.title, url = excluded.url,
                 description = excluded.description, author = excluded.author, author_url = excluded.author_url,
-                published_at = excluded.published_at, inserted_at = excluded.inserted_at, read = CASE WHEN ? THEN entries.read ELSE excluded.read END,
+                published_at = excluded.published_at, inserted_at = excluded.inserted_at,
+                read = CASE WHEN ? OR entries.read_updated_at IS NOT NULL THEN entries.read ELSE excluded.read END,
                 \(Self.contentUpdate)
             """, [
                 .text(detail.id), .text(detail.feedId), .text(detail.title), .text(detail.url), .text(detail.description),
@@ -505,7 +536,7 @@ public actor SQLiteStore {
         return try db.rows("""
             SELECT e.id, e.feed_id, e.title, e.url, e.description, e.author, e.published_at, e.inserted_at,
                 e.read, e.has_readability, e.readability_updated_at, e.media_json, c.entry_id IS NOT NULL,
-                e.content_cached_at IS NOT NULL
+                e.content_cached_at IS NOT NULL, e.read_updated_at
             FROM entries e LEFT JOIN collections c ON c.entry_id = e.id
             WHERE \(filters.joined(separator: " AND "))
             ORDER BY \(sorting) LIMIT ? OFFSET ?
@@ -513,7 +544,7 @@ public actor SQLiteStore {
                 EntrySummary(
                     id: $0.text(0)!, feedId: $0.text(1), title: $0.text(2), url: $0.text(3), description: $0.text(4),
                     author: $0.text(5), publishedAt: $0.integer(6)!, insertedAt: $0.integer(7)!, read: $0.bool(8),
-                    hasReadability: $0.bool(9), readabilityUpdatedAt: $0.integer(10),
+                    readUpdatedAt: $0.integer(14), hasReadability: $0.bool(9), readabilityUpdatedAt: $0.integer(10),
                     media: try $0.text(11).map { try decode([EntryMedia].self, $0) }, starred: $0.bool(12),
                     hasCachedContent: $0.bool(13)
                 )
@@ -606,12 +637,15 @@ public actor SQLiteStore {
     public func markEntriesRead(entryIds: [String], read: Bool, enqueue: Bool = true) throws {
         if entryIds.isEmpty { return }
         try db.transaction {
+            let now = Self.now
             for id in entryIds {
                 try db.run("""
                     UPDATE unread SET count = max(0, count + ?)
                     WHERE id = (SELECT feed_id FROM entries WHERE id = ? AND read <> ?)
                     """, [.integer(read ? -1 : 1), .text(id), .bool(read)])
-                try db.run("UPDATE entries SET read = ? WHERE id = ?", [.bool(read), .text(id)])
+                try db.run("UPDATE entries SET read = ?, read_updated_at = ? WHERE id = ?", [
+                    .bool(read), .integer(now), .text(id),
+                ])
             }
             if enqueue { try enqueuePendingOp(.init(action: .markRead(entryIds: entryIds, read: read))) }
         }
@@ -1862,12 +1896,13 @@ public actor SQLiteStore {
             """, [.text(try json(Array(pendingReads.keys)))]) { $0.text(0)! }
     }
 
-    private func recalculateUnreadCounts(feedIDs: [String]) throws {
+    private func recalculateUnreadCounts(feedIDs: Set<String>) throws {
         for id in feedIDs {
             try db.run("""
-                INSERT INTO unread (id, count) VALUES (?, (SELECT count(*) FROM entries WHERE feed_id = ? AND read = 0))
+                INSERT INTO unread (id, count)
+                SELECT id, (SELECT count(*) FROM entries WHERE feed_id = ?1 AND read = 0) FROM feeds WHERE id = ?1
                 ON CONFLICT(id) DO UPDATE SET count = excluded.count
-                """, [.text(id), .text(id)])
+                """, [.text(id)])
         }
     }
 

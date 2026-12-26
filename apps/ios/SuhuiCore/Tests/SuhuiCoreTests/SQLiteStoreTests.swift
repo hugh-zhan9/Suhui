@@ -1,8 +1,92 @@
 import Foundation
+import SQLite3
 import XCTest
 @testable import SuhuiCore
 
 final class SQLiteStoreTests: XCTestCase {
+    func testMigratesExistingEntriesAndAcceptsLegacyReadsUntilTimestamped() async throws {
+        let temp = try TempDirectory()
+        let url = temp.url.appending(path: "legacy.sqlite")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(db, """
+            CREATE TABLE entries (
+                id TEXT PRIMARY KEY, feed_id TEXT, title TEXT, url TEXT, description TEXT, author TEXT,
+                author_url TEXT, published_at INTEGER NOT NULL, inserted_at INTEGER NOT NULL,
+                read INTEGER NOT NULL, has_readability INTEGER NOT NULL, readability_updated_at INTEGER,
+                media_json TEXT, content TEXT, readability_content TEXT, content_cached_at INTEGER
+            );
+            INSERT INTO entries (id, feed_id, published_at, inserted_at, read, has_readability, content)
+            VALUES ('e', 'f', 1, 2, 0, 0, 'cached');
+            """, nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_close(db), SQLITE_OK)
+
+        let store = try SQLiteStore(url: url)
+        let legacy = try await store.loadEntries(feedId: "f")
+        XCTAssertEqual(legacy.map(\.read), [false])
+        XCTAssertNil(legacy.first?.readUpdatedAt)
+        try await store.applyReadStates(["e": .init(read: true, deleted: false)])
+        let marked = try await store.loadEntryDetail(id: "e")
+        XCTAssertEqual(marked?.read, true)
+        try await store.applySyncDelta(makeDelta(entries: [summary("e")]))
+        let reset = try await store.loadEntryDetail(id: "e")
+        XCTAssertEqual(reset?.read, false)
+        try await store.applyReadStates(["e": .init(read: true, deleted: false, readUpdatedAt: 20)])
+        let reopened = try SQLiteStore(url: url)
+        let entries = try await reopened.loadEntries()
+        let detail = try await reopened.loadEntryDetail(id: "e")
+        XCTAssertEqual(entries.first?.readUpdatedAt, 20)
+        XCTAssertEqual(detail?.content, "cached")
+        XCTAssertEqual(detail?.read, true)
+    }
+
+    func testMetadataOnlyReconciliationKeepsServerCountForPartiallyCachedFeed() async throws {
+        let temp = try TempDirectory()
+        let store = try SQLiteStore(url: temp.url.appending(path: "partial.sqlite"))
+        try await store.applySyncDelta(makeDelta(entries: [summary("e")], unreadCount: 100))
+        try await store.applyReadStates(["e": .init(read: false, deleted: false, readabilityUpdatedAt: 15, readUpdatedAt: 12)])
+        let entry = try await store.loadEntries().first
+        let counts = try await store.loadUnreadCounts()
+        XCTAssertEqual(entry?.readUpdatedAt, 12)
+        XCTAssertEqual(entry?.readabilityUpdatedAt, 15)
+        XCTAssertEqual(counts.first?.count, 100)
+    }
+
+    func testLaggingReplicaCannotRollBackReadOrUnread() async throws {
+        let temp = try TempDirectory()
+        let store = try SQLiteStore(url: temp.url.appending(path: "replica.sqlite"))
+        func apply(_ node: String, _ read: Bool, _ timestamp: Int64?, at time: Int64) async throws {
+            let entry = EntrySummary(id: "e", feedId: "f", publishedAt: 1, insertedAt: 2,
+                                     read: read, readUpdatedAt: timestamp)
+            let delta = makeDelta(time: time, entries: [entry], unreadCount: read ? 0 : 1)
+            try await store.applySyncDelta(delta, checkpoint: time, nodeId: node)
+        }
+        func check(_ read: Bool, _ timestamp: Int64, line: UInt = #line) async throws {
+            let entries = try await store.loadEntries()
+            let unread = try await store.loadUnreadCounts()
+            XCTAssertEqual(entries.first?.read, read, line: line)
+            XCTAssertEqual(entries.first?.readUpdatedAt, timestamp, line: line)
+            XCTAssertEqual(unread.first?.count, read ? 0 : 1, line: line)
+        }
+        try await apply("hub-a", true, 20, at: 21)
+        for stale in [Int64(10), nil] {
+            try await apply("replica-b", false, stale, at: 22)
+            try await check(true, 20)
+            try await store.applyReadStates(["e": .init(read: false, deleted: false, readUpdatedAt: stale)])
+            try await check(true, 20)
+        }
+        try await apply("replica-b", false, 30, at: 31)
+        try await check(false, 30)
+        try await store.applyReadStates(["e": .init(read: true, deleted: false, readUpdatedAt: 20)])
+        try await check(false, 30)
+        try await store.applyReadStates(["e": .init(read: true, deleted: false, readUpdatedAt: 40)])
+        try await check(true, 40)
+        try await apply("replica-b", false, 40, at: 41)
+        try await check(false, 40)
+        try await store.applyReadStates(["e": .init(read: true, deleted: false, readUpdatedAt: 40)])
+        try await check(true, 40)
+    }
+
     func testColdAndIncrementalSyncPreserveContentAndApplyTombstones() async throws {
         let temp = try TempDirectory()
         let url = temp.url.appending(path: "core.sqlite")
@@ -105,12 +189,17 @@ final class SQLiteStoreTests: XCTestCase {
         let unread = try await store.loadUnreadCounts()
         let pending = try await store.loadPendingOps()
         XCTAssertTrue(try XCTUnwrap(entries.first).read)
+        let localTimestamp = try XCTUnwrap(entries.first?.readUpdatedAt)
+        XCTAssertGreaterThan(localTimestamp, 0)
         XCTAssertTrue(try XCTUnwrap(entries.first).starred)
         XCTAssertEqual(unread.first?.count, 1)
         XCTAssertEqual(pending.map(\.kind), ["markRead", "star"])
-        try await store.applySyncDelta(makeDelta(time: 11, entries: [summary("e")]))
-        try await store.applyReadStates(["e": .init(read: false, deleted: false)])
+        let newer = EntrySummary(id: "e", feedId: "f", publishedAt: 1, insertedAt: 2,
+                                 read: false, readUpdatedAt: localTimestamp + 1)
+        try await store.applySyncDelta(makeDelta(time: localTimestamp + 2, entries: [newer]))
+        try await store.applyReadStates(["e": .init(read: false, deleted: false, readUpdatedAt: localTimestamp + 1)])
         let merged = try await store.loadEntries(view: 0)
+        XCTAssertEqual(merged.first?.readUpdatedAt, localTimestamp)
         XCTAssertTrue(try XCTUnwrap(merged.first).read)
         XCTAssertTrue(try XCTUnwrap(merged.first).starred)
         try await store.recordPendingOpFailure(id: pending[0].id, error: "offline")
@@ -124,7 +213,7 @@ final class SQLiteStoreTests: XCTestCase {
         try await store.saveTranslation(.init(entryId: "e", language: .frFR, content: "traduit", complete: true))
         try await store.applyReadStates(["e": .init(read: false, deleted: false, readabilityUpdatedAt: 50)])
         let detail = try await store.loadEntryDetail(id: "e")
-        XCTAssertEqual(detail?.read, false)
+        XCTAssertEqual(detail?.read, true)
         XCTAssertEqual(detail?.readabilityUpdatedAt, 50)
         try await store.applyReadStates(["e": .init(read: false, deleted: true)])
         let deleted = try await store.loadEntryDetail(id: "e")
@@ -461,13 +550,13 @@ func summary(_ id: String, title: String? = nil, published: Int64 = 1, read: Boo
 
 func makeDelta(
     time: Int64 = 10, entries: [EntrySummary] = [], collections: [CollectionItem] = [],
-    queue: [ReadingQueueItem] = [], next: String? = nil,
+    queue: [ReadingQueueItem] = [], next: String? = nil, unreadCount: Int = 2,
     annotations: EntryAnnotations = .init(notes: [], highlights: [])
 ) -> RemoteSyncDelta {
     .init(
         serverTime: time, subscriptions: [.init(id: "s", feedId: "f", userId: "u", view: 0, type: "feed")],
         feeds: [.init(id: "f", title: "Feed", url: "https://feed.invalid")],
-        unread: [.init(id: "f", count: 2)], collections: collections, readingQueue: queue,
+        unread: [.init(id: "f", count: unreadCount)], collections: collections, readingQueue: queue,
         entries: entries, hasMoreEntries: next != nil, nextEntryCursor: next, annotations: annotations
     )
 }

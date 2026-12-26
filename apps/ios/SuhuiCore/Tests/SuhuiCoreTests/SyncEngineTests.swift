@@ -3,6 +3,83 @@ import XCTest
 @testable import SuhuiCore
 
 final class SyncEngineTests: XCTestCase {
+    func testSwitchingLANsColdStartsEachNodeThenResumesItsOwnCursor() async throws {
+        let temp = try TempDirectory()
+        let store = try SQLiteStore(url: temp.url.appending(path: "switch.sqlite"))
+        let images = try ImageDiskCache(directory: temp.url.appending(path: "images"))
+        let requests = Locked([String]())
+        func engine(_ node: String, time: Int64) -> SyncEngine {
+            let http = mockHTTP { request in
+                switch request.url?.path {
+                case "/api/sync/delta":
+                    let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!.queryItems!
+                    let since = try XCTUnwrap(query.first { $0.name == "since" }?.value)
+                    XCTAssertEqual(query.first { $0.name == "entryLimit" }?.value, "500")
+                    requests.withValue { $0.append("\(node):\(since)") }
+                    let entries = since == "0" ? [summary(node + "-entry")] : []
+                    return (200, try envelope(makeDelta(time: time, entries: entries, unreadCount: 1)))
+                case "/api/sync/read-states":
+                    return (200, #"{"data":{"states":{}}}"#)
+                default: throw UnexpectedRequest(request)
+                }
+            }
+            return SyncEngine(api: http.client(token: "shared"), store: store, imageCache: images)
+        }
+        let a = engine("hub-a", time: 100)
+        let b = engine("replica-b", time: 120)
+        try await a.syncNow(nodeId: "hub-a")
+        let unseen = try await store.lastSyncTime(nodeId: "replica-b")
+        XCTAssertNil(unseen)
+        try await b.syncNow(nodeId: "replica-b")
+        let snapshot = try await store.loadSnapshot()
+        let entries = try await store.loadEntries()
+        XCTAssertEqual(snapshot.lastSyncTime, 120)
+        XCTAssertEqual(Set(entries.map(\.id)), ["hub-a-entry", "replica-b-entry"])
+        try await b.syncNow(nodeId: "replica-b")
+        try await a.syncNow(nodeId: "hub-a")
+        let global = try await store.lastSyncTime(nodeId: "")
+        let replica = try await store.lastSyncTime(nodeId: "replica-b")
+        XCTAssertEqual(global, 100)
+        XCTAssertEqual(replica, 120)
+        XCTAssertEqual(requests.withValue { $0 }, ["hub-a:0", "replica-b:0", "replica-b:120", "hub-a:100"])
+    }
+
+    func testReplicaCatchingUpKeepsOutboxRetryable() async throws {
+        let temp = try TempDirectory()
+        let store = try SQLiteStore(url: temp.url.appending(path: "retry.sqlite"))
+        let images = try ImageDiskCache(directory: temp.url.appending(path: "images"))
+        try await store.applySyncDelta(makeDelta(entries: [summary("e", read: true)], unreadCount: 0))
+        try await store.markEntriesRead(entryIds: ["e"], read: false)
+        let attempts = Locked(0)
+        let http = mockHTTP { request in
+            XCTAssertEqual(request.url?.path, "/api/entries/read")
+            let body = try requestBody(request)
+            XCTAssertEqual(body["entryIds"] as? [String], ["e"])
+            XCTAssertEqual(body["read"] as? Bool, false)
+            let attempt = attempts.withValue { $0 += 1; return $0 }
+            if attempt == 1 { return (503, #"{"error":{"code":"REPLICA_CATCHING_UP"}}"#) }
+            return (200, #"{"ok":true}"#)
+        }
+        let engine = SyncEngine(api: http.client(), store: store, imageCache: images)
+        do {
+            try await engine.flushPendingOps()
+            XCTFail("Expected replica lag")
+        } catch {
+            XCTAssertEqual(error as? SuhuiAPIError, .httpError(statusCode: 503, code: "REPLICA_CATCHING_UP", message: nil))
+        }
+        let pending = try await store.loadPendingOps()
+        XCTAssertEqual(pending.map(\.retryCount), [1])
+        XCTAssertEqual(pending.first?.hasConflict, false)
+        try await engine.flushPendingOps()
+        let remaining = try await store.loadPendingOps()
+        XCTAssertTrue(remaining.isEmpty)
+        XCTAssertEqual(attempts.withValue { $0 }, 2)
+        try await store.applyReadStates(["e": .init(read: true, deleted: false)])
+        let entries = try await store.loadEntries()
+        XCTAssertEqual(entries.first?.read, false)
+        XCTAssertNotNil(entries.first?.readUpdatedAt)
+    }
+
     func testPrefetchBatchesAllQueuedAndStarredEvenWithNoUnreadAllowance() async throws {
         let temp = try TempDirectory()
         let store = try SQLiteStore(url: temp.url.appending(path: "sync.sqlite"))
@@ -124,7 +201,7 @@ final class SyncEngineTests: XCTestCase {
         XCTAssertEqual(remaining.map(\.id), ["first"])
         XCTAssertEqual(remaining.first?.retryCount, 2)
         XCTAssertTrue(remaining.first?.lastError?.contains("Note was changed by another edit") == true)
-        XCTAssertEqual(ready?.read, false)
+        XCTAssertEqual(ready?.read, true)
         XCTAssertEqual(ready?.readabilityUpdatedAt, 18)
         XCTAssertNil(deleted)
         XCTAssertEqual(checkpoint, 20)

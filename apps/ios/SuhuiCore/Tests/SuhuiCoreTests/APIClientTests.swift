@@ -3,6 +3,30 @@ import XCTest
 @testable import SuhuiCore
 
 final class APIClientTests: XCTestCase {
+    func testNodeAndReadTimestampsDecodeWithLegacyPayloads() throws {
+        let decoder = JSONDecoder()
+        let caps = try decoder.decode(ServerCapabilities.self, from: Data("""
+            {"auth":"bearer","passwordLogin":false,"search":true,"translation":true,
+             "annotationsLibrary":true,"offlineSync":true,"feedHistory":true,"desktopHosted":false,
+             "pdfExport":false,"serverId":"cluster","nodeId":"replica-b","replicaLagMs":1250}
+            """.utf8))
+        XCTAssertEqual(caps.nodeId, "replica-b")
+        XCTAssertEqual(caps.replicaLagMs, 1250)
+
+        for timestamp in [nil, Int64(1_790_000_000_000)] {
+            let field = timestamp.map { ",\"readUpdatedAt\":\($0)" } ?? ""
+            let state = try decoder.decode(RemoteReadState.self, from: Data("""
+                {"read":true,"deleted":false,"readabilityUpdatedAt":42\(field)}
+                """.utf8))
+            let entry = try decoder.decode(EntrySummary.self, from: Data("""
+                {"id":"e","publishedAt":1,"insertedAt":2,"read":true\(field)}
+                """.utf8))
+            XCTAssertEqual(state.readUpdatedAt, timestamp)
+            XCTAssertEqual(state.readabilityUpdatedAt, 42)
+            XCTAssertEqual(entry.readUpdatedAt, timestamp)
+        }
+    }
+
     func testLegacyServerCredentialsDecode() throws {
         let json = #"{"baseURL":"HTTP://Reader.LOCAL/","token":"token","sessionId":"session"}"#
         let credentials = try JSONDecoder().decode(ServerCredentials.self, from: Data(json.utf8))
@@ -264,6 +288,8 @@ final class APIClientTests: XCTestCase {
         XCTAssertEqual(bootstrap.subscriptions.first?.createdAt, "2026-01-01")
         XCTAssertEqual(bootstrap.unread.first?.count, 2)
         XCTAssertEqual(bootstrap.capabilities.auth, "bearer")
+        XCTAssertNil(bootstrap.capabilities.nodeId)
+        XCTAssertNil(bootstrap.capabilities.replicaLagMs)
         XCTAssertTrue(revoked)
     }
 

@@ -210,6 +210,8 @@ public struct ServerCapabilities: Codable, Sendable, Equatable {
     public let pdfExport: Bool
     public let serverId: String?
     public let endpoints: [String]?
+    public let nodeId: String?
+    public let replicaLagMs: Int64?
 
     public init(
         auth: String,
@@ -222,7 +224,9 @@ public struct ServerCapabilities: Codable, Sendable, Equatable {
         desktopHosted: Bool,
         pdfExport: Bool,
         serverId: String? = nil,
-        endpoints: [String]? = nil
+        endpoints: [String]? = nil,
+        nodeId: String? = nil,
+        replicaLagMs: Int64? = nil
     ) {
         self.auth = auth
         self.passwordLogin = passwordLogin
@@ -235,5 +239,7 @@ public struct ServerCapabilities: Codable, Sendable, Equatable {
         self.pdfExport = pdfExport
         self.serverId = serverId
         self.endpoints = endpoints
+        self.nodeId = nodeId
+        self.replicaLagMs = replicaLagMs
     }
 }

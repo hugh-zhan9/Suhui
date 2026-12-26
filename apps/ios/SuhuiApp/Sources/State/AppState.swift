@@ -321,7 +321,7 @@ final class AppState {
         }
     }
 
-    private func applyEndpointSwitch(to newURL: URL, capabilities caps: ServerCapabilities?) throws {
+    private func applyEndpointSwitch(to newURL: URL, capabilities caps: ServerCapabilities) throws {
         guard let creds = credentials, !isChangingConnection else { throw AppError.disconnected }
         let updated = creds.switchingBaseURL(to: newURL, capabilities: caps)
         try keychain.save(updated)
@@ -331,14 +331,14 @@ final class AppState {
             defaults.set(sid, forKey: "server.lastID")
             lastServerId = sid
         }
-        if let caps {
-            capabilities = caps
-            lastCapabilitiesAt = Date()
-            if isOnline && !authenticationExpired { isConnected = true }
-        }
-        if updated.baseURL != creds.baseURL {
+        let switched = updated.baseURL != creds.baseURL || caps.nodeId != capabilities?.nodeId
+        capabilities = caps
+        lastCapabilitiesAt = Date()
+        if isOnline && !authenticationExpired { isConnected = true }
+        if switched {
             prefetchTask?.cancel()
             configure(updated)
+            needsSync = true
             errorBanner = nil
             stopSSE()
             startSSE()
@@ -642,9 +642,10 @@ final class AppState {
                         if capabilities == nil || Date().timeIntervalSince(lastCapabilitiesAt ?? .distantPast) > 60 {
                             let caps = try await requireClient().capabilities()
                             guard session == sessionID else { return false }
+                            guard engine === syncEngine else { continue }
                             try adoptCapabilities(caps)
                         }
-                        didRequest = try await engine.syncNow()
+                        didRequest = try await engine.syncNow(nodeId: capabilities?.nodeId)
                         let write = feedReadabilityWrite
                         await write?.value
                         let localReadability = preferences.feedReadability
@@ -666,6 +667,7 @@ final class AppState {
                     }
                 } catch {
                     guard session == sessionID, !Task.isCancelled else { return false }
+                    guard engine === syncEngine else { continue }
                     if case SuhuiAPIError.networkError = error,
                        !hasAttemptedFailover, isOnline, !authenticationExpired, credentials != nil {
                         hasAttemptedFailover = true
@@ -1163,7 +1165,9 @@ final class AppState {
                           self.sseTask != nil else { return }
                     self.sseConnected = false
                     if self.isActive && self.isOnline && !self.authenticationExpired {
-                        _ = await self.probeAndSwitchEndpointIfNeeded(force: false)
+                        if await self.probeAndSwitchEndpointIfNeeded(force: false), self.needsSync {
+                            _ = self.runSync()
+                        }
                     }
                 }
             }
@@ -1196,7 +1200,9 @@ final class AppState {
             heartbeatTask = Task {
                 do { try await Task.sleep(for: .seconds(35)) } catch { return }
                 sseConnected = false
-                _ = await probeAndSwitchEndpointIfNeeded(force: false)
+                if await probeAndSwitchEndpointIfNeeded(force: false), needsSync {
+                    _ = runSync()
+                }
             }
             if event == .ready { scheduleEventSync() }
         case let .entriesUpdated(data):

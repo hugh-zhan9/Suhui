@@ -165,6 +165,7 @@ public struct EntrySummary: Codable, Sendable, Equatable {
     public let publishedAt: Int64
     public let insertedAt: Int64
     public let read: Bool
+    public let readUpdatedAt: Int64?
     public let hasReadability: Bool
     public let readabilityUpdatedAt: Int64?
     public let media: [EntryMedia]?
@@ -181,6 +182,7 @@ public struct EntrySummary: Codable, Sendable, Equatable {
         publishedAt: Int64,
         insertedAt: Int64,
         read: Bool,
+        readUpdatedAt: Int64? = nil,
         hasReadability: Bool = false,
         readabilityUpdatedAt: Int64? = nil,
         media: [EntryMedia]? = nil,
@@ -196,6 +198,7 @@ public struct EntrySummary: Codable, Sendable, Equatable {
         self.publishedAt = publishedAt
         self.insertedAt = insertedAt
         self.read = read
+        self.readUpdatedAt = readUpdatedAt
         self.hasReadability = hasReadability
         self.readabilityUpdatedAt = readabilityUpdatedAt
         self.media = media
@@ -214,6 +217,7 @@ public struct EntrySummary: Codable, Sendable, Equatable {
         publishedAt = try values.decode(Int64.self, forKey: .publishedAt)
         insertedAt = try values.decode(Int64.self, forKey: .insertedAt)
         read = try values.decode(Bool.self, forKey: .read)
+        readUpdatedAt = try values.decodeIfPresent(Int64.self, forKey: .readUpdatedAt)
         hasReadability = try values.decodeIfPresent(Bool.self, forKey: .hasReadability) ?? false
         readabilityUpdatedAt = try values.decodeIfPresent(Int64.self, forKey: .readabilityUpdatedAt)
         media = try values.decodeIfPresent([EntryMedia].self, forKey: .media)

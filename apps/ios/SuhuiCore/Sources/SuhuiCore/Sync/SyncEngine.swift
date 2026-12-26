@@ -54,20 +54,20 @@ public actor SyncEngine {
     }
 
     @discardableResult
-    public func syncNow(translationLanguage _: TranslationLanguage? = nil) async throws -> Bool {
+    public func syncNow(translationLanguage _: TranslationLanguage? = nil, nodeId: String? = nil) async throws -> Bool {
         guard !running else { throw SyncError.operationInProgress }
         running = true
         defer { running = false }
 
         _ = try await replayPendingOps()
-        let since = try await store.lastSyncTime() ?? 0
+        let since = try await store.lastSyncTime(nodeId: nodeId) ?? 0
         var cursor: String?
         var checkpoint = since
         for _ in 0..<1_000 {
             let delta = try await api.syncDelta(since: since, entryLimit: 500, entryCursor: cursor)
             try Task.checkCancellation()
             if cursor == nil { checkpoint = delta.serverTime }
-            try await store.applySyncDelta(delta, checkpoint: checkpoint)
+            try await store.applySyncDelta(delta, checkpoint: checkpoint, nodeId: nodeId)
             if !delta.hasMoreEntries {
                 try await reconcileReadStates(entryIds: store.entryIDsForReconciliation())
                 return true

@@ -566,11 +566,13 @@ public struct RemoteReadState: Codable, Sendable, Equatable {
     public let read: Bool
     public let deleted: Bool
     public let readabilityUpdatedAt: Int64?
+    public let readUpdatedAt: Int64?
 
-    public init(read: Bool, deleted: Bool, readabilityUpdatedAt: Int64? = nil) {
+    public init(read: Bool, deleted: Bool, readabilityUpdatedAt: Int64? = nil, readUpdatedAt: Int64? = nil) {
         self.read = read
         self.deleted = deleted
         self.readabilityUpdatedAt = readabilityUpdatedAt
+        self.readUpdatedAt = readUpdatedAt
     }
 }
 
