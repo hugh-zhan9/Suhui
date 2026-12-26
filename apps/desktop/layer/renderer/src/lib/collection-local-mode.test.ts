@@ -57,8 +57,10 @@ const makeEntry = (id: string) => ({
 })
 
 describe("collection local mode", () => {
+  const invoke = vi.fn()
   beforeEach(() => {
-    ;(globalThis as any).window = { electron: { ipcRenderer: {} } }
+    invoke.mockReset().mockResolvedValue(undefined)
+    ;(globalThis as any).window = { electron: { ipcRenderer: { invoke } } }
     useCollectionStore.setState({ collections: {} })
     entryActions.upsertManyInSession([makeEntry("entry-1")] as any)
 
@@ -79,6 +81,11 @@ describe("collection local mode", () => {
     ).resolves.toBeUndefined()
 
     expect(useCollectionStore.getState().collections["entry-1"]).toBeTruthy()
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("db.updateEntryStar", {
+      entryId: "entry-1",
+      view: FeedViewType.Articles,
+      starred: true,
+    })
     expect(remoteCollectionPostMock).not.toHaveBeenCalled()
   })
 
@@ -91,6 +98,11 @@ describe("collection local mode", () => {
     await expect(collectionSyncService.unstarEntry({ entryId: "entry-1" })).resolves.toBeUndefined()
 
     expect(useCollectionStore.getState().collections["entry-1"]).toBeFalsy()
+    expect(invoke).toHaveBeenLastCalledWith("db.updateEntryStar", {
+      entryId: "entry-1",
+      view: FeedViewType.Articles,
+      starred: false,
+    })
     expect(remoteCollectionDeleteMock).not.toHaveBeenCalled()
   })
 })

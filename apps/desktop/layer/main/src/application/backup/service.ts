@@ -3,8 +3,14 @@ import { copyFile, mkdir, mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 
-import { store } from "~/lib/store"
+import { getMainDialect, runInMainTransaction } from "@suhui/database/db.main"
+import { syncPeerStateTable } from "@suhui/database/schemas/index"
 
+import { store } from "~/lib/store"
+import type { RuntimeStoreData } from "~/runtime/types"
+
+import { settingsApplicationService } from "../settings/service"
+import { syncJournal } from "../sync/sync-journal"
 import { openUtf8LineSource, readUtf8Lines, writeFileAtomically } from "./file"
 import type { BackupRecord, BackupValidation } from "./format"
 import { readBackupRecords, validateBackupBundle, writeBackupBundle } from "./format"
@@ -17,12 +23,35 @@ type ReplaceConfirmation = {
   expiresAt: number
 }
 
-type BackupSettings = {
-  appearance?: "light" | "dark" | "system" | null
-  cacheSizeLimit?: number | null
-  minimizeToTray?: boolean | null
-  rsshubCustomUrl?: string | null
-  rendererSettings?: Record<string, string>
+const backupSettingKeys = [
+  "appearance",
+  "cacheSizeLimit",
+  "minimizeToTray",
+  "rsshubCustomUrl",
+  "feedReadability",
+  "translationGlossary",
+  "syncBaseline",
+  "rendererSettings",
+] as const
+
+type BackupSettings = Pick<RuntimeStoreData, (typeof backupSettingKeys)[number]>
+
+const portableSettings = (values: BackupSettings): BackupSettings => {
+  const settings: BackupSettings = Object.fromEntries(
+    backupSettingKeys.filter((key) => values[key] !== undefined).map((key) => [key, values[key]]),
+  )
+  if (settings.rendererSettings) {
+    settings.rendererSettings = Object.fromEntries(
+      Object.entries(settings.rendererSettings).filter(
+        ([key]) => key === "follow:general" || key === "follow:ui",
+      ),
+    )
+  }
+  if (settings.syncBaseline) {
+    const { clusterServerId, hubEpoch, baselineSeq } = settings.syncBaseline
+    settings.syncBaseline = { clusterServerId, hubEpoch, baselineSeq }
+  }
+  return settings
 }
 
 type BackupServiceOptions = {
@@ -36,28 +65,11 @@ type BackupServiceOptions = {
 }
 
 const defaultSettings = {
-  read: (): BackupSettings => {
-    const values = store.store
-    return {
-      appearance: values.appearance,
-      cacheSizeLimit: values.cacheSizeLimit,
-      minimizeToTray: values.minimizeToTray,
-      rsshubCustomUrl: values.rsshubCustomUrl,
-      rendererSettings: store.get("rendererSettings" as never) as
-        | Record<string, string>
-        | undefined,
-    }
-  },
+  read: (): BackupSettings => store.store,
   write: (value: BackupSettings) => {
-    for (const key of [
-      "appearance",
-      "cacheSizeLimit",
-      "minimizeToTray",
-      "rsshubCustomUrl",
-      "rendererSettings",
-    ] as const) {
-      if (value[key] === undefined) store.delete(key as never)
-      else store.set(key as never, value[key] as never)
+    for (const key of backupSettingKeys) {
+      if (value[key] === undefined) store.delete(key)
+      else store.set(key, value[key])
     }
   },
 }
@@ -86,7 +98,13 @@ export class BackupApplicationService {
   }
 
   async exportToFile(path: string, appVersion?: string, rendererSettings?: Record<string, string>) {
-    return this.serialized(() => this.exportToFileUnlocked(path, appVersion, rendererSettings))
+    return this.serialized(() => {
+      const write = () => this.exportToFileUnlocked(path, appVersion, rendererSettings)
+      // The SQLite export is paged. Keep the cursor and all pages in the same snapshot.
+      return store.store.replicaSyncConfig?.role === "hub" && getMainDialect() === "sqlite"
+        ? runInMainTransaction(write)
+        : write()
+    })
   }
 
   private async exportToFileUnlocked(
@@ -94,11 +112,23 @@ export class BackupApplicationService {
     appVersion?: string,
     rendererSettings?: Record<string, string>,
   ) {
+    const settings = this.settings.read()
+    if (store.store.replicaSyncConfig?.role === "hub") {
+      const { clusterServerId, hubEpoch, currentSeq } = await syncJournal.ensureHubState()
+      settings.syncBaseline = {
+        clusterServerId: clusterServerId!,
+        hubEpoch,
+        baselineSeq: currentSeq,
+      }
+    }
     const settingsRecord: BackupRecord = {
       type: "record",
       entity: "settings",
       key: "main",
-      value: { ...this.settings.read(), ...(rendererSettings ? { rendererSettings } : {}) },
+      value: portableSettings({
+        ...settings,
+        ...(rendererSettings ? { rendererSettings } : {}),
+      }),
     }
     const records = this.prepend(settingsRecord, this.storage.streamRecords())
     await writeFileAtomically(
@@ -116,6 +146,13 @@ export class BackupApplicationService {
     const pending = await this.storage.readPendingSettings("main")
     if (!pending) return false
     this.settings.write(pending as BackupSettings)
+    const config = store.store.replicaSyncConfig
+    if (config?.role === "replica" && pending.replicaClusterId) {
+      store.set("replicaSyncConfig", {
+        ...config,
+        clusterServerId: String(pending.replicaClusterId),
+      })
+    }
     await this.storage.markSettingsApplied("main")
     return true
   }
@@ -157,6 +194,9 @@ export class BackupApplicationService {
     confirmationToken?: string
     rendererSettings?: Record<string, string>
   }) {
+    const role = store.store.replicaSyncConfig?.role
+    if (role === "replica" && input.mode === "merge")
+      throw new Error("副本模式下不支持合并恢复，请在主机 A 上合并或使用替换恢复重新同步")
     const stagingDirectory = await mkdtemp(join(tmpdir(), "suhui-restore-"))
     const stagingPath = join(stagingDirectory, "input.suhui-backup")
     try {
@@ -180,10 +220,10 @@ export class BackupApplicationService {
 
         const transaction = await this.storage.beginRestore(input.mode)
         let pendingSettings: BackupSettings | undefined
-        const previousSettings = {
+        const previousSettings = portableSettings({
           ...this.settings.read(),
           ...(input.rendererSettings ? { rendererSettings: input.rendererSettings } : {}),
-        }
+        })
         let nextSettings: BackupSettings | undefined
         let restoredRecords = 0
         try {
@@ -191,7 +231,7 @@ export class BackupApplicationService {
           let batch: BackupRecord[] = []
           for await (const record of readBackupRecords(source.lines())) {
             if (record.entity === "settings") {
-              pendingSettings = record.value as BackupSettings
+              pendingSettings = portableSettings(record.value)
               continue
             }
             if (batch.length > 0 && batch[0]!.entity !== record.entity) {
@@ -208,24 +248,51 @@ export class BackupApplicationService {
           }
           await transaction.upsert(batch)
           restoredRecords += batch.length
+          const baseline = pendingSettings?.syncBaseline
+          const seed = input.mode === "replace" && role === "replica" && baseline
+          if (role === "hub")
+            await syncJournal.bumpHubEpoch(transaction.db!, baseline?.hubEpoch ?? 0)
+          if (seed) {
+            const { clusterServerId, hubEpoch, baselineSeq } = seed
+            if (
+              !clusterServerId?.trim() ||
+              !Number.isSafeInteger(hubEpoch) ||
+              hubEpoch < 1 ||
+              !Number.isSafeInteger(baselineSeq) ||
+              baselineSeq < 0
+            )
+              throw new Error("Invalid replica baseline")
+            await transaction.db!.insert(syncPeerStateTable).values({
+              key: "replica",
+              clusterServerId,
+              hubEpoch,
+              lastAppliedSeq: baselineSeq,
+              nodeId: settingsApplicationService.getNodeId(),
+              updatedAt: Date.now(),
+            })
+          }
           if (pendingSettings) {
-            const mergedRendererSettings =
-              input.mode === "merge"
-                ? previousSettings.rendererSettings || pendingSettings.rendererSettings
-                  ? {
-                      ...previousSettings.rendererSettings,
-                      ...pendingSettings.rendererSettings,
-                    }
-                  : undefined
-                : pendingSettings.rendererSettings
-            const rendererSettingsPatch = mergedRendererSettings
-              ? { rendererSettings: mergedRendererSettings }
-              : {}
-            nextSettings =
-              input.mode === "merge"
-                ? { ...previousSettings, ...pendingSettings, ...rendererSettingsPatch }
-                : pendingSettings
-            await transaction.stageSettings(nextSettings as Record<string, unknown>)
+            nextSettings = pendingSettings
+            if (input.mode === "merge") {
+              nextSettings = { ...previousSettings, ...pendingSettings }
+              if (pendingSettings.rendererSettings) {
+                nextSettings.rendererSettings = {
+                  ...previousSettings.rendererSettings,
+                  ...pendingSettings.rendererSettings,
+                }
+              }
+              if (pendingSettings.feedReadability) {
+                nextSettings.feedReadability = {
+                  ...previousSettings.feedReadability,
+                  ...pendingSettings.feedReadability,
+                }
+              }
+            }
+            await transaction.stageSettings(
+              seed
+                ? { ...nextSettings, replicaClusterId: seed.clusterServerId }
+                : (nextSettings as Record<string, unknown>),
+            )
           }
           await transaction.commit()
         } catch (error) {

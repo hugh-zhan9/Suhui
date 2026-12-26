@@ -1,5 +1,5 @@
-import { resolvePreviewFeedUrl } from "~/ipc/services/rsshub-external"
 import { settingsApplicationService } from "~/application/settings/service"
+import { resolvePreviewFeedUrl } from "~/ipc/services/rsshub-external"
 
 export class RsshubApplicationService {
   getConfig() {
@@ -8,8 +8,8 @@ export class RsshubApplicationService {
     }
   }
 
-  setConfig(input: { customUrl?: string }) {
-    const customUrl = settingsApplicationService.setRsshubCustomUrl(input.customUrl ?? "")
+  async setConfig(input: { customUrl?: string }) {
+    const customUrl = await settingsApplicationService.setRsshubCustomUrl(input.customUrl ?? "")
     return { customUrl }
   }
 

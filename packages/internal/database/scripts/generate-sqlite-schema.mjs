@@ -36,6 +36,13 @@ export const generateSqliteSchema = (postgresSource) => {
 
   out = out.replaceAll("pgTable(", "sqliteTable(")
   out = out.replaceAll(/\bbigint\(("[a-z_]+"), \{ mode: "number" \}\)/g, "integer($1)")
+  // SQLite integer().primaryKey() 使 $inferInsert 的 seq 可省略；使用表级主键，
+  // 与 Postgres 一样要求调用方显式传入变更序号。
+  out = out.replace('seq: integer("seq").primaryKey()', 'seq: integer("seq").notNull()')
+  out = out.replace(
+    'index("idx_sync_change_log_entity_key")',
+    'primaryKey({ columns: [table.seq] }), index("idx_sync_change_log_entity_key")',
+  )
   out = out.replaceAll(/\bboolean\(("[a-z_]+")\)/g, 'integer($1, { mode: "boolean" })')
   out = out.replaceAll(/\bjsonb\(("[a-z_]+")\)/g, 'text($1, { mode: "json" })')
   out = out.replaceAll(

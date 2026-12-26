@@ -46,16 +46,16 @@ it("reads only boolean preferences with nonempty feed IDs", () => {
   })
 })
 
-it("merges preferences, removes a single key, and clears the map", () => {
-  settingsApplicationService.setFeedReadability("first", true)
-  settingsApplicationService.updateSettings({ feedReadability: { second: false, "": true } })
+it("merges preferences, removes a single key, and clears the map", async () => {
+  await settingsApplicationService.setFeedReadability("first", true)
+  await settingsApplicationService.updateSettings({ feedReadability: { second: false, "": true } })
   expect(values.get("feedReadability")).toEqual({ first: true, second: false })
 
-  settingsApplicationService.setFeedReadability("first", null)
+  await settingsApplicationService.setFeedReadability("first", null)
   expect(values.get("feedReadability")).toEqual({ second: false })
 
   expect(
-    settingsApplicationService.updateSettings({ feedReadability: null }).feedReadability,
+    (await settingsApplicationService.updateSettings({ feedReadability: null })).feedReadability,
   ).toEqual({})
   expect(values.get("feedReadability")).toEqual({})
 })

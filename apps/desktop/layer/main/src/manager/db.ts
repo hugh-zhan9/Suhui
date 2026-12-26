@@ -12,6 +12,7 @@ import {
 import { setRuntimeDbType } from "@suhui/database/schemas/runtime"
 import { join } from "pathe"
 
+import { configureSyncWrites } from "../application/sync/sync-bridge"
 import { store, StoreKey } from "../lib/store"
 import { sleep } from "../lib/utils"
 import { logger } from "../logger"
@@ -105,7 +106,13 @@ export class DBManager {
         logger.error("[DBManager] init attempt failed", {
           attempt,
           maxAttempts,
-          error: error instanceof Error ? error.message : String(error),
+          error:
+            error instanceof AggregateError
+              ? error.errors.map((e) => (e instanceof Error ? e.message : String(e))).join("; ") ||
+                error.name
+              : error instanceof Error
+                ? error.message || error.name
+                : String(error),
         })
 
         if (attempt < maxAttempts) {
@@ -156,6 +163,7 @@ export class DBManager {
     try {
       const handles = await this.prepareDatabaseTarget(effectiveConfig, dbInitMaxAttempts)
       activateMainDB(handles)
+      configureSyncWrites()
       console.info("[DBManager] DB initialized successfully!")
       this.ready = true
       this.activeConfig = effectiveConfig

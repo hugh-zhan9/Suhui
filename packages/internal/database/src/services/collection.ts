@@ -5,7 +5,7 @@ import { collectionsTable } from "../schemas"
 import type { CollectionSchema } from "../schemas/types"
 import type { Resetable } from "./internal/base"
 import { conflictUpdateAllExcept } from "./internal/utils"
-import { recordSyncOp } from "./internal/sync-proxy"
+import { writeRows } from "./internal/write"
 
 class CollectionServiceStatic implements Resetable {
   async purgeAllForMaintenance() {
@@ -23,32 +23,43 @@ class CollectionServiceStatic implements Resetable {
       await this.purgeAllForMaintenance()
     }
 
-    await db
-      .insert(collectionsTable)
-      .values(collections)
-      .onConflictDoUpdate({
-        target: [collectionsTable.entryId],
-        set: conflictUpdateAllExcept(collectionsTable, ["entryId"]),
-      })
-
-    collections.forEach((c) => recordSyncOp("collection.add", "collection", c.entryId, c))
+    const now = Date.now()
+    await writeRows(collectionsTable, (tx) =>
+      tx
+        .insert(collectionsTable)
+        .values(
+          collections.map((item) => ({
+            ...item,
+            updatedAt: item.updatedAt ?? now,
+            deletedAt: null,
+          })),
+        )
+        .onConflictDoUpdate({
+          target: [collectionsTable.entryId],
+          set: conflictUpdateAllExcept(collectionsTable, ["entryId"]),
+        }),
+    )
   }
 
   async delete(entryId: string) {
-    await db
-      .update(collectionsTable)
-      .set({ deletedAt: Date.now() })
-      .where(and(eq(collectionsTable.entryId, entryId), isNull(collectionsTable.deletedAt)))
-    recordSyncOp("collection.remove", "collection", entryId)
+    const now = Date.now()
+    await writeRows(collectionsTable, (tx) =>
+      tx
+        .update(collectionsTable)
+        .set({ deletedAt: now, updatedAt: now })
+        .where(and(eq(collectionsTable.entryId, entryId), isNull(collectionsTable.deletedAt))),
+    )
   }
 
   async deleteMany(entryId: string[]) {
     if (entryId.length === 0) return
-    await db
-      .update(collectionsTable)
-      .set({ deletedAt: Date.now() })
-      .where(and(inArray(collectionsTable.entryId, entryId), isNull(collectionsTable.deletedAt)))
-    entryId.forEach((id) => recordSyncOp("collection.remove", "collection", id))
+    const now = Date.now()
+    await writeRows(collectionsTable, (tx) =>
+      tx
+        .update(collectionsTable)
+        .set({ deletedAt: now, updatedAt: now })
+        .where(and(inArray(collectionsTable.entryId, entryId), isNull(collectionsTable.deletedAt))),
+    )
   }
 
   getCollectionMany(entryId: string[]) {

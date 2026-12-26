@@ -49,12 +49,6 @@ vi.mock("~/manager/feed-refresh", () => ({
   },
 }))
 
-vi.mock("~/manager/sync-logger", () => ({
-  syncLogger: {
-    record: vi.fn(),
-  },
-}))
-
 import { FeedService } from "@suhui/database/services/feed"
 import { EntryService } from "@suhui/database/services/entry"
 import { InboxService } from "@suhui/database/services/inbox"
@@ -89,6 +83,7 @@ describe("SubscriptionApplicationService", () => {
         title: null,
         category: null,
         createdAt: new Date().toISOString(),
+        updatedAt: null,
         deletedAt: null,
       },
     ])

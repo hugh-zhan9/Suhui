@@ -1,4 +1,5 @@
-import { getMainPgPool } from "@suhui/database/db.main"
+import { getMainPgPool, type MainDb } from "@suhui/database/db.main"
+import { drizzle } from "drizzle-orm/node-postgres"
 import type { PoolClient } from "pg"
 
 import type { BackupEntity, BackupRecord } from "./format"
@@ -19,6 +20,7 @@ export const backupTables: TableDefinition[] = [
   { entity: "unread", table: "unread", keyColumns: ["subscription_id"] },
   { entity: "users", table: "users", keyColumns: ["id"] },
   { entity: "entries", table: "entries", keyColumns: ["id"] },
+  { entity: "x_entry_replies", table: "x_entry_replies", keyColumns: ["id"] },
   { entity: "collections", table: "collections", keyColumns: ["entry_id"] },
   { entity: "summaries", table: "summaries", keyColumns: ["entry_id", "language"] },
   { entity: "translations", table: "translations", keyColumns: ["entry_id", "language"] },
@@ -61,6 +63,7 @@ export const definitionsByEntity = new Map<BackupEntity, TableDefinition>(
 )
 
 export type BackupRestoreTransaction = {
+  readonly db?: MainDb
   clear: () => Promise<void>
   upsert: (records: BackupRecord[]) => Promise<void>
   stageSettings: (settings: Record<string, unknown>) => Promise<void>
@@ -76,6 +79,57 @@ export interface BackupStorage {
 }
 
 export const quoteIdentifier = (identifier: string) => `"${identifier.replaceAll('"', '""')}"`
+
+// Both dialects use the same merge policy. Legacy bundles omit the new clocks,
+// and rows created before the migration have NULL clocks.
+export function restoreConflictAction(
+  definition: TableDefinition,
+  columns: string[],
+  mode: RestoreMode,
+) {
+  const { entity } = definition
+  const table = quoteIdentifier(definition.table)
+  const updates = columns
+    .filter((column) => !definition.keyColumns.includes(column))
+    .map((column) => {
+      const quoted = quoteIdentifier(column)
+      const local = `${table}.${quoted}`
+      const incoming = `EXCLUDED.${quoted}`
+      if (mode === "merge" && column === "deleted_at") {
+        return `${quoted} = CASE WHEN ${local} IS NULL THEN NULL ELSE ${incoming} END`
+      }
+      if (mode === "merge" && entity === "entries") {
+        if (column === "read")
+          return `${quoted} = CASE WHEN ${local} IS TRUE OR ${incoming} IS TRUE THEN TRUE ELSE COALESCE(${local}, ${incoming}) END`
+        if (column === "read_updated_at" || column === "local_synced_at") {
+          return `${quoted} = CASE WHEN ${local} IS NULL OR ${incoming} > ${local} THEN ${incoming} ELSE ${local} END`
+        }
+      }
+      return `${quoted} = ${incoming}`
+    })
+  if (updates.length === 0) return "DO NOTHING"
+  const action = `DO UPDATE SET ${updates.join(", ")}`
+  if (mode === "replace") return action
+
+  const timestamp =
+    entity === "translations"
+      ? "created_at"
+      : entity === "x_entry_replies"
+        ? "fetched_at"
+        : "updated_at"
+  const clock = quoteIdentifier(timestamp)
+  if (columns.includes(timestamp)) {
+    return `${action} WHERE EXCLUDED.${clock} >= ${table}.${clock} OR ${table}.${clock} IS NULL`
+  }
+  if (
+    ["collections", "subscriptions", "lists", "entry_tags", "content_cluster_exclusions"].includes(
+      entity,
+    )
+  ) {
+    return `${action} WHERE ${table}.${clock} IS NULL`
+  }
+  return action
+}
 
 const keyFor = (value: Record<string, unknown>, columns: string[]) =>
   JSON.stringify(columns.map((column) => value[column]))
@@ -168,10 +222,16 @@ class PostgresRestoreTransaction implements BackupRestoreTransaction {
     private readonly mode: RestoreMode,
   ) {}
 
+  get db() {
+    return drizzle(this.client) as unknown as MainDb
+  }
+
   async clear() {
     // Pending work is transient and must not mutate the restored snapshot later.
     // The applied-op ledger is portable and restored from the bundle so historical
     // sync operations remain idempotent.
+    await this.client.query('DELETE FROM "replica_outbox"')
+    await this.client.query("DELETE FROM sync_peer_state WHERE key = 'replica'")
     await this.client.query('DELETE FROM "pending_sync_ops"')
     await this.client.query('DELETE FROM "content_cluster_rebuild_state"')
     for (const definition of [...backupTables].reverse()) {
@@ -200,30 +260,10 @@ class PostgresRestoreTransaction implements BackupRestoreTransaction {
             this.remappedVocabIds.size > 0
           ? this.remapVocabContextRecords(records)
           : records
-    const nonKeyColumns = columns.filter((column) => !definition.keyColumns.includes(column))
     const quotedColumns = columns.map(quoteIdentifier).join(", ")
     const conflictColumns = definition.keyColumns.map(quoteIdentifier).join(", ")
-    const updateClause = nonKeyColumns
-      .map((column) => {
-        const quoted = quoteIdentifier(column)
-        if (this.mode === "merge" && column === "deleted_at") {
-          return `${quoted} = CASE WHEN ${quoteIdentifier(definition.table)}.${quoted} IS NULL THEN NULL ELSE EXCLUDED.${quoted} END`
-        }
-        if (this.mode === "merge" && definition.entity === "entries" && column === "read") {
-          return `${quoted} = (${quoteIdentifier(definition.table)}.${quoted} IS TRUE OR EXCLUDED.${quoted} IS TRUE)`
-        }
-        return `${quoted} = EXCLUDED.${quoted}`
-      })
-      .join(", ")
-    const timestamp = definition.entity === "translations" ? "created_at" : "updated_at"
-    const hasUpdatedAt = columns.includes(timestamp)
-    const freshnessGuard =
-      this.mode === "merge" && hasUpdatedAt
-        ? ` WHERE EXCLUDED.${quoteIdentifier(timestamp)} >= ${quoteIdentifier(definition.table)}.${quoteIdentifier(timestamp)}`
-        : ""
-    const conflictAction = updateClause
-      ? `DO UPDATE SET ${updateClause}${freshnessGuard}`
-      : "DO NOTHING"
+    const conflictAction = restoreConflictAction(definition, columns, this.mode)
+
     await this.client.query(
       `INSERT INTO ${quoteIdentifier(definition.table)} (${quotedColumns}) SELECT ${quotedColumns} FROM json_populate_recordset(NULL::${quoteIdentifier(definition.table)}, $1::json) ON CONFLICT (${conflictColumns}) ${conflictAction}`,
       [JSON.stringify(effectiveRecords.map((record) => record.value))],

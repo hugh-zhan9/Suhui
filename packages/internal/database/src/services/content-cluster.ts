@@ -1,4 +1,4 @@
-import { eq, inArray } from "drizzle-orm"
+import { and, eq, inArray, isNull } from "drizzle-orm"
 
 import { db } from "../db"
 import {
@@ -7,36 +7,41 @@ import {
   contentClustersTable,
 } from "../schemas"
 import type { ContentClusterMemberSchema, ContentClusterSchema } from "../schemas/types"
+import { writeRows } from "./internal/write"
 
 class ContentClusterServiceStatic {
   async upsertCluster(cluster: ContentClusterSchema) {
-    await db
-      .insert(contentClustersTable)
-      .values(cluster)
-      .onConflictDoUpdate({
-        target: contentClustersTable.id,
-        set: {
-          updatedAt: cluster.updatedAt,
-        },
-      })
+    await writeRows(contentClustersTable, (tx) =>
+      tx
+        .insert(contentClustersTable)
+        .values(cluster)
+        .onConflictDoUpdate({
+          target: contentClustersTable.id,
+          set: {
+            updatedAt: cluster.updatedAt,
+          },
+        }),
+    )
   }
 
   async upsertMembers(members: ContentClusterMemberSchema[]) {
     if (members.length === 0) return
     await Promise.all(
       members.map((member) =>
-        db
-          .insert(contentClusterMembersTable)
-          .values(member)
-          .onConflictDoUpdate({
-            target: contentClusterMembersTable.entryId,
-            set: {
-              clusterId: member.clusterId,
-              fingerprint: member.fingerprint,
-              basis: member.basis,
-              algorithmVersion: member.algorithmVersion,
-            },
-          }),
+        writeRows(contentClusterMembersTable, (tx) =>
+          tx
+            .insert(contentClusterMembersTable)
+            .values(member)
+            .onConflictDoUpdate({
+              target: contentClusterMembersTable.entryId,
+              set: {
+                clusterId: member.clusterId,
+                fingerprint: member.fingerprint,
+                basis: member.basis,
+                algorithmVersion: member.algorithmVersion,
+              },
+            }),
+        ),
       ),
     )
   }
@@ -70,35 +75,53 @@ class ContentClusterServiceStatic {
   getExclusions(entryIds: string[]) {
     if (entryIds.length === 0) return Promise.resolve([])
     return db.query.contentClusterExclusionsTable.findMany({
-      where: inArray(contentClusterExclusionsTable.entryId, entryIds),
+      where: and(
+        inArray(contentClusterExclusionsTable.entryId, entryIds),
+        isNull(contentClusterExclusionsTable.deletedAt),
+      ),
     })
   }
 
   async excludeMember(entryId: string, fingerprint: string, createdAt: number) {
-    await db
-      .insert(contentClusterExclusionsTable)
-      .values({ entryId, fingerprint, createdAt })
-      .onConflictDoUpdate({
-        target: contentClusterExclusionsTable.entryId,
-        set: { fingerprint, createdAt },
-      })
-    await db
-      .delete(contentClusterMembersTable)
-      .where(eq(contentClusterMembersTable.entryId, entryId))
+    const now = Date.now()
+    await writeRows(contentClusterExclusionsTable, (tx) =>
+      tx
+        .insert(contentClusterExclusionsTable)
+        .values({ entryId, fingerprint, createdAt, updatedAt: now, deletedAt: null })
+        .onConflictDoUpdate({
+          target: contentClusterExclusionsTable.entryId,
+          set: { fingerprint, createdAt, updatedAt: now, deletedAt: null },
+        }),
+    )
+    await writeRows(
+      contentClusterMembersTable,
+      (tx) =>
+        tx
+          .delete(contentClusterMembersTable)
+          .where(eq(contentClusterMembersTable.entryId, entryId)),
+      { remove: true },
+    )
   }
 
   async setManualRepresentative(clusterId: string, entryId: string | null, updatedAt: number) {
-    await db
-      .update(contentClustersTable)
-      .set({ manualRepresentativeEntryId: entryId, updatedAt })
-      .where(eq(contentClustersTable.id, clusterId))
+    await writeRows(contentClustersTable, (tx) =>
+      tx
+        .update(contentClustersTable)
+        .set({ manualRepresentativeEntryId: entryId, updatedAt })
+        .where(eq(contentClustersTable.id, clusterId)),
+    )
   }
 
   async removeMembers(entryIds: string[]) {
     if (entryIds.length === 0) return
-    await db
-      .delete(contentClusterMembersTable)
-      .where(inArray(contentClusterMembersTable.entryId, entryIds))
+    await writeRows(
+      contentClusterMembersTable,
+      (tx) =>
+        tx
+          .delete(contentClusterMembersTable)
+          .where(inArray(contentClusterMembersTable.entryId, entryIds)),
+      { remove: true },
+    )
   }
 }
 

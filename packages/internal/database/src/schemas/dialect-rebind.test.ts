@@ -4,7 +4,13 @@ import { SQLiteTable } from "drizzle-orm/sqlite-core"
 import { drizzle } from "drizzle-orm/sqlite-proxy"
 import { afterEach, describe, expect, it } from "vitest"
 
-import { entriesTable, subscriptionsTable } from "./index"
+import {
+  entriesTable,
+  subscriptionsTable,
+  syncChangeLogTable,
+  replicaOutboxTable,
+  syncPeerStateTable,
+} from "./index"
 import { resetRuntimeDbType, setRuntimeDbType } from "./runtime"
 
 /**
@@ -19,6 +25,17 @@ afterEach(() => {
 })
 
 describe("表对象随方言重绑", () => {
+  it("rebinds all sync tables in both directions", () => {
+    setRuntimeDbType("sqlite")
+    for (const table of [syncChangeLogTable, replicaOutboxTable, syncPeerStateTable]) {
+      expect(is(table, SQLiteTable)).toBe(true)
+    }
+    setRuntimeDbType("postgres")
+    for (const table of [syncChangeLogTable, replicaOutboxTable, syncPeerStateTable]) {
+      expect(is(table, PgTable)).toBe(true)
+    }
+  })
+
   it("缺省是 postgres 的表", () => {
     expect(is(entriesTable, PgTable)).toBe(true)
   })

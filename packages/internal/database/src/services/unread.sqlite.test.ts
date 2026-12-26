@@ -21,7 +21,7 @@ const sqliteDb = drizzle(
     queries.push(query)
     const statement = raw.prepare(query)
     statement.setReturnArrays(true)
-    return { rows: statement.all(...(params as never[])) as unknown[][] }
+    return { rows: statement.all(...(params as never[])) }
   },
   { schema },
 )

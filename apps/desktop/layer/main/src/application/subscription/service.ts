@@ -3,8 +3,10 @@ import { FeedService } from "@suhui/database/services/feed"
 import { InboxService } from "@suhui/database/services/inbox"
 import { ListService } from "@suhui/database/services/list"
 import { SubscriptionService } from "@suhui/database/services/subscription"
-import { and, eq, inArray, isNull, or } from "drizzle-orm"
+import { and, eq, isNull } from "drizzle-orm"
 
+import { isReplica } from "~/application/sync/replica-config"
+import { replicaCoordinator } from "~/application/sync/replica-coordinator"
 import { findDuplicateFeed, normalizeFeedUrlForDedup } from "~/ipc/services/rss-dedup"
 import {
   buildExistingEntryReuseIndex,
@@ -14,7 +16,6 @@ import {
 import { resolvePublishedAtMs, toTimestampMs } from "~/ipc/services/rss-time"
 import { DBManager } from "~/manager/db"
 import { FeedRefreshService } from "~/manager/feed-refresh"
-import { syncLogger } from "~/manager/sync-logger"
 
 import { runFeedOperation } from "../feed/operation"
 import { applyFeedPublishedAtFallbackAfterUpsert } from "../feed/published-at-fallback"
@@ -98,6 +99,10 @@ export class SubscriptionApplicationService {
       throw new Error("Feed URL is required")
     }
 
+    if (isReplica())
+      return replicaCoordinator.proxy<
+        Awaited<ReturnType<SubscriptionApplicationService["createSubscriptionUnlocked"]>>
+      >("/api/subscriptions", payload)
     return runSerializedByFeedUrl(feedUrl, () => this.createSubscriptionUnlocked(payload, feedUrl))
   }
 
@@ -182,12 +187,6 @@ export class SubscriptionApplicationService {
       createdAt: new Date().toISOString(),
     }
     await SubscriptionService.upsertMany([subscription] as any)
-    syncLogger.record({
-      type: "subscription.add",
-      entityType: "subscription",
-      entityId: subscription.id,
-      payload: subscription,
-    })
 
     const entries = preview.entries.map((entry) => ({
       ...entry,
@@ -262,12 +261,6 @@ export class SubscriptionApplicationService {
 
     if (!existingSubscription) {
       await SubscriptionService.upsertMany([subscription] as any)
-      syncLogger.record({
-        type: "subscription.add",
-        entityType: "subscription",
-        entityId: subscription.id,
-        payload: subscription,
-      })
     }
 
     const entries = await db.query.entriesTable.findMany({
@@ -326,54 +319,7 @@ export class SubscriptionApplicationService {
   }
 
   async deleteSubscriptionsByTargets(targets: DeleteTargetsPayload) {
-    const normalizedTargets = {
-      ids: targets.ids ?? [],
-      feedIds: targets.feedIds ?? [],
-      listIds: targets.listIds ?? [],
-      inboxIds: targets.inboxIds ?? [],
-    }
-    const totalTargets =
-      normalizedTargets.ids.length +
-      normalizedTargets.feedIds.length +
-      normalizedTargets.listIds.length +
-      normalizedTargets.inboxIds.length
-    if (totalTargets === 0) return
-
-    const db = DBManager.getDB()
-    const conditions = [
-      normalizedTargets.ids.length > 0
-        ? (subscriptions: any) => inArray(subscriptions.id, normalizedTargets.ids)
-        : undefined,
-      normalizedTargets.feedIds.length > 0
-        ? (subscriptions: any) => inArray(subscriptions.feedId, normalizedTargets.feedIds)
-        : undefined,
-      normalizedTargets.listIds.length > 0
-        ? (subscriptions: any) => inArray(subscriptions.listId, normalizedTargets.listIds)
-        : undefined,
-      normalizedTargets.inboxIds.length > 0
-        ? (subscriptions: any) => inArray(subscriptions.inboxId, normalizedTargets.inboxIds)
-        : undefined,
-    ].filter(Boolean) as Array<(subscriptions: any) => any>
-    const idsToDelete = await db.query.subscriptionsTable.findMany({
-      where: (subscriptions) =>
-        and(
-          conditions.length === 1
-            ? conditions[0]!(subscriptions)
-            : or(...conditions.map((condition) => condition(subscriptions))),
-          isNull(subscriptions.deletedAt),
-        ),
-      columns: { id: true },
-    })
-
-    await SubscriptionService.deleteByTargets(normalizedTargets)
-
-    for (const id of new Set(idsToDelete.map((subscription) => subscription.id))) {
-      syncLogger.record({
-        type: "subscription.remove",
-        entityType: "subscription",
-        entityId: id,
-      })
-    }
+    await SubscriptionService.deleteByTargets(targets)
   }
 }
 

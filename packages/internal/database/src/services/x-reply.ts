@@ -5,6 +5,7 @@ import { db } from "../db"
 import { xEntryRepliesTable } from "../schemas"
 import type { XEntryReplySchema } from "../schemas/types"
 import { conflictUpdateAllExcept } from "./internal/utils"
+import { writeRows } from "./internal/write"
 
 export type XReplyRow = typeof xEntryRepliesTable.$inferSelect
 export type XReplyOrderBy = "publishedAt" | "likes"
@@ -129,31 +130,42 @@ class XReplyServiceStatic {
     const conflictSet = conflictUpdateAllExcept(xEntryRepliesTable as any, ["id"])
     for (let i = 0; i < rows.length; i += INSERT_CHUNK_SIZE) {
       const chunk = rows.slice(i, i + INSERT_CHUNK_SIZE)
-      await db
-        .insert(xEntryRepliesTable)
-        .values(chunk)
-        .onConflictDoUpdate({
-          target: xEntryRepliesTable.id,
-          set: conflictSet as any,
-        })
+      await writeRows(xEntryRepliesTable, (tx) =>
+        tx
+          .insert(xEntryRepliesTable)
+          .values(chunk)
+          .onConflictDoUpdate({
+            target: xEntryRepliesTable.id,
+            set: conflictSet as any,
+          }),
+      )
     }
 
     if (incomingIds.length <= 500) {
-      await db
-        .delete(xEntryRepliesTable)
-        .where(
-          and(
-            eq(xEntryRepliesTable.entryId, normalizedEntryId),
-            notInArray(xEntryRepliesTable.id, incomingIds),
-          ),
-        )
+      await writeRows(
+        xEntryRepliesTable,
+        (tx) =>
+          tx
+            .delete(xEntryRepliesTable)
+            .where(
+              and(
+                eq(xEntryRepliesTable.entryId, normalizedEntryId),
+                notInArray(xEntryRepliesTable.id, incomingIds),
+              ),
+            ),
+        { remove: true },
+      )
     }
 
     return this.getByEntryId(normalizedEntryId)
   }
 
   async deleteByEntryId(entryId: string): Promise<void> {
-    await db.delete(xEntryRepliesTable).where(eq(xEntryRepliesTable.entryId, entryId))
+    await writeRows(
+      xEntryRepliesTable,
+      (tx) => tx.delete(xEntryRepliesTable).where(eq(xEntryRepliesTable.entryId, entryId)),
+      { remove: true },
+    )
   }
 }
 

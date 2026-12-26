@@ -203,7 +203,7 @@ export const getGlossaryState = (): TranslationGlossaryState => ({
   entries: getGlossaryEntries(),
 })
 
-export const upsertGlossaryEntry = (input: TranslationGlossaryInput): TranslationGlossaryState => {
+export const upsertGlossaryEntry = (input: TranslationGlossaryInput) => {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     throw new TranslationInputError("术语表条目参数无效")
   }
@@ -304,7 +304,7 @@ export const upsertGlossaryEntry = (input: TranslationGlossaryInput): Translatio
     entries.push(nextEntry)
   }
 
-  return saveGlossaryEntries(entries)
+  return { ...saveGlossaryEntries(entries), upsert: nextEntry }
 }
 
 export const deleteGlossaryEntry = (id: string): TranslationGlossaryState => {
@@ -316,13 +316,15 @@ export const deleteGlossaryEntry = (id: string): TranslationGlossaryState => {
   return saveGlossaryEntries(entries)
 }
 
-export const resetBuiltInGlossary = (): TranslationGlossaryState => {
-  const entries = getGlossaryEntries()
+export function resetGlossaryPresets(entries: TranslationGlossaryEntry[]) {
   const presetIds = new Set(DEFAULT_TRANSLATION_GLOSSARY_PRESETS.map((preset) => preset.id))
   const customEntries = entries.filter((entry) => !presetIds.has(entry.id))
   const restored = buildBuiltInEntries(new Date().toISOString())
-  return saveGlossaryEntries([...restored, ...customEntries])
+  return [...restored, ...customEntries]
 }
+
+export const resetBuiltInGlossary = (): TranslationGlossaryState =>
+  saveGlossaryEntries(resetGlossaryPresets(getGlossaryEntries()))
 
 export interface SelectGlossaryOptions {
   language: SupportedActionLanguage

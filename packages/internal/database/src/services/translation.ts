@@ -4,6 +4,7 @@ import { db } from "../db"
 import { translationBatchesTable, translationsTable } from "../schemas"
 import type { TranslationSchema } from "../schemas/types"
 import type { Resetable } from "./internal/base"
+import { writeRows } from "./internal/write"
 
 class TranslationServiceStatic implements Resetable {
   getTranslation(entryId: string, language: TranslationSchema["language"]) {
@@ -54,20 +55,22 @@ class TranslationServiceStatic implements Resetable {
   }
 
   async saveBatch(data: typeof translationBatchesTable.$inferInsert) {
-    await db
-      .insert(translationBatchesTable)
-      .values(data)
-      .onConflictDoUpdate({
-        target: [
-          translationBatchesTable.entryId,
-          translationBatchesTable.language,
-          translationBatchesTable.sourceHash,
-          translationBatchesTable.planVersion,
-          translationBatchesTable.target,
-          translationBatchesTable.batchId,
-        ],
-        set: { values: data.values, configHash: data.configHash, updatedAt: data.updatedAt },
-      })
+    await writeRows(translationBatchesTable, (tx) =>
+      tx
+        .insert(translationBatchesTable)
+        .values(data)
+        .onConflictDoUpdate({
+          target: [
+            translationBatchesTable.entryId,
+            translationBatchesTable.language,
+            translationBatchesTable.sourceHash,
+            translationBatchesTable.planVersion,
+            translationBatchesTable.target,
+            translationBatchesTable.batchId,
+          ],
+          set: { values: data.values, configHash: data.configHash, updatedAt: data.updatedAt },
+        }),
+    )
   }
 
   async clearBatches(
@@ -76,16 +79,21 @@ class TranslationServiceStatic implements Resetable {
     sourceHash: string,
     target: "content" | "readabilityContent",
   ) {
-    await db
-      .delete(translationBatchesTable)
-      .where(
-        and(
-          eq(translationBatchesTable.entryId, entryId),
-          eq(translationBatchesTable.language, language),
-          eq(translationBatchesTable.sourceHash, sourceHash),
-          inArray(translationBatchesTable.target, ["title", target]),
-        ),
-      )
+    await writeRows(
+      translationBatchesTable,
+      (tx) =>
+        tx
+          .delete(translationBatchesTable)
+          .where(
+            and(
+              eq(translationBatchesTable.entryId, entryId),
+              eq(translationBatchesTable.language, language),
+              eq(translationBatchesTable.sourceHash, sourceHash),
+              inArray(translationBatchesTable.target, ["title", target]),
+            ),
+          ),
+      { remove: true },
+    )
   }
 
   async purgeAllForMaintenance() {
@@ -109,16 +117,18 @@ class TranslationServiceStatic implements Resetable {
       }).filter(([_, value]) => !!value),
     )
 
-    await db
-      .insert(translationsTable)
-      .values({
-        ...data,
-        createdAt: new Date().toISOString(),
-      })
-      .onConflictDoUpdate({
-        target: [translationsTable.entryId, translationsTable.language],
-        set: updateExceptEmpty,
-      })
+    await writeRows(translationsTable, (tx) =>
+      tx
+        .insert(translationsTable)
+        .values({
+          ...data,
+          createdAt: new Date().toISOString(),
+        })
+        .onConflictDoUpdate({
+          target: [translationsTable.entryId, translationsTable.language],
+          set: updateExceptEmpty,
+        }),
+    )
   }
 
   async replaceTranslation(
@@ -133,29 +143,31 @@ class TranslationServiceStatic implements Resetable {
     ) => sql`
       CASE WHEN ${translationsTable.sourceHash} = ${data.sourceHash ?? null}
       THEN ${column} ELSE NULL END`
-    await db
-      .insert(translationsTable)
-      .values({ ...data, createdAt })
-      .onConflictDoUpdate({
-        target: [translationsTable.entryId, translationsTable.language],
-        set: {
-          title: data.title ?? null,
-          description: readerTarget
-            ? preserve(translationsTable.description)
-            : (data.description ?? null),
-          content:
-            readerTarget === "readabilityContent"
-              ? preserve(translationsTable.content)
-              : (data.content ?? null),
-          readabilityContent:
-            readerTarget === "content"
-              ? preserve(translationsTable.readabilityContent)
-              : (data.readabilityContent ?? null),
-          sourceHash: data.sourceHash ?? null,
-          configHash: data.configHash ?? null,
-          createdAt,
-        },
-      })
+    await writeRows(translationsTable, (tx) =>
+      tx
+        .insert(translationsTable)
+        .values({ ...data, createdAt })
+        .onConflictDoUpdate({
+          target: [translationsTable.entryId, translationsTable.language],
+          set: {
+            title: data.title ?? null,
+            description: readerTarget
+              ? preserve(translationsTable.description)
+              : (data.description ?? null),
+            content:
+              readerTarget === "readabilityContent"
+                ? preserve(translationsTable.content)
+                : (data.content ?? null),
+            readabilityContent:
+              readerTarget === "content"
+                ? preserve(translationsTable.readabilityContent)
+                : (data.readabilityContent ?? null),
+            sourceHash: data.sourceHash ?? null,
+            configHash: data.configHash ?? null,
+            createdAt,
+          },
+        }),
+    )
   }
 
   async purgeByEntryIdForMaintenance(entryId: string) {

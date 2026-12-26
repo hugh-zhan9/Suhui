@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
 import type { IncomingMessage } from "node:http"
 
+import { getMainRuntime, hasMainRuntime } from "../runtime/registry"
 import { store } from "../lib/store"
 
 const SESSION_TTL = 90 * 24 * 60 * 60 * 1000
@@ -13,8 +14,20 @@ const MAX_PAIRING_CODES = 32
 const LOGIN_WINDOW = 60 * 1000
 const MAX_LOGIN_FAILURES = 10
 
-function getStaticToken(): string | undefined {
-  return process.env.SUHUI_AUTH_TOKEN?.trim() || undefined
+export function getStaticToken(): string | undefined {
+  const env = process.env.SUHUI_AUTH_TOKEN?.trim()
+  if (env) return env
+  if (!hasMainRuntime()) return
+  const config = store.get("replicaSyncConfig")
+  if (!config?.encryptedHubToken || (config.role !== "hub" && config.role !== "replica")) return
+  const runtime = getMainRuntime()
+  if (!runtime.isSecretEncryptionAvailable()) return
+  try {
+    return runtime.decryptSecret(config.encryptedHubToken).trim() || undefined
+  } catch {
+    runtime.logger.error("[sync] 无法解密同步令牌，请重新设置")
+    return
+  }
 }
 
 function getPassword(): string | undefined {
@@ -57,7 +70,11 @@ class RemoteAuthManager {
   }
 
   isStaticTokenEnabled(): boolean {
-    return getStaticToken() !== undefined
+    if (process.env.SUHUI_AUTH_TOKEN?.trim()) return true
+    if (!hasMainRuntime()) return false
+    const config = store.get("replicaSyncConfig")
+    // A configured but unreadable key must never open the server to anonymous requests.
+    return !!config?.encryptedHubToken && (config.role === "hub" || config.role === "replica")
   }
 
   getAuthStatus(request: IncomingMessage): {

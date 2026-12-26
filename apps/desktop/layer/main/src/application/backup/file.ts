@@ -1,7 +1,5 @@
-import { createReadStream } from "node:fs"
 import { open, rename, unlink } from "node:fs/promises"
 import { dirname } from "node:path"
-import { createInterface } from "node:readline"
 import { StringDecoder } from "node:string_decoder"
 
 export async function openUtf8LineSource(path: string) {
@@ -33,9 +31,12 @@ export async function openUtf8LineSource(path: string) {
 }
 
 export async function* readUtf8Lines(path: string): AsyncGenerator<string> {
-  const input = createReadStream(path, { encoding: "utf8" })
-  const reader = createInterface({ input, crlfDelay: Infinity })
-  for await (const line of reader) yield `${line}\n`
+  const source = await openUtf8LineSource(path)
+  try {
+    yield* source.lines()
+  } finally {
+    await source.close()
+  }
 }
 
 export async function writeFileAtomically(path: string, chunks: AsyncIterable<string>) {

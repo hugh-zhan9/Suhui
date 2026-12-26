@@ -1,6 +1,9 @@
 import { entriesTable } from "@suhui/database/schemas/index"
+import { writeRows } from "@suhui/database/services/internal/write"
 import { and, eq, isNull } from "drizzle-orm"
 
+import { isReplica } from "~/application/sync/replica-config"
+import { replicaCoordinator } from "~/application/sync/replica-coordinator"
 import { buildStableLocalEntryId, normalizeEntryUrl } from "~/ipc/services/rss-refresh"
 import type { ScrapedArticle } from "~/ipc/services/site-scrape"
 import { DBManager } from "~/manager/db"
@@ -79,11 +82,11 @@ export const insertMissingHistoryArticles = (
         read: false,
       }))
     if (rows.length === 0) return 0
-    const inserted = await DBManager.getDB()
-      .insert(entriesTable)
-      .values(rows)
-      .onConflictDoNothing()
-      .returning({ id: entriesTable.id })
+    const inserted = await writeRows(
+      entriesTable,
+      (tx) => tx.insert(entriesTable).values(rows).onConflictDoNothing(),
+      { returning: true },
+    )
     await localReadingPipeline.processNewEntries(inserted.map(({ id }) => id))
     return inserted.length
   })
@@ -117,6 +120,8 @@ export class FeedHistoryService {
   }
 
   loadMore(feedId: string): Promise<FeedHistoryResult> {
+    if (isReplica())
+      return replicaCoordinator.proxy(`/api/feeds/${encodeURIComponent(feedId)}/history`)
     if (typeof feedId !== "string" || !feedId.trim())
       return Promise.reject(new Error("订阅 ID 不能为空"))
     const running = this.requests.get(feedId)

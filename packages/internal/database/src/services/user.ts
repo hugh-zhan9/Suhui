@@ -5,6 +5,7 @@ import { usersTable } from "../schemas"
 import type { UserSchema } from "../schemas/types"
 import type { Resetable } from "./internal/base"
 import { conflictUpdateAllExcept } from "./internal/utils"
+import { writeRows } from "./internal/write"
 
 class UserServiceStatic implements Resetable {
   getUserAll() {
@@ -13,17 +14,21 @@ class UserServiceStatic implements Resetable {
 
   async upsertMany(users: UserSchema[]) {
     if (users.length === 0) return
-    await db
-      .insert(usersTable)
-      .values(users)
-      .onConflictDoUpdate({
-        target: [usersTable.id],
-        set: conflictUpdateAllExcept(usersTable, ["id"]),
-      })
+    await writeRows(usersTable, (tx) =>
+      tx
+        .insert(usersTable)
+        .values(users)
+        .onConflictDoUpdate({
+          target: [usersTable.id],
+          set: conflictUpdateAllExcept(usersTable, ["id"]),
+        }),
+    )
   }
 
   async removeCurrentUser() {
-    await db.update(usersTable).set({ isMe: false }).where(eq(usersTable.isMe, true))
+    await writeRows(usersTable, (tx) =>
+      tx.update(usersTable).set({ isMe: false }).where(eq(usersTable.isMe, true)),
+    )
   }
 
   async purgeAllForMaintenance() {

@@ -5,6 +5,7 @@ import { feedsTable } from "../schemas"
 import type { FeedSchema } from "../schemas/types"
 import type { Resetable } from "./internal/base"
 import { conflictUpdateAllExcept } from "./internal/utils"
+import { writeRows } from "./internal/write"
 
 export const FEED_EXTRA_DATA_KEYS = [
   "subscriptionCount",
@@ -21,13 +22,15 @@ class FeedServiceStatic implements Resetable {
   }
   async upsertMany(feed: FeedSchema[]) {
     if (feed.length === 0) return
-    await db
-      .insert(feedsTable)
-      .values(feed)
-      .onConflictDoUpdate({
-        target: [feedsTable.id],
-        set: conflictUpdateAllExcept(feedsTable, ["id", ...FEED_EXTRA_DATA_KEYS]),
-      })
+    await writeRows(feedsTable, (tx) =>
+      tx
+        .insert(feedsTable)
+        .values(feed)
+        .onConflictDoUpdate({
+          target: [feedsTable.id],
+          set: conflictUpdateAllExcept(feedsTable, ["id", ...FEED_EXTRA_DATA_KEYS]),
+        }),
+    )
   }
 
   getFeedAll() {
@@ -41,11 +44,12 @@ class FeedServiceStatic implements Resetable {
   }
 
   async patch(feedId: string, patch: Partial<FeedSchema>) {
-    await db
-      .update(feedsTable)
-      .set(patch)
-      .where(and(eq(feedsTable.id, feedId), isNull(feedsTable.deletedAt)))
-      .execute()
+    await writeRows(feedsTable, (tx) =>
+      tx
+        .update(feedsTable)
+        .set(patch)
+        .where(and(eq(feedsTable.id, feedId), isNull(feedsTable.deletedAt))),
+    )
   }
 }
 

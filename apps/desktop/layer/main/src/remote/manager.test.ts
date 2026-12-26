@@ -235,16 +235,6 @@ vi.mock("~/manager/db", () => ({
   },
 }))
 
-vi.mock("~/manager/sync-applier", () => ({
-  drainPendingOps: vi.fn(),
-}))
-
-vi.mock("~/manager/sync-logger", () => ({
-  syncLogger: {
-    record: vi.fn(),
-  },
-}))
-
 vi.mock("~/manager/refresh-audit-log", () => ({
   appendRefreshAuditTrace: vi.fn(),
 }))
@@ -413,7 +403,6 @@ import {
   XVerificationRequiredError,
 } from "~/application/x/types"
 import { DbService } from "~/ipc/services/db"
-import { SyncService } from "~/ipc/services/sync"
 import { getMainRuntime } from "~/runtime/registry"
 
 describe("RemoteServerManager", () => {
@@ -2227,23 +2216,20 @@ describe("Phase 2B remote routes", () => {
     })
   })
 
-  it.each(["collection.add", "collection.remove"])(
-    "broadcasts desktop %s operations",
-    async (opType) => {
-      const broadcast = vi.spyOn(RemoteServerManager, "broadcast")
-      await new SyncService().recordOp({} as any, opType, "collection", "entry")
-      expect(broadcast).toHaveBeenCalledExactlyOnceWith(
-        "entries.updated",
-        expect.objectContaining({
-          reason: "collection",
-          source: "desktop",
-          scope: "all",
-          feedIds: [],
-          entryIds: ["entry"],
-        }),
-      )
-    },
-  )
+  it.each([true, false])("broadcasts desktop star changes (starred=%s)", async (starred) => {
+    const broadcast = vi.spyOn(RemoteServerManager, "broadcast")
+    await new DbService().updateEntryStar({} as any, { entryId: "entry", starred, view: 1 })
+    expect(broadcast).toHaveBeenCalledExactlyOnceWith(
+      "entries.updated",
+      expect.objectContaining({
+        reason: "collection",
+        source: "desktop",
+        scope: "all",
+        feedIds: [],
+        entryIds: ["entry"],
+      }),
+    )
+  })
 
   it("shares a pending start and can restart after a listen failure", async () => {
     const blocker = createServer()

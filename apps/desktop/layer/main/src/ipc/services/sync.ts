@@ -1,89 +1,103 @@
-import { randomUUID } from "node:crypto"
+import { join } from "node:path"
 
-import { createEntryChangeEventV1 } from "@suhui/shared/entry-change"
-import { app } from "electron"
 import type { IpcContext } from "electron-ipc-decorator"
 import { IpcMethod, IpcService } from "electron-ipc-decorator"
 
-import type { SyncStatus } from "~/manager/sync"
-import { SyncManager } from "~/manager/sync"
-import { exportState } from "~/manager/sync-export"
-import { importState } from "~/manager/sync-import"
-import { compactSnapshot, importFromSnapshot } from "~/manager/sync-snapshot"
-import { dbSyncApplier } from "~/manager/sync-applier"
-import { syncLogger } from "~/manager/sync-logger"
+import { backupApplicationService } from "~/application/backup/service"
+import { settingsApplicationService } from "~/application/settings/service"
+import { hubAddress, replicaCoordinator } from "~/application/sync/replica-coordinator"
+import { syncJournal } from "~/application/sync/sync-journal"
+import { store } from "~/lib/store"
 import { DBManager } from "~/manager/db"
-import { RemoteServerManager } from "~/remote/manager"
+import { getAdvertisedEndpoints, RemoteServerManager } from "~/remote/manager"
+import { getMainRuntime } from "~/runtime/registry"
+import type { ReplicaSyncRole } from "~/runtime/types"
 
 export class SyncService extends IpcService {
   static override readonly groupName = "sync"
 
   @IpcMethod()
-  async getStatus(_ctx: IpcContext): Promise<SyncStatus> {
-    return SyncManager.getStatus()
-  }
-
-  @IpcMethod()
-  async setSyncRepoPath(_ctx: IpcContext, path: string): Promise<void> {
-    await SyncManager.updateSyncRepoPath(path)
-  }
-
-  @IpcMethod()
-  async recordOp(
-    _ctx: IpcContext,
-    opType: string,
-    entityType: string,
-    entityId: string,
-    payload?: any,
-  ): Promise<void> {
-    syncLogger.record({
-      type: opType as any,
-      entityType: entityType as any,
-      entityId,
-      payload,
-    })
-    if (opType === "collection.add" || opType === "collection.remove") {
-      RemoteServerManager.broadcast(
-        "entries.updated",
-        createEntryChangeEventV1({
-          batchId: randomUUID(),
-          reason: "collection",
-          source: "desktop",
-          scope: "all",
-          feedIds: [],
-          entryIds: [entityId],
-          completedAt: Date.now(),
-        }),
-      )
+  async getStatus(_ctx: IpcContext) {
+    await DBManager.waitUntilUsable()
+    const remote = RemoteServerManager.getStatus()
+    const tokenSource: "env" | "store" | "none" = process.env.SUHUI_AUTH_TOKEN?.trim()
+      ? "env"
+      : store.get("replicaSyncConfig")?.encryptedHubToken
+        ? "store"
+        : "none"
+    return {
+      ...(await replicaCoordinator.getStatus()),
+      tokenSource,
+      remoteRunning: remote.running,
+      remoteEndpoints: getAdvertisedEndpoints(remote),
     }
   }
 
   @IpcMethod()
-  async exportState(_ctx: IpcContext): Promise<void> {
-    await exportState(SyncManager, syncLogger)
+  async updateConfig(
+    _ctx: IpcContext,
+    input: {
+      role: ReplicaSyncRole
+      hubUrl?: string | null
+      authToken?: string | null
+      clusterServerId?: string | null
+    },
+  ) {
+    await DBManager.waitUntilUsable()
+    if (!["standalone", "hub", "replica"].includes(input.role)) throw new Error("无效的同步角色")
+    const nodeId = settingsApplicationService.getNodeId()
+    const config = store.get("replicaSyncConfig")
+    const runtime = getMainRuntime()
+    const next = { ...config, role: input.role, nodeId }
+    if (input.hubUrl !== undefined)
+      next.hubUrl = input.hubUrl?.trim() ? hubAddress(input.hubUrl.trim()) : null
+    if (input.clusterServerId !== undefined)
+      next.clusterServerId = input.clusterServerId?.trim() || null
+    if (input.authToken !== undefined) {
+      const token = input.authToken?.trim()
+      if (token && !runtime.isSecretEncryptionAvailable())
+        throw new Error("当前无法安全保存同步令牌")
+      next.encryptedHubToken = token ? runtime.encryptSecret(token) : null
+    }
+    await replicaCoordinator.stop()
+    store.set("replicaSyncConfig", next)
+    if (input.role === "hub") {
+      if (config?.role !== "hub") await syncJournal.bumpHubEpoch()
+      else await syncJournal.ensureHubState()
+    }
+    replicaCoordinator.start()
+    return this.getStatus(_ctx)
   }
 
   @IpcMethod()
-  async importState(_ctx: IpcContext): Promise<void> {
-    await DBManager.waitUntilUsable()
-    await importState(SyncManager, dbSyncApplier)
+  testConnection(
+    _ctx: IpcContext,
+    input: { hubUrl: string; authToken?: string | null; useSavedToken?: boolean },
+  ) {
+    return replicaCoordinator.testConnection(input)
   }
 
   @IpcMethod()
-  async compactSnapshot(_ctx: IpcContext): Promise<void> {
+  async syncNow(_ctx: IpcContext) {
     await DBManager.waitUntilUsable()
-    await compactSnapshot(SyncManager)
+    await replicaCoordinator.syncNow()
+    return this.getStatus(_ctx)
   }
 
   @IpcMethod()
-  async importFromSnapshot(_ctx: IpcContext): Promise<void> {
+  async exportBaselineBackup(
+    _ctx: IpcContext,
+    filePath?: string,
+    rendererSettings?: Record<string, string>,
+  ) {
     await DBManager.waitUntilUsable()
-    await importFromSnapshot(SyncManager)
-  }
-
-  @IpcMethod()
-  async gitSync(_ctx: IpcContext): Promise<void> {
-    await DBManager.waitUntilUsable()
-    await SyncManager.gitSync()
+    if (store.get("replicaSyncConfig")?.role !== "hub")
+      throw new Error("请在主机 A 导出同步基准备份")
+    const path =
+      filePath ?? join(getMainRuntime().getUserDataPath(), `baseline-${Date.now()}.suhui-backup`)
+    return {
+      path,
+      validation: await backupApplicationService.exportToFile(path, undefined, rendererSettings),
+    }
   }
 }

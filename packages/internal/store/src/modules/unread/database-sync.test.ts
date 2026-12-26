@@ -11,7 +11,7 @@ afterEach(() => {
   useUnreadStore.setState({ data: {} })
 })
 describe("database unread calibration", () => {
-  it.each([true, false])("notifies Electron after persisting bulk read=%s", async (read) => {
+  it.each([true, false])("delegates to Electron for bulk read=%s", async (read) => {
     const patch = vi.spyOn(EntryService, "patchMany").mockResolvedValue()
     const invoke = vi.fn().mockResolvedValue(undefined)
     vi.stubGlobal("window", { electron: { ipcRenderer: { invoke } } })
@@ -24,13 +24,12 @@ describe("database unread calibration", () => {
     } else {
       await unreadSyncService.markFeedAsUnread("feed")
     }
-    expect(patch).toHaveBeenCalledWith({
+    expect(patch).not.toHaveBeenCalled()
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("db.updateBulkReadStatus", {
       feedIds: ["feed"],
-      entry: { read },
+      read,
       time: read ? { startTime: 10, endTime: 20 } : undefined,
     })
-    expect(invoke).toHaveBeenCalledExactlyOnceWith("db.notifyBulkReadChanged", ["feed"])
-    expect(patch.mock.invocationCallOrder[0]).toBeLessThan(invoke.mock.invocationCallOrder[0]!)
   })
 
   it("replaces cached counts, including a source becoming fully read or unsubscribed", async () => {

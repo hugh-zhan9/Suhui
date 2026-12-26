@@ -215,7 +215,8 @@ export class EntryQueryService {
           where: (state, { inArray }) => inArray(state.entryId, entryIds),
         }),
         db.query.entryTagsTable.findMany({
-          where: (tag, { inArray }) => inArray(tag.entryId, entryIds),
+          where: (tag, { inArray, and, isNull }) =>
+            and(inArray(tag.entryId, entryIds), isNull(tag.deletedAt)),
         }),
       ])
       const stateByEntry = new Map(states.map((state) => [state.entryId, state]))
@@ -246,7 +247,8 @@ export class EntryQueryService {
         where: (state, { inArray }) => inArray(state.entryId, allMemberIds),
       }),
       db.query.entryTagsTable.findMany({
-        where: (tag, { inArray }) => inArray(tag.entryId, allMemberIds),
+        where: (tag, { inArray, and, isNull }) =>
+          and(inArray(tag.entryId, allMemberIds), isNull(tag.deletedAt)),
       }),
     ])
     const stateByEntry = new Map(states.map((state) => [state.entryId, state]))
@@ -297,7 +299,8 @@ export class EntryQueryService {
               and(inArray(collection.entryId, candidateEntryIds), isNull(collection.deletedAt)),
           }),
           db.query.readingQueueTable.findMany({
-            where: (queue, { inArray }) => inArray(queue.entryId, candidateEntryIds),
+            where: (queue, { inArray, and, isNull }) =>
+              and(inArray(queue.entryId, candidateEntryIds), isNull(queue.deletedAt)),
           }),
           db.query.entryNotesTable.findMany({
             where: (note, { inArray, isNull, and }) =>

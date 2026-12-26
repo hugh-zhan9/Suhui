@@ -23,7 +23,7 @@ for (const migration of sqliteMigrations) {
 const sqliteDb = drizzle(async (query, params) => {
   const statement = raw.prepare(query)
   statement.setReturnArrays(true)
-  return { rows: statement.all(...(params as never[])) as unknown[][] }
+  return { rows: statement.all(...(params as never[])) }
 })
 
 const note = (id: string, updatedAt: number, entryId = "e1", deletedAt: number | null = null) => {

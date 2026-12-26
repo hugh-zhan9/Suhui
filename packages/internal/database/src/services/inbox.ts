@@ -5,6 +5,7 @@ import { inboxesTable } from "../schemas"
 import type { InboxSchema } from "../schemas/types"
 import type { Resetable } from "./internal/base"
 import { conflictUpdateAllExcept } from "./internal/utils"
+import { writeRows } from "./internal/write"
 
 class InboxServiceStatic implements Resetable {
   async purgeAllForMaintenance() {
@@ -16,11 +17,12 @@ class InboxServiceStatic implements Resetable {
   }
 
   async deleteById(id: string) {
-    await db
-      .update(inboxesTable)
-      .set({ deletedAt: Date.now() })
-      .where(and(eq(inboxesTable.id, id), isNull(inboxesTable.deletedAt)))
-      .execute()
+    await writeRows(inboxesTable, (tx) =>
+      tx
+        .update(inboxesTable)
+        .set({ deletedAt: Date.now() })
+        .where(and(eq(inboxesTable.id, id), isNull(inboxesTable.deletedAt))),
+    )
   }
 
   getInboxAll() {
@@ -31,13 +33,15 @@ class InboxServiceStatic implements Resetable {
 
   async upsertMany(inboxes: InboxSchema[]) {
     if (inboxes.length === 0) return
-    await db
-      .insert(inboxesTable)
-      .values(inboxes)
-      .onConflictDoUpdate({
-        target: [inboxesTable.id],
-        set: conflictUpdateAllExcept(inboxesTable, ["id"]),
-      })
+    await writeRows(inboxesTable, (tx) =>
+      tx
+        .insert(inboxesTable)
+        .values(inboxes)
+        .onConflictDoUpdate({
+          target: [inboxesTable.id],
+          set: conflictUpdateAllExcept(inboxesTable, ["id"]),
+        }),
+    )
   }
 }
 

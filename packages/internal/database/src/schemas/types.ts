@@ -22,6 +22,9 @@ import type {
   readingQueueTable,
   vocabItemsTable,
   vocabContextsTable,
+  syncChangeLogTable,
+  replicaOutboxTable,
+  syncPeerStateTable,
   xEntryRepliesTable,
 } from "."
 
@@ -58,6 +61,9 @@ export type EntryHighlightSchema = typeof entryHighlightsTable.$inferInsert
 export type ReadingQueueSchema = typeof readingQueueTable.$inferInsert
 export type VocabItemSchema = typeof vocabItemsTable.$inferInsert
 export type VocabContextSchema = typeof vocabContextsTable.$inferInsert
+export type SyncChangeLogSchema = typeof syncChangeLogTable.$inferInsert
+export type ReplicaOutboxSchema = typeof replicaOutboxTable.$inferInsert
+export type SyncPeerStateSchema = typeof syncPeerStateTable.$inferInsert
 export type XEntryReplySchema = typeof xEntryRepliesTable.$inferInsert
 
 export type MediaModel = {

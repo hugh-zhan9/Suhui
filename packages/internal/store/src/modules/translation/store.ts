@@ -14,6 +14,7 @@ import { TRANSLATION_PROGRESS_CHANNEL } from "@suhui/shared/translation"
 
 import type { Hydratable, Resetable } from "../../lib/base"
 import { createImmerSetter, createTransaction, createZustandStore } from "../../lib/helper"
+import { getLocalWriteIpc } from "../../runtime/local-write-ipc"
 import type { EntryTranslation, TranslationField } from "./types"
 import { translationFields } from "./types"
 
@@ -128,8 +129,13 @@ class TranslationActions implements Hydratable, Resetable {
   async upsertMany(translations: TranslationModel[]) {
     this.upsertManyInSession(translations)
 
+    const ipc = getLocalWriteIpc()
     await Promise.all(
-      translations.map((translation) => TranslationService.insertTranslation(translation)),
+      translations.map((translation) =>
+        ipc
+          ? ipc.invoke("db.insertTranslation", translation)
+          : TranslationService.insertTranslation(translation),
+      ),
     )
   }
 

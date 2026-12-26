@@ -1,36 +1,48 @@
-import { and, count, desc, eq, gte } from "drizzle-orm"
+import { and, count, desc, eq, gte, isNull } from "drizzle-orm"
 
 import { db } from "../db"
 import { readingQueueTable } from "../schemas"
 import type { ReadingQueueSchema } from "../schemas/types"
+import { writeRows } from "./internal/write"
 
 class ReadingQueueServiceStatic {
   get(entryId: string) {
-    return db.query.readingQueueTable.findFirst({ where: eq(readingQueueTable.entryId, entryId) })
+    return db.query.readingQueueTable.findFirst({
+      where: and(eq(readingQueueTable.entryId, entryId), isNull(readingQueueTable.deletedAt)),
+    })
   }
 
   async upsert(item: ReadingQueueSchema) {
-    await db
-      .insert(readingQueueTable)
-      .values(item)
-      .onConflictDoUpdate({
-        target: readingQueueTable.entryId,
-        set: {
-          status: item.status,
-          addedAt: item.addedAt,
-          completedAt: item.completedAt,
-          updatedAt: item.updatedAt,
-        },
-      })
+    await writeRows(readingQueueTable, (tx) =>
+      tx
+        .insert(readingQueueTable)
+        .values({ ...item, deletedAt: null })
+        .onConflictDoUpdate({
+          target: readingQueueTable.entryId,
+          set: {
+            status: item.status,
+            addedAt: item.addedAt,
+            completedAt: item.completedAt,
+            updatedAt: item.updatedAt,
+            deletedAt: null,
+          },
+        }),
+    )
   }
 
   async remove(entryId: string) {
-    await db.delete(readingQueueTable).where(eq(readingQueueTable.entryId, entryId))
+    const now = Date.now()
+    await writeRows(readingQueueTable, (tx) =>
+      tx
+        .update(readingQueueTable)
+        .set({ deletedAt: now, updatedAt: now })
+        .where(and(eq(readingQueueTable.entryId, entryId), isNull(readingQueueTable.deletedAt))),
+    )
   }
 
   list(status: "pending" | "completed", limit = 100) {
     return db.query.readingQueueTable.findMany({
-      where: eq(readingQueueTable.status, status),
+      where: and(eq(readingQueueTable.status, status), isNull(readingQueueTable.deletedAt)),
       orderBy:
         status === "pending"
           ? desc(readingQueueTable.addedAt)
@@ -41,7 +53,7 @@ class ReadingQueueServiceStatic {
 
   completedSince(since: number) {
     return db.query.readingQueueTable.findMany({
-      where: gte(readingQueueTable.completedAt, since),
+      where: and(gte(readingQueueTable.completedAt, since), isNull(readingQueueTable.deletedAt)),
       columns: { entryId: true, completedAt: true },
     })
   }
@@ -52,6 +64,7 @@ class ReadingQueueServiceStatic {
       .from(readingQueueTable)
       .where(
         and(
+          isNull(readingQueueTable.deletedAt),
           eq(readingQueueTable.status, status),
           status === "completed" && since !== undefined
             ? gte(readingQueueTable.completedAt, since)

@@ -12,7 +12,7 @@ import * as sqliteSchema from "../schemas/sqlite"
 /**
  * 把 drizzle-kit 生成的 sqlite 迁移链完整应用到内存库，验证：
  * 1. 全部语句在真实 SQLite 引擎上可执行
- * 2. 27 张表齐全，且与 schemas/sqlite.ts 的定义一致
+ * 2. 34 张表齐全，且与 schemas/sqlite.ts 的定义一致
  * 3. 经 drizzle 的 sqlite 方言能真实读写
  *
  * 这里用 Node 内置的 node:sqlite 而不是 better-sqlite3：后者的二进制按 Electron
@@ -62,7 +62,7 @@ describe("sqlite 迁移链", () => {
 
     expect(applied).toBeGreaterThanOrEqual(1)
     // 断言基线确实建出了库，而不是空跑
-    expect(listTables(db).length).toBeGreaterThanOrEqual(27)
+    expect(listTables(db).length).toBeGreaterThanOrEqual(34)
     db.close()
   })
 
@@ -75,16 +75,53 @@ describe("sqlite 迁移链", () => {
     }
   })
 
-  it("迁移后的表集合覆盖 schema 定义的全部 27 张表", () => {
+  it("迁移后的表集合覆盖 schema 定义的全部 34 张表", () => {
     const db = new DatabaseSync(":memory:")
     applyMigrations(db)
 
     const actual = listTables(db)
     const expected = schemaTableNames()
 
-    expect(expected.length).toBeGreaterThanOrEqual(27)
+    expect(expected.length).toBeGreaterThanOrEqual(34)
     expect(actual).toEqual(expect.arrayContaining(expected))
     db.close()
+  })
+
+  it("creates the sync indexes and defaults without dropping pending operations", () => {
+    const raw = new DatabaseSync(":memory:")
+    applyMigrations(raw)
+    raw.exec(`
+      INSERT INTO sync_peer_state (key, updated_at) VALUES ('hub', 1755648000000);
+      INSERT INTO replica_outbox (op_id, op_type, entity_key, payload_json, hlc, created_at, updated_at)
+        VALUES ('op1', 'read', 'e1', '{}', '1755648000000:0:node', 1755648000000, 1755648000000);
+      INSERT INTO sync_change_log (seq, entity, entity_key, action, hlc, origin_node_id, created_at)
+        VALUES (4294967297, 'entry', 'e1', 'upsert', '1755648000000:0:node', 'node', 1755648000000);
+    `)
+    expect(listTables(raw)).toContain("pending_sync_ops")
+    expect(raw.prepare("SELECT * FROM sync_peer_state").get()).toMatchObject({
+      hub_epoch: 1,
+      current_seq: 0,
+      last_applied_seq: 0,
+    })
+    expect(raw.prepare("SELECT * FROM replica_outbox").get()).toMatchObject({
+      status: "pending",
+      retry_count: 0,
+      next_retry_at: 0,
+    })
+    expect(raw.prepare("SELECT seq FROM sync_change_log").get()).toMatchObject({ seq: 4294967297 })
+    expect(
+      raw
+        .prepare("PRAGMA index_info(idx_sync_change_log_entity_key)")
+        .all()
+        .map((row) => row.name),
+    ).toEqual(["entity", "entity_key"])
+    expect(
+      raw
+        .prepare("PRAGMA index_info(idx_replica_outbox_status_retry)")
+        .all()
+        .map((row) => row.name),
+    ).toEqual(["status", "next_retry_at"])
+    raw.close()
   })
 
   it("经 drizzle sqlite 方言可读写，且时间戳是 number", async () => {
@@ -209,7 +246,7 @@ describe("sqlite 迁移账本", () => {
 
     const tables = listTables(db)
     expect(tables).toContain(ledger)
-    expect(tables.filter((t) => t !== ledger).length).toBeGreaterThanOrEqual(27)
+    expect(tables.filter((t) => t !== ledger).length).toBeGreaterThanOrEqual(34)
     db.close()
   })
 

@@ -520,6 +520,33 @@ export async function migrateMainDB(handles = activeHandles) {
     `ALTER TABLE lists ADD COLUMN IF NOT EXISTS deleted_at bigint;`,
     `ALTER TABLE entries ADD COLUMN IF NOT EXISTS deleted_at bigint;`,
     `ALTER TABLE collections ADD COLUMN IF NOT EXISTS deleted_at bigint;`,
+    `ALTER TABLE entries ADD COLUMN IF NOT EXISTS read_updated_at bigint;`,
+    `ALTER TABLE entries ADD COLUMN IF NOT EXISTS local_synced_at bigint;`,
+    `ALTER TABLE collections ADD COLUMN IF NOT EXISTS updated_at bigint;`,
+    `ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS updated_at bigint;`,
+    `ALTER TABLE lists ADD COLUMN IF NOT EXISTS updated_at bigint;`,
+    `ALTER TABLE reading_queue ADD COLUMN IF NOT EXISTS deleted_at bigint;`,
+    `ALTER TABLE entry_tags ADD COLUMN IF NOT EXISTS updated_at bigint;`,
+    `ALTER TABLE entry_tags ADD COLUMN IF NOT EXISTS deleted_at bigint;`,
+    `ALTER TABLE content_cluster_exclusions ADD COLUMN IF NOT EXISTS updated_at bigint;`,
+    `ALTER TABLE content_cluster_exclusions ADD COLUMN IF NOT EXISTS deleted_at bigint;`,
+    `CREATE TABLE IF NOT EXISTS sync_change_log (
+      seq bigint primary key, entity text not null, entity_key text not null,
+      action text not null, hlc text not null, origin_node_id text not null, created_at bigint not null
+    );`,
+    `CREATE INDEX IF NOT EXISTS idx_sync_change_log_entity_key ON sync_change_log(entity, entity_key);`,
+    `CREATE TABLE IF NOT EXISTS replica_outbox (
+      op_id text primary key, op_type text not null, entity_key text not null, payload_json text not null,
+      hlc text not null, base_updated_at bigint, status text not null default 'pending',
+      retry_count integer not null default 0, next_retry_at bigint not null default 0,
+      last_error text, created_at bigint not null, updated_at bigint not null
+    );`,
+    `CREATE INDEX IF NOT EXISTS idx_replica_outbox_status_retry ON replica_outbox(status, next_retry_at);`,
+    `CREATE TABLE IF NOT EXISTS sync_peer_state (
+      key text primary key, cluster_server_id text, node_id text, hub_epoch integer not null default 1,
+      current_seq bigint not null default 0, last_applied_seq bigint not null default 0,
+      last_synced_at bigint, last_error text, updated_at bigint not null
+    );`,
     `CREATE TABLE IF NOT EXISTS vocab_items (\n` +
       `id text primary key,\n` +
       `lang text not null,\n` +

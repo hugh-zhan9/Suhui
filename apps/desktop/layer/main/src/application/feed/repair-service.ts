@@ -1,9 +1,11 @@
-import { runInMainTransaction } from "@suhui/database/db.main"
 import type { EntrySchema } from "@suhui/database/schemas/types"
 import { entriesTable, feedsTable } from "@suhui/database/schemas/index"
 import { sanitizeEntryJsonFields } from "@suhui/database/services/entry"
 import { and, eq, isNull } from "drizzle-orm"
 
+import { isReplica } from "~/application/sync/replica-config"
+import { replicaCoordinator } from "~/application/sync/replica-coordinator"
+import { syncTransaction } from "~/application/sync/sync-bridge"
 import {
   buildExistingEntryReuseIndex,
   buildRefreshedFeed,
@@ -72,7 +74,7 @@ export const selectMissingRepairEntries = (
 }
 
 const saveRepair = async (original: RepairFeed, preview: Preview) => {
-  const addedIds = await runInMainTransaction(async (tx) => {
+  const addedIds = await syncTransaction(async (tx, changes) => {
     const current = await tx.query.feedsTable.findFirst({
       where: (t) => and(eq(t.id, original.id), isNull(t.deletedAt)),
     })
@@ -114,6 +116,9 @@ const saveRepair = async (original: RepairFeed, preview: Preview) => {
         updatedAt: Date.now(),
       })
       .where(eq(feedsTable.id, original.id))
+    changes.push({ entity: "feeds", entityKey: original.id, action: "upsert" })
+    for (const { id } of inserted)
+      changes.push({ entity: "entries", entityKey: id, action: "upsert" })
     return inserted.map((entry) => entry.id)
   })
   // The source repair is committed even if an optional reading rule fails.
@@ -150,6 +155,14 @@ export class FeedRepairService {
   }
 
   repair(feedId: string) {
+    if (isReplica())
+      return replicaCoordinator.proxy<{
+        feedId: string
+        previousUrl: string
+        url: string
+        added: number
+        warning?: string
+      }>(`/api/feeds/${encodeURIComponent(feedId)}/repair`)
     if (typeof feedId !== "string" || !feedId.trim())
       return Promise.reject(new Error("订阅 ID 不能为空"))
     const existing = this.requests.get(feedId)

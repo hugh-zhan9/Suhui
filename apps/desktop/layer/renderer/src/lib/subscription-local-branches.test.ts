@@ -1,4 +1,6 @@
 import { FeedViewType } from "@suhui/constants"
+import { SubscriptionService } from "@suhui/database/services/subscription"
+import { listActions } from "@suhui/store/list/store"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 const {
@@ -116,8 +118,6 @@ describe("subscription local branches", () => {
       new Error("should not call remote categories.update"),
     )
 
-    // runtimeClient 在桌面端一律走主进程 IPC；这里只需存在 invoke，
-    // 断言的是「不碰远端 api()」而不是 IPC 的返回值。
     ipcInvokeMock.mockReset()
     ipcInvokeMock.mockResolvedValue(undefined)
     ;(globalThis as any).window = {
@@ -141,6 +141,32 @@ describe("subscription local branches", () => {
     ])
   })
 
+  it("persists lists and their subscription changes through IPC", async () => {
+    const view = FeedViewType.Articles
+    await listActions.upsertMany([
+      { id: "l1", title: "Reading", type: "list", view, feedIds: ["feed-a"] },
+    ])
+    await subscriptionActions.upsertMany([
+      { type: "list", listId: "l1", isPrivate: false, userId: "local", view },
+    ])
+    await subscriptionSyncService.changeListView({ listId: "l1", view: FeedViewType.Notifications })
+    expect(ipcInvokeMock).toHaveBeenCalledTimes(3)
+    expect(ipcInvokeMock).toHaveBeenNthCalledWith(1, "db.upsertLists", [
+      expect.objectContaining({ id: "l1", feedIds: '["feed-a"]' }),
+    ])
+    expect(ipcInvokeMock).toHaveBeenNthCalledWith(2, "db.upsertSubscriptions", [
+      expect.objectContaining({ id: "list/l1" }),
+    ])
+    expect(ipcInvokeMock).toHaveBeenNthCalledWith(
+      3,
+      "db.updateSubscription",
+      "list/l1",
+      expect.objectContaining({ view: FeedViewType.Notifications }),
+    )
+    expect(SubscriptionService.patch).not.toHaveBeenCalled()
+    expect(SubscriptionService.upsertMany).not.toHaveBeenCalled()
+  })
+
   it("本地模式 batchUpdateSubscription 不应请求远端", async () => {
     await expect(
       subscriptionSyncService.batchUpdateSubscription({
@@ -161,6 +187,8 @@ describe("subscription local branches", () => {
       }),
     ).resolves.toBeUndefined()
 
+    expect(SubscriptionService.patchMany).not.toHaveBeenCalled()
+    expect(ipcInvokeMock).toHaveBeenCalledTimes(1)
     expect(remoteCategoryDeleteMock).not.toHaveBeenCalled()
   })
 
@@ -173,6 +201,8 @@ describe("subscription local branches", () => {
       }),
     ).resolves.toBeUndefined()
 
+    expect(SubscriptionService.patchMany).not.toHaveBeenCalled()
+    expect(ipcInvokeMock).toHaveBeenCalledTimes(1)
     expect(remoteCategoryUpdateMock).not.toHaveBeenCalled()
   })
 

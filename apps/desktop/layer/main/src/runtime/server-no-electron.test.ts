@@ -17,7 +17,6 @@ it("keeps shared server modules free of Electron imports", () => {
     "logger.ts",
     "manager/db.ts",
     "manager/feed-refresh.ts",
-    "manager/sync-applier.ts",
     "manager/refresh-audit-log.ts",
     "manager/local-feed-refresh-events.ts",
     "ipc/services/feed-fetch.ts",

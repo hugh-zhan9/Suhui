@@ -3,6 +3,7 @@ import { InboxService } from "@suhui/database/services/inbox"
 
 import type { Hydratable, Resetable } from "../../lib/base"
 import { createImmerSetter, createTransaction, createZustandStore } from "../../lib/helper"
+import { getLocalWriteIpc } from "../../runtime/local-write-ipc"
 import type { InboxModel } from "./types"
 
 interface InboxState {
@@ -45,10 +46,12 @@ class InboxActions implements Hydratable, Resetable {
     tx.store(() => {
       this.upsertManyInSession(inboxes)
     })
-    tx.persist(() => {
-      return InboxService.upsertMany(inboxes)
+    tx.persist(async () => {
+      const ipc = getLocalWriteIpc()
+      if (ipc) await ipc.invoke("db.upsertInboxes", inboxes)
+      else await InboxService.upsertMany(inboxes)
     })
-    tx.run()
+    await tx.run()
   }
 
   deleteById(id: string) {
@@ -88,8 +91,12 @@ class InboxSyncService {
     tx.store(async () => {
       await inboxActions.upsertManyInSession([newInbox])
     })
-    tx.persist(() => InboxService.upsertMany([newInbox]))
-    tx.rollback(() => inboxActions.upsertMany([existingInbox]))
+    tx.persist(async () => {
+      const ipc = getLocalWriteIpc()
+      if (ipc) await ipc.invoke("db.upsertInboxes", [newInbox])
+      else await InboxService.upsertMany([newInbox])
+    })
+    tx.rollback(() => inboxActions.upsertManyInSession([existingInbox]))
     await tx.run()
   }
 }

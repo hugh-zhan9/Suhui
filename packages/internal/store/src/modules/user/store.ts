@@ -6,6 +6,7 @@ import { UserService } from "@suhui/database/services/user"
 import { authClient } from "../../context"
 import type { Hydratable, Resetable } from "../../lib/base"
 import { createImmerSetter, createTransaction, createZustandStore } from "../../lib/helper"
+import { getLocalWriteIpc } from "../../runtime/local-write-ipc"
 import { apiMorph } from "../../morph/api"
 import type { UserProfileEditable } from "./types"
 
@@ -235,9 +236,12 @@ class UserActions implements Hydratable, Resetable {
     const tx = createTransaction()
     tx.store(() => this.upsertManyInSession(users))
     const { whoami } = useUserStore.getState()
-    tx.persist(() =>
-      UserService.upsertMany(users.map((user) => ({ ...user, isMe: whoami?.id === user.id }))),
-    )
+    tx.persist(async () => {
+      const rows = users.map((user) => ({ ...user, isMe: whoami?.id === user.id }))
+      const ipc = getLocalWriteIpc()
+      if (ipc) await ipc.invoke("db.upsertUsers", rows)
+      else await UserService.upsertMany(rows)
+    })
     await tx.run()
   }
 
@@ -250,7 +254,11 @@ class UserActions implements Hydratable, Resetable {
         state.roleEndAt = null
       })
     })
-    tx.persist(() => UserService.removeCurrentUser())
+    tx.persist(async () => {
+      const ipc = getLocalWriteIpc()
+      if (ipc) await ipc.invoke("db.removeCurrentUser")
+      else await UserService.removeCurrentUser()
+    })
     await tx.run()
   }
 }

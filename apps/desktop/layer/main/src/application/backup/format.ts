@@ -13,6 +13,7 @@ export const backupEntities = [
   "unread",
   "users",
   "entries",
+  "x_entry_replies",
   "collections",
   "summaries",
   "translations",

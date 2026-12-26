@@ -11,6 +11,30 @@ import type * as sqliteSchema from "./sqlite"
  * 这里逐表断言 $inferSelect 与 $inferInsert 双向可赋值（即类型等价）。
  */
 describe("两个方言的推导类型等价", () => {
+  it("syncChangeLog", () => {
+    expectTypeOf<typeof sqliteSchema.syncChangeLogTable.$inferSelect>().toEqualTypeOf<
+      typeof pgSchema.syncChangeLogTable.$inferSelect
+    >()
+    expectTypeOf<typeof sqliteSchema.syncChangeLogTable.$inferInsert>().toEqualTypeOf<
+      typeof pgSchema.syncChangeLogTable.$inferInsert
+    >()
+  })
+  it("replicaOutbox", () => {
+    expectTypeOf<typeof sqliteSchema.replicaOutboxTable.$inferSelect>().toEqualTypeOf<
+      typeof pgSchema.replicaOutboxTable.$inferSelect
+    >()
+    expectTypeOf<typeof sqliteSchema.replicaOutboxTable.$inferInsert>().toEqualTypeOf<
+      typeof pgSchema.replicaOutboxTable.$inferInsert
+    >()
+  })
+  it("syncPeerState", () => {
+    expectTypeOf<typeof sqliteSchema.syncPeerStateTable.$inferSelect>().toEqualTypeOf<
+      typeof pgSchema.syncPeerStateTable.$inferSelect
+    >()
+    expectTypeOf<typeof sqliteSchema.syncPeerStateTable.$inferInsert>().toEqualTypeOf<
+      typeof pgSchema.syncPeerStateTable.$inferInsert
+    >()
+  })
   it("translation batches", () => {
     expectTypeOf<typeof sqliteSchema.translationBatchesTable.$inferSelect>().toEqualTypeOf<
       typeof pgSchema.translationBatchesTable.$inferSelect

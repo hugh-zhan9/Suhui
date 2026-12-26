@@ -9,6 +9,11 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { insertMissingHistoryArticles } from "./history-service"
 
 const mocks = vi.hoisted(() => ({ db: undefined as unknown, process: vi.fn(async () => {}) }))
+vi.mock("@suhui/database/db", () => ({
+  get db() {
+    return mocks.db
+  },
+}))
 vi.mock("~/manager/db", () => ({ DBManager: { getDB: () => mocks.db } }))
 vi.mock("../local-reading/pipeline", () => ({
   localReadingPipeline: { processNewEntries: mocks.process },

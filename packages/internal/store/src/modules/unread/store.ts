@@ -7,6 +7,7 @@ import { isEqual } from "es-toolkit"
 
 import { api } from "../../context"
 import { runtimeClient } from "../../runtime"
+import { getLocalWriteIpc } from "../../runtime/local-write-ipc"
 import {
   markUnreadHydrateDirty,
   reconcileHydratedUnread,
@@ -158,15 +159,9 @@ class UnreadSyncService {
         }
       }
 
-      await EntryService.patchMany({
-        feedIds: ids,
-        entry: { read },
-        time,
-      })
-      const ipc = typeof window === "undefined" ? undefined : (window as any).electron?.ipcRenderer
-      if (ipc) {
-        await Promise.resolve(ipc.invoke("db.notifyBulkReadChanged", ids)).catch(() => undefined)
-      }
+      const ipc = getLocalWriteIpc()
+      if (ipc) await ipc.invoke("db.updateBulkReadStatus", { feedIds: ids, read, time })
+      else await EntryService.patchMany({ feedIds: ids, entry: { read }, time })
     })
 
     ids.forEach((id) => {

@@ -11,9 +11,8 @@ import { RemoteServerManager } from "~/remote/manager"
 
 import { entryApplicationService } from "./service"
 
-const { database, syncLoggerRecord } = vi.hoisted(() => ({
+const { database } = vi.hoisted(() => ({
   database: { db: undefined as any },
-  syncLoggerRecord: vi.fn(),
 }))
 
 vi.mock("@suhui/database/db", () => ({
@@ -28,14 +27,6 @@ vi.mock("~/manager/db", () => ({
     waitUntilUsable: async () => {},
     runTrackedOperation: <T>(operation: () => Promise<T>) => operation(),
   },
-}))
-
-vi.mock("~/manager/sync-logger", () => ({
-  syncLogger: { record: syncLoggerRecord },
-}))
-
-vi.mock("~/manager/sync-applier", () => ({
-  drainPendingOps: vi.fn(async () => {}),
 }))
 
 vi.mock("~/manager/refresh-audit-log", () => ({
@@ -151,7 +142,6 @@ function getReadMap(ids: string[]) {
 
 beforeEach(() => {
   setRuntimeDbType("sqlite")
-  syncLoggerRecord.mockReset()
   raw.exec(
     "DELETE FROM content_cluster_members; DELETE FROM content_clusters; DELETE FROM entries; DELETE FROM feeds;",
   )
@@ -200,16 +190,7 @@ describe("EntryApplicationService.updateReadStatus", () => {
       "e-deleted": false,
       "e-other": false,
     })
-    expect(syncLoggerRecord).toHaveBeenCalledTimes(3)
-    expect(syncLoggerRecord.mock.calls.map(([op]) => op)).toEqual(
-      expect.arrayContaining([
-        { type: "entry.mark_read", entityType: "entry", entityId: "e-following" },
-        { type: "entry.mark_read", entityType: "entry", entityId: "e-foryou" },
-        { type: "entry.mark_read", entityType: "entry", entityId: "e-bookmarks" },
-      ]),
-    )
 
-    syncLoggerRecord.mockClear()
     const unreadAffected = await entryApplicationService.updateReadStatus({
       entryIds: ["e-foryou"],
       read: false,
@@ -226,13 +207,6 @@ describe("EntryApplicationService.updateReadStatus", () => {
       "e-deleted": false,
       "e-other": false,
     })
-    expect(syncLoggerRecord.mock.calls.map(([op]) => op)).toEqual(
-      expect.arrayContaining([
-        { type: "entry.mark_unread", entityType: "entry", entityId: "e-following" },
-        { type: "entry.mark_unread", entityType: "entry", entityId: "e-foryou" },
-        { type: "entry.mark_unread", entityType: "entry", entityId: "e-bookmarks" },
-      ]),
-    )
   })
 
   it("syncs read and unread state across all non-deleted siblings in content_cluster_members for RSS clusters", async () => {
@@ -337,7 +311,6 @@ describe("EntryApplicationService.updateReadStatus", () => {
       await entryApplicationService.updateReadStatus({ entryIds: ["e-del"], read: true }),
     ).toEqual([])
     expect(getReadMap(["e-del", "e-live"])).toEqual({ "e-del": false, "e-live": false })
-    expect(syncLoggerRecord).not.toHaveBeenCalled()
   })
 
   it("broadcasts all expanded sibling entryIds through DbService.updateReadStatus and Remote /api/entries/read", async () => {

@@ -8,6 +8,7 @@ import {
   entryUserStateTable,
 } from "../schemas"
 import type { EntryRuleApplicationSchema, EntryRuleSchema, EntryTagSchema } from "../schemas/types"
+import { writeRows } from "./internal/write"
 
 class EntryRuleServiceStatic {
   getActiveRules() {
@@ -27,27 +28,31 @@ class EntryRuleServiceStatic {
   }
 
   async upsertRule(rule: EntryRuleSchema) {
-    await db
-      .insert(entryRulesTable)
-      .values(rule)
-      .onConflictDoUpdate({
-        target: entryRulesTable.id,
-        set: {
-          name: rule.name,
-          enabled: rule.enabled,
-          feedIds: rule.feedIds,
-          titleKeywords: rule.titleKeywords,
-          actions: rule.actions,
-          version: rule.version,
-          updatedAt: rule.updatedAt,
-          deletedAt: rule.deletedAt,
-        },
-      })
+    await writeRows(entryRulesTable, (tx) =>
+      tx
+        .insert(entryRulesTable)
+        .values(rule)
+        .onConflictDoUpdate({
+          target: entryRulesTable.id,
+          set: {
+            name: rule.name,
+            enabled: rule.enabled,
+            feedIds: rule.feedIds,
+            titleKeywords: rule.titleKeywords,
+            actions: rule.actions,
+            version: rule.version,
+            updatedAt: rule.updatedAt,
+            deletedAt: rule.deletedAt,
+          },
+        }),
+    )
   }
 
   async recordApplications(applications: EntryRuleApplicationSchema[]) {
     if (applications.length === 0) return
-    await db.insert(entryRuleApplicationsTable).values(applications).onConflictDoNothing()
+    await writeRows(entryRuleApplicationsTable, (tx) =>
+      tx.insert(entryRuleApplicationsTable).values(applications).onConflictDoNothing(),
+    )
   }
 
   getApplications(ruleId: string, ruleVersion: number, entryIds: string[]) {
@@ -63,28 +68,49 @@ class EntryRuleServiceStatic {
 
   async addTags(tags: EntryTagSchema[]) {
     if (tags.length === 0) return
-    await db.insert(entryTagsTable).values(tags).onConflictDoNothing()
+    const now = Date.now()
+    await writeRows(entryTagsTable, (tx) =>
+      tx
+        .insert(entryTagsTable)
+        .values(tags.map((tag) => ({ ...tag, updatedAt: tag.updatedAt ?? now, deletedAt: null })))
+        .onConflictDoUpdate({
+          target: [entryTagsTable.entryId, entryTagsTable.tag],
+          set: { updatedAt: now, deletedAt: null },
+        }),
+    )
   }
 
   getTags(entryIds: string[]) {
     if (entryIds.length === 0) return Promise.resolve([])
     return db.query.entryTagsTable.findMany({
-      where: inArray(entryTagsTable.entryId, entryIds),
+      where: and(inArray(entryTagsTable.entryId, entryIds), isNull(entryTagsTable.deletedAt)),
     })
   }
 
   async setHidden(entryId: string, hidden: boolean, updatedAt: number) {
-    await db.insert(entryUserStateTable).values({ entryId, hidden, updatedAt }).onConflictDoUpdate({
-      target: entryUserStateTable.entryId,
-      set: { hidden, updatedAt },
-    })
+    await writeRows(entryUserStateTable, (tx) =>
+      tx.insert(entryUserStateTable).values({ entryId, hidden, updatedAt }).onConflictDoUpdate({
+        target: entryUserStateTable.entryId,
+        set: { hidden, updatedAt },
+      }),
+    )
   }
 
   async removeTags(entryId: string, tags: string[]) {
     if (tags.length === 0) return
-    await db
-      .delete(entryTagsTable)
-      .where(and(eq(entryTagsTable.entryId, entryId), inArray(entryTagsTable.tag, tags)))
+    const now = Date.now()
+    await writeRows(entryTagsTable, (tx) =>
+      tx
+        .update(entryTagsTable)
+        .set({ deletedAt: now, updatedAt: now })
+        .where(
+          and(
+            eq(entryTagsTable.entryId, entryId),
+            inArray(entryTagsTable.tag, tags),
+            isNull(entryTagsTable.deletedAt),
+          ),
+        ),
+    )
   }
 }
 

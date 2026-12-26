@@ -9,6 +9,8 @@ import path from "pathe"
 import type { ModelResult } from "vscode-languagedetection"
 
 import { entryApplicationService } from "~/application/entry/service"
+import { isReplica } from "~/application/sync/replica-config"
+import { replicaCoordinator } from "~/application/sync/replica-coordinator"
 
 import { detectCodeStringLanguage } from "../../modules/language-detection"
 import { readArticleWithDiagnostics } from "./reader-readability"
@@ -40,6 +42,12 @@ export class ReaderService extends IpcService {
 
     if (!url) {
       return null
+    }
+    if (isReplica() && input.entryId) {
+      const { content } = await replicaCoordinator.proxy<{ content: string | null }>(
+        `/api/entries/${encodeURIComponent(input.entryId)}/readability`,
+      )
+      return content ? { content, correctedPublishedAt: undefined, synced: true } : null
     }
     const result = await readArticleWithDiagnostics(url, input.entryId)
     if (!result) {

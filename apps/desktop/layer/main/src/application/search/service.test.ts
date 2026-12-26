@@ -175,9 +175,10 @@ it("matches live notes, highlights and tags in order and chooses the first match
       deletedAt: 2,
     },
   ])
-  await db
-    .insert(entryTagsTable)
-    .values({ entryId: "annotated", tag: "shared phrase tag", createdAt: 1 })
+  await db.insert(entryTagsTable).values([
+    { entryId: "annotated", tag: "shared phrase tag", createdAt: 1 },
+    { entryId: "annotated", tag: "Deleted annotation", createdAt: 1, updatedAt: 2, deletedAt: 2 },
+  ])
 
   for (const [q, matchFields, snippet] of [
     ["note", ["note"], "Note shared phrase"],

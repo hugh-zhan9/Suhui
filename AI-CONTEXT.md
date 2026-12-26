@@ -1,7 +1,7 @@
 # AI-CONTEXT.md
 
 > 单一事实源（Single Source of Truth）
-> 最后更新时间：2026-12-16（独立纯后台服务器模式 `apps/server` 与零 Electron 运行时解耦；单用户鉴权、服务端全文搜索、远程渐进翻译、笔记高亮汇总与离线增量同步 API；原生 SwiftUI iOS App `apps/ios` 及跨进程端到端联调）
+> 最后更新时间：2026-12-26（双机 Hub/Replica 跨方言异步同步引擎、桌面「多设备同步」设置页、`.suhui-backup` 纳入 `x_entry_replies` 与基线元数据，以及 iOS 按物理节点游标与防旧副本回退的局域网无感切换；已移除旧版 Git 同步原型）
 
 ## 上下文委派策略
 
@@ -117,7 +117,7 @@
 
 ### 5.1) 独立纯后台服务器模式与原生 iOS 端（2026-12-16 已落地）
 
-- **零 Electron 运行时解耦**：`apps/desktop/layer/main/src/runtime/` 抽象 `MainRuntime`（路径、配置、AES-256-GCM 密钥加密、抓源与翻译 fetch、日志、事件广播、PDF 导出）；核心 `application/*`、`remote/*`、`manager/db.ts`、`manager/feed-refresh.ts`、`manager/sync-applier.ts`、`ipc/services/feed-fetch.ts`、`lib/store.ts`、`logger.ts` 均已零 `electron` 依赖，由 `server-no-electron.test.ts` 与 `apps/server/build.mjs` `forbid-electron` 门禁双重守住。
+- **零 Electron 运行时解耦**：`apps/desktop/layer/main/src/runtime/` 抽象 `MainRuntime`（路径、配置、AES-256-GCM 密钥加密、抓源与翻译 fetch、日志、事件广播、PDF 导出）；核心 `application/*`、`remote/*`、`manager/db.ts`、`manager/feed-refresh.ts`、`ipc/services/feed-fetch.ts`、`lib/store.ts`、`logger.ts` 均已零 `electron` 依赖，由 `server-no-electron.test.ts` 与 `apps/server/build.mjs` `forbid-electron` 门禁双重守住。
 - **纯后台服务器（`apps/server`）**：通过 `pnpm build:server` 打包为自包含纯 Node ESM 单文件 `apps/server/dist/index.mjs`（仅 external `better-sqlite3`、`pg`）；默认单文件 SQLite，配置 `DB_CONN` 切 Postgres；内置定时自动刷新、数据目录互斥锁（`.suhui-server.lock`，防止桌面端与后台服务双写同一 SQLite）、`SIGINT`/`SIGTERM` 优雅退出；配套 `Dockerfile.server`、`docker-compose.server.yaml` 与 macOS `launchd` 模板。
 - **单用户鉴权、扫码配对、Bonjour 与全量远程 API（`remote/auth.ts` + `remote/qr.ts` + `remote/bonjour.ts` + `remote/manager.ts`）**：
   - 同时支持 `SUHUI_PASSWORD`（`POST /api/auth/login` 签发 90 天 `shs_` Bearer 会话，仅持久化 SHA-256 hash，带防爆破限流与 `POST /api/auth/logout`）、`SUHUI_AUTH_TOKEN` 静态 Token、一次性 60s SSE Ticket（`POST /api/auth/sse-ticket`），以及一次性 120s 配对码（`POST /api/auth/pair/create`、`POST /api/auth/pair/claim`、仅限本机回环访问的 `GET /pair` 二维码页与 CLI 终端二维码，支持 `SUHUI_PUBLIC_URL` 与 `--no-qr`）；自动广播局域网 Bonjour/mDNS 服务 `_suhui._tcp`（`SUHUI_BONJOUR=0` 可关闭）；未配置鉴权时保持向后兼容，但翻译路由强制要求鉴权或本机直连。
@@ -126,6 +126,14 @@
   - `apps/ios/SuhuiCore`：Swift Package，含全量 `SuhuiAPIClient`（含 `PairingPayload` 解析与 `claimPairingCode`）、`LocalServerBrowser`（`NWBrowser` 局域网 `_suhui._tcp` 自动发现）、流式 `SSEClient`、`KeychainCredentialsStore`、原生 `SQLite3` 离线库与 Outbox 队列、`ImageDiskCache`、与桌面端同口径的 `HighlightAnchor` 及 `SyncEngine`；配套 `apps/ios/scripts/test-live-server.sh` 真实跨进程联调。
   - `apps/ios/SuhuiApp`：通过 `apps/ios/project.yml` + `xcodegen` 生成 `Suhui.xcodeproj`；涵盖扫码一键配对（`AVFoundation` + 系统相机 `suhui://pair` 唤起）、局域网服务器自动发现与手动鉴权、订阅分类管理、文章列表手势、定制混合原生阅读器（桌面同款深色清洗、原生编辑菜单划词高亮/划词翻译/记笔记、渐进式双语/仅译文无抖动插入、离线图片 `suhui-image://` 协议加载、图片放大与 Safari 原文）、稍后读队列、笔记高亮汇总、在线/离线双模搜索、离线缓存与翻译配置管理及 `BGAppRefreshTask`。
 - 部署与运行指南见：[docs/server-and-ios-guide.md](docs/server-and-ios-guide.md)。
+
+### 5.2) 双机 Hub / Replica 跨方言异步同步与 iOS 局域网无感切换（2026-12-26 已落地）
+
+- **星型双机异步同步（SQLite Hub ↔ Postgres Replica）**：支持在设置 →「多设备同步」配置本机角色为 `standalone` / `hub` / `replica`（`apps/desktop/layer/main/src/application/sync/{replica-config,sync-entities,sync-journal,sync-bridge,replica-push-applier,replica-coordinator,sync-events}.ts`，零 `electron` 依赖）。
+  - **双方言底座**：新增 `sync_change_log`（变更指针日志）、`replica_outbox`（副本持久化 FIFO 队列）、`sync_peer_state`（集群 ID / `hubEpoch` / 序号水位），并补齐 `entries.read_updated_at` / `local_synced_at`、`collections/subscriptions/lists/entry_tags/content_cluster_exclusions` 的 `updated_at` 与 `reading_queue/entry_tags/content_cluster_exclusions` 的软删 `deleted_at` 墓碑（SQLite 迁移 `0004_sync_foundation.sql` + Postgres `db.main.ts` 同步更新）；已移除旧版 Git 同步原型（`manager/sync*.ts`、`git-runner.ts`、`sync-proxy.ts`）。
+  - **全写路径收口与防回声**：渲染层残留的直连 SQL 写操作统一经 Main IPC 收口，数据库写服务通过 `packages/internal/database/src/services/internal/write.ts` 的 `writeRows` 统一录制（`standalone` 零开销直通，`hub` 事务内记 `sync_change_log`，`replica` 事务内写 `replica_outbox`，同步回放走 `runWithoutSyncRecording` 防回声）；定时刷新与批量已读跳过未变更记录减少带宽消耗。
+  - **全表冲突语义**：复用现有 Remote HTTP + 共享静态 Token（支持环境变量 `SUHUI_AUTH_TOKEN` 或系统钥匙串加密保存）新增 `/api/replica/handshake|push|changes` 与 SSE `replica.changed`；支持已读 ↔ 未读 LWW、并发改笔记生成 `[同步冲突副本]`（多次离线修改合并防多副本）、生词按 `(lang, lemma)` 归一与 FSRS 幂等复习事件重放、译文与 `readabilityContent` 联合同步、术语表按条目合并、X 推文与 `x_entry_replies` 同步及 `.suhui-backup` 基准备份跨方言导出/恢复（`replace` 继承 `syncBaseline`，`hub` 恢复递增 `hubEpoch`，`replica` 拒绝 `merge`）。副本禁用本地定时抓源，手动刷源/补历史/抓 X 热评与引用文/翻译默认在线代理至主机（本机配了翻译 Key 时离线亦可本地翻译并回传缓存）。
+- **iOS 局域网无感切换防呆**：A/B 共用同一个集群 `serverId` 与静态 Token，`/api/capabilities` 新增物理节点 `nodeId` 与 `replicaLagMs`，`/api/sync/delta` 覆盖 `localSyncedAt >= since` 并携带 `readUpdatedAt`，`/api/sync/read-states` 返回 `readUpdatedAt`，副本追赶期缺失条目返回 HTTP `503 REPLICA_CATCHING_UP` 自动重试；`SuhuiCore`（`SQLiteStore` / `SyncEngine` / `AppState`）按 `nodeId` 维护增量游标并用 `read_updated_at` 防止短暂断联时的旧副本回退已读状态。
 
 ### 6) Release 规则（Desktop）
 

@@ -49,6 +49,7 @@ export const subscriptionsTable = pgTable("subscriptions", {
   deletedAt: bigint("deleted_at", { mode: "number" }),
   type: text("type").notNull().$type<"feed" | "list" | "inbox">(),
   id: text("id").primaryKey(),
+  updatedAt: bigint("updated_at", { mode: "number" }),
 })
 
 export const inboxesTable = pgTable("inboxes", {
@@ -71,6 +72,7 @@ export const listsTable = pgTable("lists", {
   subscriptionCount: integer("subscription_count"),
   purchaseAmount: text("purchase_amount"),
   deletedAt: bigint("deleted_at", { mode: "number" }),
+  updatedAt: bigint("updated_at", { mode: "number" }),
 })
 
 export const unreadTable = pgTable("unread", {
@@ -125,6 +127,8 @@ export const entriesTable = pgTable("entries", {
   sources: jsonb("sources").$type<string[]>(),
   settings: jsonb("settings").$type<EntrySettings>(),
   deletedAt: bigint("deleted_at", { mode: "number" }),
+  readUpdatedAt: bigint("read_updated_at", { mode: "number" }),
+  localSyncedAt: bigint("local_synced_at", { mode: "number" }),
 })
 
 export const collectionsTable = pgTable("collections", {
@@ -133,6 +137,7 @@ export const collectionsTable = pgTable("collections", {
   createdAt: text("created_at"),
   view: integer("view").notNull().$type<FeedViewType>(),
   deletedAt: bigint("deleted_at", { mode: "number" }),
+  updatedAt: bigint("updated_at", { mode: "number" }),
 })
 
 export const summariesTable = pgTable(
@@ -269,6 +274,54 @@ export const pendingSyncOpsTable = pgTable("pending_sync_ops", {
   appliedAt: bigint("applied_at", { mode: "number" }),
 })
 
+export const syncChangeLogTable = pgTable(
+  "sync_change_log",
+  {
+    seq: bigint("seq", { mode: "number" }).primaryKey(),
+    entity: text("entity").notNull(),
+    entityKey: text("entity_key").notNull(),
+    action: text("action").$type<"upsert" | "delete">().notNull(),
+    hlc: text("hlc").notNull(),
+    originNodeId: text("origin_node_id").notNull(),
+    createdAt: bigint("created_at", { mode: "number" }).notNull(),
+  },
+  (table) => [index("idx_sync_change_log_entity_key").on(table.entity, table.entityKey)],
+)
+
+export const replicaOutboxTable = pgTable(
+  "replica_outbox",
+  {
+    opId: text("op_id").primaryKey(),
+    opType: text("op_type").notNull(),
+    entityKey: text("entity_key").notNull(),
+    payloadJson: text("payload_json").notNull(),
+    hlc: text("hlc").notNull(),
+    baseUpdatedAt: bigint("base_updated_at", { mode: "number" }),
+    status: text("status")
+      .$type<"pending" | "acked" | "conflict" | "failed">()
+      .notNull()
+      .default("pending"),
+    retryCount: integer("retry_count").notNull().default(0),
+    nextRetryAt: bigint("next_retry_at", { mode: "number" }).notNull().default(0),
+    lastError: text("last_error"),
+    createdAt: bigint("created_at", { mode: "number" }).notNull(),
+    updatedAt: bigint("updated_at", { mode: "number" }).notNull(),
+  },
+  (table) => [index("idx_replica_outbox_status_retry").on(table.status, table.nextRetryAt)],
+)
+
+export const syncPeerStateTable = pgTable("sync_peer_state", {
+  key: text("key").primaryKey(),
+  clusterServerId: text("cluster_server_id"),
+  nodeId: text("node_id"),
+  hubEpoch: integer("hub_epoch").notNull().default(1),
+  currentSeq: bigint("current_seq", { mode: "number" }).notNull().default(0),
+  lastAppliedSeq: bigint("last_applied_seq", { mode: "number" }).notNull().default(0),
+  lastSyncedAt: bigint("last_synced_at", { mode: "number" }),
+  lastError: text("last_error"),
+  updatedAt: bigint("updated_at", { mode: "number" }).notNull(),
+})
+
 export type EntryRuleActions = {
   markRead?: boolean
   star?: boolean
@@ -306,6 +359,8 @@ export const contentClusterExclusionsTable = pgTable(
     entryId: text("entry_id").primaryKey(),
     fingerprint: text("fingerprint").notNull(),
     createdAt: bigint("created_at", { mode: "number" }).notNull(),
+    updatedAt: bigint("updated_at", { mode: "number" }),
+    deletedAt: bigint("deleted_at", { mode: "number" }),
   },
   (table) => [index("idx_content_cluster_exclusions_fingerprint").on(table.fingerprint)],
 )
@@ -353,6 +408,8 @@ export const entryTagsTable = pgTable(
     entryId: text("entry_id").notNull(),
     tag: text("tag").notNull(),
     createdAt: bigint("created_at", { mode: "number" }).notNull(),
+    updatedAt: bigint("updated_at", { mode: "number" }),
+    deletedAt: bigint("deleted_at", { mode: "number" }),
   },
   (table) => [
     primaryKey({ columns: [table.entryId, table.tag] }),
@@ -400,6 +457,7 @@ export const readingQueueTable = pgTable(
     addedAt: bigint("added_at", { mode: "number" }).notNull(),
     completedAt: bigint("completed_at", { mode: "number" }),
     updatedAt: bigint("updated_at", { mode: "number" }).notNull(),
+    deletedAt: bigint("deleted_at", { mode: "number" }),
   },
   (table) => [
     index("idx_reading_queue_status_added").on(table.status, table.addedAt),

@@ -4,7 +4,16 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
-vi.mock("~/lib/store", () => ({ store: {} }))
+const values = vi.hoisted(() => new Map<string, unknown>())
+vi.mock("~/lib/store", () => ({
+  store: {
+    get store() {
+      return Object.fromEntries(values)
+    },
+    set: (key: string, value: unknown) => values.set(key, value),
+    delete: (key: string) => values.delete(key),
+  },
+}))
 
 import type { BackupRecord } from "./format"
 import { BackupApplicationService } from "./service"
@@ -95,6 +104,59 @@ const feedRecord = (id: string): BackupRecord => ({
 })
 
 describe("BackupApplicationService", () => {
+  it.each(["merge", "replace"] as const)(
+    "restores portable settings in %s without credentials or database overrides",
+    async (mode) => {
+      const directory = await makeTemporaryDirectory()
+      const path = join(directory, "portable.suhui-backup")
+      const storage = new MemoryStorage([])
+      const service = new BackupApplicationService({ storage })
+      const baseline = { clusterServerId: "hub", hubEpoch: 2, baselineSeq: 42 }
+      const glossary = {
+        initialized: true,
+        entries: [
+          {
+            id: "rss",
+            source: "RSS",
+            target: "订阅源",
+            scope: "global",
+            language: "all",
+            enabled: true,
+            updatedAt: "2026-01-01T00:00:00Z",
+          },
+        ],
+      }
+      values.clear()
+      values.set("feedReadability", { a: true, b: false })
+      values.set("syncBaseline", { ...baseline, DB_CONN: "secret" })
+      values.set("translationGlossary", glossary)
+      values.set("translationProviderConfig", { encryptedApiKey: "secret" })
+      values.set("dbConfigOverride", { dbConn: "secret" })
+      values.set("DB_CONN", "secret")
+      values.set("DB_TYPE", "sqlite")
+      await service.exportToFile(path, undefined, { "follow:ui": "{}", "follow:ai": "secret" })
+      const text = await readFile(path, "utf8")
+      expect(text).not.toContain("secret")
+      expect(text).not.toContain("DB_TYPE")
+      values.clear()
+      values.set("feedReadability", { a: false, c: true })
+      values.set("DB_CONN", "local")
+      values.set("DB_TYPE", "postgres")
+      const confirmationToken =
+        mode === "replace" ? (await service.prepareReplace(path)).token : undefined
+      await service.restoreFromFile({ path, mode, confirmationToken })
+      expect(values.get("syncBaseline")).toEqual(baseline)
+      expect(values.get("translationGlossary")).toEqual(glossary)
+      expect(values.get("feedReadability")).toEqual(
+        mode === "merge" ? { a: true, b: false, c: true } : { a: true, b: false },
+      )
+      expect(values.get("rendererSettings")).toEqual({ "follow:ui": "{}" })
+      expect(values.get("DB_CONN")).toBe("local")
+      expect(values.get("DB_TYPE")).toBe("postgres")
+      expect(storage.mainSettingsApplied).toBe(true)
+    },
+  )
+
   it("merge restore upserts without deleting unrelated records", async () => {
     const directory = await makeTemporaryDirectory()
     const source = new MemoryStorage([feedRecord("source")])
@@ -271,7 +333,7 @@ describe("BackupApplicationService", () => {
     expect(target.pendingSettings).toBeNull()
   })
 
-  it("restores legacy v1/v2 bundles lacking vocab records in both merge and replace modes", async () => {
+  it("restores legacy v1/v2/v3 bundles lacking vocab records in both merge and replace modes", async () => {
     const directory = await makeTemporaryDirectory()
     const vocabRecord: BackupRecord = {
       type: "record",
@@ -287,7 +349,7 @@ describe("BackupApplicationService", () => {
       },
     }
 
-    for (const legacyVersion of [1, 2] as const) {
+    for (const legacyVersion of [1, 2, 3] as const) {
       const manifestLine = `${JSON.stringify({
         type: "manifest",
         format: "suhui-backup",
@@ -337,5 +399,33 @@ describe("BackupApplicationService", () => {
       const snapshotText = await readFile(replaced.snapshotPath!, "utf8")
       expect(snapshotText).toContain('"entity":"vocab_items"')
     }
+  })
+
+  it("exports, validates, and restores records containing U+2028/U+2029 line separators", async () => {
+    const directory = await makeTemporaryDirectory()
+    const path = join(directory, "unicode-separators.suhui-backup")
+    const record: BackupRecord = {
+      type: "record",
+      entity: "entries",
+      key: '["entry-sep"]',
+      value: {
+        id: "entry-sep",
+        title: "Before\u2028Middle\u2029After",
+        content: "<p>Line\u2028Break\u2029Paragraph</p>",
+      },
+    }
+    const source = new MemoryStorage([record])
+    const validation = await new BackupApplicationService({
+      storage: source,
+      settings: { read: () => ({}), write: () => {} },
+    }).exportToFile(path)
+    expect(validation.footer.recordCount).toBe(2)
+
+    const target = new MemoryStorage([])
+    await new BackupApplicationService({
+      storage: target,
+      settings: { read: () => ({}), write: () => {} },
+    }).restoreFromFile({ path, mode: "merge" })
+    expect(target.records).toEqual([record])
   })
 })

@@ -14,7 +14,6 @@ const {
   getFeedAll,
   getSubscriptionAll,
   listUnreadCounts,
-  recordSync,
   queryList,
   queryDetail,
 } = vi.hoisted(() => ({
@@ -23,7 +22,6 @@ const {
   getFeedAll: vi.fn(),
   getSubscriptionAll: vi.fn(),
   listUnreadCounts: vi.fn(),
-  recordSync: vi.fn(),
   queryList: vi.fn(),
   queryDetail: vi.fn(),
 }))
@@ -62,12 +60,6 @@ vi.mock("~/manager/db", () => ({
 vi.mock("~/application/unread/service", () => ({
   unreadApplicationService: {
     listUnreadCounts,
-  },
-}))
-
-vi.mock("~/manager/sync-logger", () => ({
-  syncLogger: {
-    record: recordSync,
   },
 }))
 
@@ -375,7 +367,7 @@ describe("AgentApplicationService", () => {
     })
   })
 
-  it("updates read status with normalized ids and sync log records", async () => {
+  it("updates read status with normalized ids", async () => {
     const findMany = vi.fn().mockResolvedValue([{ id: "entry-1" }, { id: "entry-2" }])
     getDB.mockReturnValue({
       query: {
@@ -396,20 +388,9 @@ describe("AgentApplicationService", () => {
       entryIds: ["entry-1", "entry-2"],
       entry: { read: true },
     })
-    expect(recordSync).toHaveBeenCalledTimes(2)
-    expect(recordSync).toHaveBeenNthCalledWith(1, {
-      type: "entry.mark_read",
-      entityType: "entry",
-      entityId: "entry-1",
-    })
-    expect(recordSync).toHaveBeenNthCalledWith(2, {
-      type: "entry.mark_read",
-      entityType: "entry",
-      entityId: "entry-2",
-    })
   })
 
-  it("does not patch or log read status for missing entries", async () => {
+  it("does not patch read status for missing entries", async () => {
     getDB.mockReturnValue({
       query: {
         entriesTable: {
@@ -426,7 +407,6 @@ describe("AgentApplicationService", () => {
 
     expect(result).toEqual({ updated: 0, read: false })
     expect(patchMany).not.toHaveBeenCalled()
-    expect(recordSync).not.toHaveBeenCalled()
   })
 
   it("rejects empty entry ids", async () => {
@@ -437,7 +417,6 @@ describe("AgentApplicationService", () => {
       statusCode: 400,
     })
     expect(patchMany).not.toHaveBeenCalled()
-    expect(recordSync).not.toHaveBeenCalled()
   })
 
   it("rejects too many read status ids before patching", async () => {
@@ -453,7 +432,6 @@ describe("AgentApplicationService", () => {
       statusCode: 400,
     })
     expect(patchMany).not.toHaveBeenCalled()
-    expect(recordSync).not.toHaveBeenCalled()
   })
 
   it("rejects invalid read status payloads before patching", async () => {
@@ -476,6 +454,5 @@ describe("AgentApplicationService", () => {
       statusCode: 400,
     })
     expect(patchMany).not.toHaveBeenCalled()
-    expect(recordSync).not.toHaveBeenCalled()
   })
 })

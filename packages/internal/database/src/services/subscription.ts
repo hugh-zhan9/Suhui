@@ -5,7 +5,7 @@ import { db } from "../db"
 import { feedsTable, subscriptionsTable } from "../schemas"
 import type { SubscriptionSchema } from "../schemas/types"
 import type { Resetable } from "./internal/base"
-import { recordSyncOp } from "./internal/sync-proxy"
+import { writeRows } from "./internal/write"
 
 type DeleteTargets = {
   ids?: string[]
@@ -119,50 +119,51 @@ class SubscriptionServiceStatic implements Resetable {
   }
   async upsertMany(subscriptions: SubscriptionSchema[]) {
     if (subscriptions.length === 0) return
-    await db
-      .insert(subscriptionsTable)
-      .values(subscriptions)
-      .onConflictDoUpdate({
-        target: [subscriptionsTable.id],
-        set: {
-          category: sql`excluded.category`,
-          createdAt: sql`excluded.created_at`,
-          feedId: sql`excluded.feed_id`,
-          listId: sql`excluded.list_id`,
-          inboxId: sql`excluded.inbox_id`,
-          isPrivate: sql`excluded.is_private`,
-          hideFromTimeline: sql`excluded.hide_from_timeline`,
-          title: sql`excluded.title`,
-          userId: sql`excluded.user_id`,
-          view: sql`excluded.view`,
-          deletedAt: sql`excluded.deleted_at`,
-        },
-      })
+    const now = Date.now()
+    await writeRows(subscriptionsTable, (tx) =>
+      tx
+        .insert(subscriptionsTable)
+        .values(subscriptions.map((item) => ({ ...item, updatedAt: now })))
+        .onConflictDoUpdate({
+          target: [subscriptionsTable.id],
+          set: {
+            category: sql`excluded.category`,
+            createdAt: sql`excluded.created_at`,
+            feedId: sql`excluded.feed_id`,
+            listId: sql`excluded.list_id`,
+            inboxId: sql`excluded.inbox_id`,
+            isPrivate: sql`excluded.is_private`,
+            hideFromTimeline: sql`excluded.hide_from_timeline`,
+            title: sql`excluded.title`,
+            userId: sql`excluded.user_id`,
+            view: sql`excluded.view`,
+            updatedAt: sql`excluded.updated_at`,
+            deletedAt: sql`excluded.deleted_at`,
+          },
+        }),
+    )
   }
 
   async patch(subscription: Partial<SubscriptionSchema> & { id: string }) {
-    await db
-      .update(subscriptionsTable)
-      .set(subscription)
-      .where(and(eq(subscriptionsTable.id, subscription.id), isNull(subscriptionsTable.deletedAt)))
-
-    recordSyncOp("subscription.update", "subscription", subscription.id, subscription)
+    await writeRows(subscriptionsTable, (tx) =>
+      tx
+        .update(subscriptionsTable)
+        .set({ ...subscription, updatedAt: subscription.updatedAt ?? Date.now() })
+        .where(
+          and(eq(subscriptionsTable.id, subscription.id), isNull(subscriptionsTable.deletedAt)),
+        ),
+    )
   }
 
   async patchMany({ feedIds, data }: { feedIds: string[]; data: Partial<SubscriptionSchema> }) {
-    const subs = await db.query.subscriptionsTable.findMany({
-      where: and(inArray(subscriptionsTable.feedId, feedIds), isNull(subscriptionsTable.deletedAt)),
-      columns: { id: true },
-    })
-
-    await db
-      .update(subscriptionsTable)
-      .set(data)
-      .where(and(inArray(subscriptionsTable.feedId, feedIds), isNull(subscriptionsTable.deletedAt)))
-
-    for (const sub of subs) {
-      recordSyncOp("subscription.update", "subscription", sub.id, data)
-    }
+    await writeRows(subscriptionsTable, (tx) =>
+      tx
+        .update(subscriptionsTable)
+        .set({ ...data, updatedAt: data.updatedAt ?? Date.now() })
+        .where(
+          and(inArray(subscriptionsTable.feedId, feedIds), isNull(subscriptionsTable.deletedAt)),
+        ),
+    )
   }
 
   async deleteNotExists(existsIds: string[], view?: FeedViewType) {
@@ -178,7 +179,7 @@ class SubscriptionServiceStatic implements Resetable {
     })
     if (notExistsIds.length === 0) return
 
-    this.delete(notExistsIds.map((s) => s.id))
+    await this.delete(notExistsIds.map((s) => s.id))
   }
 
   async delete(id: string | string[]) {
@@ -198,11 +199,13 @@ class SubscriptionServiceStatic implements Resetable {
 
     const whereClause = conditions.length === 1 ? conditions[0]! : or(...conditions)
 
-    await db
-      .update(subscriptionsTable)
-      .set({ deletedAt: Date.now() })
-      .where(and(whereClause, isNull(subscriptionsTable.deletedAt)))
-      .execute()
+    const now = Date.now()
+    await writeRows(subscriptionsTable, (tx) =>
+      tx
+        .update(subscriptionsTable)
+        .set({ deletedAt: now, updatedAt: now })
+        .where(and(whereClause, isNull(subscriptionsTable.deletedAt))),
+    )
   }
 }
 export const SubscriptionService = new SubscriptionServiceStatic()

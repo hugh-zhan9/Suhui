@@ -52,6 +52,36 @@ describe("SqliteBackupStorage", () => {
     raw = null
   })
 
+  it("merges nullable legacy clocks and protects newer replies and tombstones", async () => {
+    raw = openDatabase()
+    raw.exec(`
+      INSERT INTO entry_tags (entry_id, tag, created_at) VALUES ('e1', 'tag', 1);
+      INSERT INTO x_entry_replies (id, entry_id, author_name, author_handle, content_html, published_at, fetched_at)
+        VALUES ('r1', 'e1', 'Name', 'handle', 'new', 1, 30);
+    `)
+    const storage = new SqliteBackupStorage()
+    const records = await collect(storage)
+    const tag = records.find((record) => record.entity === "entry_tags")!
+    const reply = records.find((record) => record.entity === "x_entry_replies")!
+    const tx = await storage.beginRestore("merge")
+    await tx.upsert([{ ...tag, value: { ...tag.value, updated_at: 20 } }])
+    expect(raw.prepare("SELECT updated_at FROM entry_tags").get()).toMatchObject({ updated_at: 20 })
+    raw.exec("UPDATE entry_tags SET deleted_at=30, updated_at=30")
+    await tx.upsert([tag])
+    await tx.upsert([{ ...tag, value: { entry_id: "e1", tag: "tag", created_at: 10 } }])
+    await tx.upsert([{ ...reply, value: { ...reply.value, content_html: "old", fetched_at: 10 } }])
+    await tx.commit()
+    expect(raw.prepare("SELECT * FROM entry_tags").get()).toMatchObject({
+      created_at: 1,
+      deleted_at: 30,
+      updated_at: 30,
+    })
+    expect(raw.prepare("SELECT * FROM x_entry_replies").get()).toMatchObject({
+      content_html: "new",
+      fetched_at: 30,
+    })
+  })
+
   it("导出按表遍历并生成主键 key", async () => {
     raw = openDatabase()
     raw.exec(

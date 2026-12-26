@@ -32,6 +32,7 @@ import {
 import { db } from "../db"
 import { entriesTable, feedsTable, vocabContextsTable, vocabItemsTable } from "../schemas"
 import type { VocabContextSchema, VocabItemSchema } from "../schemas/types"
+import { writeDatabase, writeRows } from "./internal/write"
 
 const generateId = () => {
   if (typeof globalThis.crypto?.randomUUID === "function") {
@@ -65,7 +66,7 @@ class VocabServiceStatic {
     id: string,
     options?: { includeDeleted?: boolean },
   ): Promise<VocabItem | undefined> {
-    const [row] = await db
+    const [row] = await writeDatabase()
       .select()
       .from(vocabItemsTable)
       .where(
@@ -173,26 +174,30 @@ class VocabServiceStatic {
             deletedAt: null,
           }
 
-    const [saved] = await db
-      .insert(vocabItemsTable)
-      .values(record)
-      .onConflictDoUpdate({
-        target: [vocabItemsTable.lang, vocabItemsTable.lemma],
-        set: {
-          term: record.term,
-          phonetic: record.phonetic ?? null,
-          dictSummary: record.dictSummary ?? null,
-          aiNote: record.aiNote ?? null,
-          status: record.status ?? "new",
-          reviewCount: record.reviewCount ?? 0,
-          reviewState: record.reviewState ?? null,
-          dueAt: record.dueAt ?? null,
-          lastReviewedAt: record.lastReviewedAt ?? null,
-          updatedAt: record.updatedAt,
-          deletedAt: null,
-        },
-      })
-      .returning()
+    const [saved] = await writeRows(
+      vocabItemsTable,
+      (tx) =>
+        tx
+          .insert(vocabItemsTable)
+          .values(record)
+          .onConflictDoUpdate({
+            target: [vocabItemsTable.lang, vocabItemsTable.lemma],
+            set: {
+              term: record.term,
+              phonetic: record.phonetic ?? null,
+              dictSummary: record.dictSummary ?? null,
+              aiNote: record.aiNote ?? null,
+              status: record.status ?? "new",
+              reviewCount: record.reviewCount ?? 0,
+              reviewState: record.reviewState ?? null,
+              dueAt: record.dueAt ?? null,
+              lastReviewedAt: record.lastReviewedAt ?? null,
+              updatedAt: record.updatedAt,
+              deletedAt: null,
+            },
+          }),
+      { returning: true },
+    )
 
     if (!saved) {
       throw new Error(`Failed to upsert vocab item for ${lang}:${lemma}`)
@@ -214,11 +219,15 @@ class VocabServiceStatic {
     if (patch.dueAt !== undefined) setValues.dueAt = patch.dueAt
     if (patch.lastReviewedAt !== undefined) setValues.lastReviewedAt = patch.lastReviewedAt
 
-    const [updated] = await db
-      .update(vocabItemsTable)
-      .set(setValues)
-      .where(and(eq(vocabItemsTable.id, id), isNull(vocabItemsTable.deletedAt)))
-      .returning()
+    const [updated] = await writeRows(
+      vocabItemsTable,
+      (tx) =>
+        tx
+          .update(vocabItemsTable)
+          .set(setValues)
+          .where(and(eq(vocabItemsTable.id, id), isNull(vocabItemsTable.deletedAt))),
+      { returning: true, review: patch.lastReviewedAt != null },
+    )
 
     return updated
   }
@@ -245,18 +254,24 @@ class VocabServiceStatic {
   }
 
   async softDelete(id: string, deletedAt = Date.now()): Promise<boolean> {
-    const deleted = await db
-      .update(vocabItemsTable)
-      .set({ deletedAt, updatedAt: deletedAt })
-      .where(and(eq(vocabItemsTable.id, id), isNull(vocabItemsTable.deletedAt)))
-      .returning()
+    const deleted = await writeRows(
+      vocabItemsTable,
+      (tx) =>
+        tx
+          .update(vocabItemsTable)
+          .set({ deletedAt, updatedAt: deletedAt })
+          .where(and(eq(vocabItemsTable.id, id), isNull(vocabItemsTable.deletedAt))),
+      { returning: true },
+    )
 
     if (deleted.length === 0) return false
 
-    await db
-      .update(vocabContextsTable)
-      .set({ deletedAt, updatedAt: deletedAt })
-      .where(and(eq(vocabContextsTable.vocabId, id), isNull(vocabContextsTable.deletedAt)))
+    await writeRows(vocabContextsTable, (tx) =>
+      tx
+        .update(vocabContextsTable)
+        .set({ deletedAt, updatedAt: deletedAt })
+        .where(and(eq(vocabContextsTable.vocabId, id), isNull(vocabContextsTable.deletedAt))),
+    )
 
     return true
   }
@@ -313,18 +328,22 @@ class VocabServiceStatic {
         return duplicate
       }
 
-      const [updated] = await db
-        .update(vocabContextsTable)
-        .set({
-          translation: input.translation ?? duplicate.translation,
-          prefix: input.prefix || duplicate.prefix,
-          suffix: input.suffix || duplicate.suffix,
-          startOffset: input.startOffset ?? duplicate.startOffset,
-          endOffset: input.endOffset ?? duplicate.endOffset,
-          updatedAt: now,
-        })
-        .where(eq(vocabContextsTable.id, duplicate.id))
-        .returning()
+      const [updated] = await writeRows(
+        vocabContextsTable,
+        (tx) =>
+          tx
+            .update(vocabContextsTable)
+            .set({
+              translation: input.translation ?? duplicate.translation,
+              prefix: input.prefix || duplicate.prefix,
+              suffix: input.suffix || duplicate.suffix,
+              startOffset: input.startOffset ?? duplicate.startOffset,
+              endOffset: input.endOffset ?? duplicate.endOffset,
+              updatedAt: now,
+            })
+            .where(eq(vocabContextsTable.id, duplicate.id)),
+        { returning: true },
+      )
 
       return updated ?? duplicate
     }
@@ -346,7 +365,11 @@ class VocabServiceStatic {
       deletedAt: null,
     }
 
-    const [created] = await db.insert(vocabContextsTable).values(record).returning()
+    const [created] = await writeRows(
+      vocabContextsTable,
+      (tx) => tx.insert(vocabContextsTable).values(record),
+      { returning: true },
+    )
     if (!created) {
       throw new Error(`Failed to attach vocab context for ${vocabId}`)
     }
@@ -355,7 +378,7 @@ class VocabServiceStatic {
 
   async getContextsByVocabIds(vocabIds: string[]): Promise<VocabContextWithEntry[]> {
     if (vocabIds.length === 0) return []
-    return db
+    return writeDatabase()
       .select({
         id: vocabContextsTable.id,
         vocabId: vocabContextsTable.vocabId,
@@ -403,11 +426,15 @@ class VocabServiceStatic {
   }
 
   async softDeleteContext(id: string, deletedAt = Date.now()): Promise<boolean> {
-    const deleted = await db
-      .update(vocabContextsTable)
-      .set({ deletedAt, updatedAt: deletedAt })
-      .where(and(eq(vocabContextsTable.id, id), isNull(vocabContextsTable.deletedAt)))
-      .returning()
+    const deleted = await writeRows(
+      vocabContextsTable,
+      (tx) =>
+        tx
+          .update(vocabContextsTable)
+          .set({ deletedAt, updatedAt: deletedAt })
+          .where(and(eq(vocabContextsTable.id, id), isNull(vocabContextsTable.deletedAt))),
+      { returning: true },
+    )
     return deleted.length > 0
   }
 

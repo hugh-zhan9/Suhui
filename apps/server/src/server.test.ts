@@ -209,7 +209,11 @@ it("authenticates reader and SSE requests against a real SQLite server", async (
     },
   })
   expect(await sessionJson("/api/sync/read-states", "POST", { entryIds: ["entry"] })).toEqual({
-    data: { states: { entry: { read: true, deleted: false, readabilityUpdatedAt: null } } },
+    data: {
+      states: {
+        entry: { read: true, deleted: false, readUpdatedAt: null, readabilityUpdatedAt: null },
+      },
+    },
   })
   expect(
     await sessionJson("/api/sync/batch-content", "POST", { entryIds: ["entry"] }),

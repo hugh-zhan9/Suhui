@@ -194,6 +194,16 @@ export class AnnotationApplicationService {
           }
         }
       }
+      if (
+        next.startOffset === highlight.startOffset &&
+        next.endOffset === highlight.endOffset &&
+        next.status === highlight.status &&
+        next.prefix === highlight.prefix &&
+        next.suffix === highlight.suffix
+      ) {
+        relocated.push(highlight)
+        continue
+      }
       const updated = { ...highlight, ...next, updatedAt: Date.now() }
       await EntryAnnotationService.upsertHighlight(updated)
       relocated.push(updated)

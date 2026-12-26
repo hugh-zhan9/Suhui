@@ -7,9 +7,10 @@ import {
   mergeEntryPageDateExtra,
   type PageDateInput,
 } from "~/application/feed/published-at-fallback"
+import { isReplica } from "~/application/sync/replica-config"
+import { replicaCoordinator } from "~/application/sync/replica-coordinator"
 import { normalizeEntryUrl } from "~/ipc/services/rss-refresh"
 import { DBManager } from "~/manager/db"
-import { syncLogger } from "~/manager/sync-logger"
 
 import { entryQueryService } from "./query-service"
 
@@ -96,6 +97,12 @@ export class EntryApplicationService {
     const url = entry.url
     if (!url || !/^https?:\/\//i.test(url)) return null
 
+    if (isReplica())
+      return (
+        await replicaCoordinator.proxy<{ content: string | null }>(
+          `/api/entries/${encodeURIComponent(entryId)}/readability`,
+        )
+      ).content
     const parsed = await readability(url)
     const content = parsed?.content
     if (!content) return null
@@ -156,7 +163,10 @@ export class EntryApplicationService {
     return page.items
   }
 
-  private async expandReadStatusEntryIds(entryIds: string[]): Promise<string[]> {
+  private async expandReadStatusEntryIds(
+    entryIds: string[],
+    requireAll: boolean,
+  ): Promise<string[]> {
     const requestedIds = Array.from(
       new Set(entryIds.filter((id): id is string => typeof id === "string" && id.length > 0)),
     )
@@ -172,6 +182,8 @@ export class EntryApplicationService {
       targetEntries.push(...rows)
     }
 
+    if (requireAll && targetEntries.length !== requestedIds.length)
+      throw new Error("REMOTE_ENTRY_NOT_FOUND")
     if (targetEntries.length === 0) return []
 
     const affectedEntryIds = new Set<string>()
@@ -261,24 +273,20 @@ export class EntryApplicationService {
     return Array.from(affectedEntryIds)
   }
 
-  async updateReadStatus(payload: { entryIds: string[]; read: boolean }): Promise<string[]> {
+  async updateReadStatus(
+    payload: { entryIds: string[]; read: boolean },
+    requireAll = false,
+  ): Promise<string[]> {
     const { entryIds, read } = payload
     if (!entryIds || entryIds.length === 0) return []
 
-    const affectedEntryIds = await this.expandReadStatusEntryIds(entryIds)
+    const affectedEntryIds = await this.expandReadStatusEntryIds(entryIds, requireAll)
     if (affectedEntryIds.length === 0) return []
 
     for (const chunk of chunkStrings(affectedEntryIds)) {
       await EntryService.patchMany({
         entry: { read },
         entryIds: chunk,
-      })
-    }
-    for (const entryId of affectedEntryIds) {
-      syncLogger.record({
-        type: read ? "entry.mark_read" : "entry.mark_unread",
-        entityType: "entry",
-        entityId: entryId,
       })
     }
     return affectedEntryIds

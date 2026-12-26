@@ -7,7 +7,7 @@ const priority = (1000 << 1) + 40 // 排在 DateControl 后面
 
 export const loader = defineSettingPageData({
   icon: <PhCloudCheck />,
-  name: "云端同步" as any,
+  name: "多设备同步" as any,
   priority,
 })
 

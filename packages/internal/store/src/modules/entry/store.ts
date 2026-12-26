@@ -12,6 +12,7 @@ import type { Resetable } from "../../lib/base"
 import { createImmerSetter, createTransaction } from "../../lib/helper"
 import { storeDbMorph } from "../../morph/store-db"
 import { runtimeClient } from "../../runtime"
+import { getLocalWriteIpc } from "../../runtime/local-write-ipc"
 import { getSubscriptionById } from "../subscription/getter"
 import { getDefaultCategory } from "../subscription/utils"
 import type {
@@ -413,8 +414,11 @@ class EntryActions implements Resetable {
       })
     })
 
-    tx.persist(() => {
-      return EntryService.upsertMany(entries.map((e) => storeDbMorph.toEntrySchema(e)))
+    tx.persist(async () => {
+      const rows = entries.map((e) => storeDbMorph.toEntrySchema(e))
+      const ipc = getLocalWriteIpc()
+      if (ipc) await ipc.invoke("db.upsertEntries", rows)
+      else await EntryService.upsertMany(rows)
     })
 
     await tx.run()
@@ -465,11 +469,14 @@ class EntryActions implements Resetable {
     readabilityUpdatedAt?: number
   }) {
     if (!content && !readabilityContent) return
-    await EntryService.patch({
+    const patch = {
       id: entryId,
       ...(content ? { content } : {}),
       ...(readabilityContent ? { readabilityContent, readabilityUpdatedAt } : {}),
-    })
+    }
+    const ipc = getLocalWriteIpc()
+    if (ipc) await ipc.invoke("db.patchEntry", patch)
+    else await EntryService.patch(patch)
     this.updateEntryContentInSession({
       entryId,
       content,
@@ -619,8 +626,10 @@ class EntryActions implements Resetable {
       immerSet(() => defaultState)
     })
 
-    tx.persist(() => {
-      return EntryService.purgeAllForMaintenance()
+    tx.persist(async () => {
+      const ipc = getLocalWriteIpc()
+      if (ipc) await ipc.invoke("db.purgeForMaintenance", "entries")
+      else await EntryService.purgeAllForMaintenance()
     })
 
     await tx.run()
@@ -690,14 +699,10 @@ class EntrySyncServices {
     }
   }
 
-  /**
-   * Extracts an entry's full text locally. There is no remote service any more,
-   * so `resolveContent` is the only path — an absent resolver is a programming
-   * error rather than a reason to fall back to anything.
-   */
+  // A proxied extraction was already committed by the replica pull.
   async fetchEntryReadabilityContent(
     entryId: EntryId,
-    resolveContent: () => Promise<string | null | undefined>,
+    resolveContent: () => Promise<{ synced: true; content: string } | string | null | undefined>,
   ) {
     const entry = getEntry(entryId)
     if (!entry?.url) return entry
@@ -710,7 +715,12 @@ class EntrySyncServices {
     }
 
     const readabilityContent = await resolveContent()
-    if (readabilityContent) {
+    if (readabilityContent && typeof readabilityContent === "object") {
+      entryActions.updateEntryContentInSession({
+        entryId,
+        readabilityContent: readabilityContent.content,
+      })
+    } else if (readabilityContent) {
       await entryActions.updateEntryContent({
         entryId,
         readabilityContent,
@@ -748,8 +758,10 @@ class EntrySyncServices {
     tx.rollback(() => {
       entryActions.upsertManyInSession([currentEntry])
     })
-    tx.persist(() => {
-      return EntryService.deleteMany([entryId])
+    tx.request(async () => {
+      const ipc = getLocalWriteIpc()
+      if (ipc) await ipc.invoke("db.deleteEntries", [entryId])
+      else await EntryService.deleteMany([entryId])
     })
     await tx.run()
   }

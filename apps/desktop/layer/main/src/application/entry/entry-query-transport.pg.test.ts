@@ -52,8 +52,6 @@ vi.mock("~/logger", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), log: vi.fn() },
 }))
 
-vi.mock("~/manager/sync-applier", () => ({ drainPendingOps: vi.fn() }))
-vi.mock("~/manager/sync-logger", () => ({ syncLogger: { record: vi.fn() } }))
 vi.mock("~/manager/refresh-audit-log", () => ({ appendRefreshAuditTrace: vi.fn() }))
 vi.mock("~/manager/local-feed-refresh-events", () => ({
   broadcastLocalFeedRefreshCompleted: vi.fn(),

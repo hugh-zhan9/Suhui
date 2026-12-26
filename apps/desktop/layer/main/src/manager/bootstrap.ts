@@ -9,13 +9,12 @@ import { parse } from "cookie-es"
 import { app, BrowserWindow, dialog, net, protocol, session } from "electron"
 import { join } from "pathe"
 
+import { isReplica } from "~/application/sync/replica-config"
+import { replicaCoordinator } from "~/application/sync/replica-coordinator"
 import { appendBootLog } from "~/manager/boot-log"
 import { DBManager } from "~/manager/db"
 import { appendRefreshAuditLog } from "~/manager/refresh-audit-log"
 import { shouldForwardRendererConsoleError } from "~/manager/renderer-console-filter"
-import { SyncManager } from "~/manager/sync"
-import { configureSettingSyncNotifier } from "~/manager/sync-applier"
-import { configureSyncLogger } from "~/manager/sync-logger"
 import { WindowManager } from "~/manager/window"
 import { snapshotBrowserWindow } from "~/manager/window-diagnostics"
 
@@ -39,31 +38,10 @@ const buildSafeHeaders = createBuildSafeHeaders(env.VITE_WEB_URL, [
 ])
 const localFeedRefreshIntervalMs = 30 * 60 * 1000
 let localFeedRefreshRunning: Promise<void> | null = null
-let syncRunning: Promise<void> | null = null
 let dbCutoverPaused = false
 
-const runGitSync = async (reason: "startup" | "interval" | "quit") => {
-  if (dbCutoverPaused) {
-    logger.warn("[Sync] git sync skipped during DB cutover", { reason })
-    return
-  }
-  if (syncRunning) {
-    logger.warn("[Sync] git sync skipped because a previous run is still active", { reason })
-    return syncRunning
-  }
-
-  syncRunning = (async () => {
-    try {
-      await SyncManager.gitSync()
-    } finally {
-      syncRunning = null
-    }
-  })()
-
-  return syncRunning
-}
-
 const runLocalFeedRefresh = async (reason: "startup" | "interval") => {
+  if (isReplica()) return
   const source = reason === "startup" ? "startup-auto" : "interval-auto"
   if (dbCutoverPaused) {
     appendRefreshAuditLog({
@@ -121,14 +99,6 @@ const runLocalFeedRefresh = async (reason: "startup" | "interval") => {
 export class BootstrapManager {
   public static async start() {
     appendBootLog(bootLogPath, "manager:start")
-    configureSyncLogger(() => SyncManager)
-    configureSettingSyncNotifier((entityId, payload) => {
-      const mainWindow = WindowManager.getMainWindow()
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        callWindowExpose(mainWindow).syncSettingUpdate(entityId, payload)
-      }
-    })
-
     const gotTheLock = app.requestSingleInstanceLock()
     if (!gotTheLock) {
       appendBootLog(bootLogPath, "manager:single-instance-denied")
@@ -154,7 +124,7 @@ export class BootstrapManager {
     DBManager.registerCutoverParticipant("bootstrap-background-jobs", {
       quiesce: async () => {
         dbCutoverPaused = true
-        await Promise.allSettled([localFeedRefreshRunning, syncRunning].filter(Boolean))
+        await Promise.allSettled([localFeedRefreshRunning])
       },
       resume: () => {
         dbCutoverPaused = false
@@ -177,10 +147,7 @@ export class BootstrapManager {
           // must not turn an otherwise usable database into a startup failure.
           logger.error("[Startup] pending restored settings could not be applied", error)
         }
-        logger.info("[Startup] SyncManager.init:start")
-        await SyncManager.init()
-        logger.info("[Startup] SyncManager.init:done")
-        appendBootLog(bootLogPath, "manager:sync-ready")
+        replicaCoordinator.start()
       })
       .catch((error) => {
         const message = error instanceof Error ? error.message : String(error)
@@ -200,7 +167,6 @@ export class BootstrapManager {
     let quitComplete = false
     let remoteStarting: Promise<void> | undefined
     let startupTimer: ReturnType<typeof setTimeout> | undefined
-    let syncTimer: ReturnType<typeof setInterval> | undefined
     let refreshTimer: ReturnType<typeof setInterval> | undefined
 
     app.on("second-instance", (_, commandLine) => {
@@ -289,17 +255,10 @@ export class BootstrapManager {
         this.installDevTools()
       }
 
-      // 延迟 5s 执行首次并设置定时同步以免阻塞启动
+      // 延迟 5s 执行首次并设置定时刷新以免阻塞启动
       startupTimer = setTimeout(() => {
-        runGitSync("startup").catch((err) => logger.error("[Sync] auto sync on start failed:", err))
         runLocalFeedRefresh("startup").catch((err) =>
           logger.error("[Refresh] auto local refresh on start failed:", err),
-        )
-        syncTimer = setInterval(
-          () => {
-            runGitSync("interval").catch((err) => logger.error("[Sync] periodic sync failed:", err))
-          },
-          10 * 60 * 1000,
         )
         refreshTimer = setInterval(() => {
           runLocalFeedRefresh("interval").catch((err) =>
@@ -315,14 +274,7 @@ export class BootstrapManager {
       if (quitting) return
       quitting = true
       clearTimeout(startupTimer)
-      clearInterval(syncTimer)
       clearInterval(refreshTimer)
-
-      try {
-        if (SyncManager.hasSyncRepo()) await runGitSync("quit")
-      } catch (error) {
-        logger.error("[Sync] auto sync on quit failed:", error)
-      }
 
       try {
         const window = WindowManager.getMainWindow()
@@ -331,6 +283,7 @@ export class BootstrapManager {
         }
         BrowserWindow.getAllWindows().forEach((window) => window.destroy())
         await remoteStarting
+        await replicaCoordinator.stop()
         await shutdownRemoteAccess()
         if (app.isReady()) {
           await session.defaultSession.cookies.flushStore()
@@ -343,7 +296,7 @@ export class BootstrapManager {
       } catch (error) {
         logger.error("[Shutdown] desktop cleanup failed:", error)
       } finally {
-        await Promise.allSettled([localFeedRefreshRunning, syncRunning])
+        await Promise.allSettled([localFeedRefreshRunning])
         try {
           await DBManager.close()
         } catch (error) {

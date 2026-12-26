@@ -20,7 +20,17 @@ export type StoredTranslationProviderConfig = {
   }
 }
 
+export type ReplicaSyncRole = "standalone" | "hub" | "replica"
+export type StoredReplicaSyncConfig = {
+  role: ReplicaSyncRole
+  hubUrl?: string | null
+  encryptedHubToken?: string | null
+  clusterServerId?: string | null
+  nodeId?: string | null
+}
+
 export type RuntimeStoreData = {
+  replicaSyncConfig?: StoredReplicaSyncConfig
   dbConfigOverride?: {
     dbConn: string
     dbPassword?: string | null
@@ -45,6 +55,8 @@ export type RuntimeStoreData = {
   appearance?: "light" | "dark" | "system" | null
   cacheSizeLimit?: number | null
   feedReadability?: Record<string, boolean>
+  rendererSettings?: Record<string, string>
+  syncBaseline?: { clusterServerId: string; hubEpoch: number; baselineSeq: number }
   minimizeToTray?: boolean | null
   proxy?: string | null
   remoteAuthSessions?: Array<{

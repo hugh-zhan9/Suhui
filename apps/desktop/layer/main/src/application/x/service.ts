@@ -7,6 +7,8 @@ import type {
   XReplyItem as SharedXReplyItem,
 } from "@suhui/shared/x"
 
+import { isReplica } from "~/application/sync/replica-config"
+import { replicaCoordinator } from "~/application/sync/replica-coordinator"
 import { buildStableLocalEntryId } from "~/ipc/services/rss-refresh"
 import { DBManager } from "~/manager/db"
 
@@ -603,6 +605,11 @@ export class XApplicationService {
     entryId: string,
     options: XFetchEntryArticleOptions = {},
   ): Promise<XArticleHydrateResult> {
+    if (isReplica())
+      return replicaCoordinator.proxy(
+        `/api/x/entries/${encodeURIComponent(entryId)}/article`,
+        options,
+      )
     const normalizedEntryId = entryId.trim()
     if (!normalizedEntryId) {
       throw new Error("entryId is required")
@@ -743,6 +750,11 @@ export class XApplicationService {
     entryId: string,
     options: XFetchEntryRepliesOptions = {},
   ): Promise<SharedXReplyItem[]> {
+    if (isReplica())
+      return replicaCoordinator.proxy(
+        `/api/x/entries/${encodeURIComponent(entryId)}/replies`,
+        options,
+      )
     const normalizedEntryId = entryId.trim()
     if (!normalizedEntryId) {
       throw new Error("entryId is required")

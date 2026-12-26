@@ -72,7 +72,7 @@ describe.skipIf(!reachable)("pg → sqlite 真实往返", () => {
     activateMainDB({ type: "postgres", config: {}, db: {} as never, pgPool })
     await migrateMainDB()
     await pgPool.query(
-      `truncate feeds, subscriptions, entries, users, vocab_items, vocab_contexts restart identity cascade`,
+      `truncate feeds, subscriptions, entries, users, vocab_items, vocab_contexts, x_entry_replies, entry_tags, reading_queue, collections, lists, content_cluster_exclusions restart identity cascade`,
     )
     await pgPool.query(`insert into users (id, name, handle) values ('u1', 'Local User', 'local')`)
     await pgPool.query(
@@ -92,6 +92,20 @@ describe.skipIf(!reachable)("pg → sqlite 真实往返", () => {
         ('e2', 'f1', '未读文章', 'https://example.com/2', 'g2', null, 1755648001000, 1755648001000,
          null, null, null)`,
     )
+    await pgPool.query(`
+      UPDATE entries SET read_updated_at=1755648000010, local_synced_at=1755648000020 WHERE id='e1';
+      UPDATE subscriptions SET updated_at=1755648000030 WHERE id='s1';
+      INSERT INTO x_entry_replies (id,entry_id,author_name,author_handle,content_html,media_json,published_at,fetched_at)
+        VALUES ('r1','e1','Author','author','<p>Reply</p>','[]',1755648000000,1755648000040);
+      INSERT INTO entry_tags (entry_id,tag,created_at,updated_at,deleted_at)
+        VALUES ('e1','rss',1,1755648000050,1755648000050);
+      INSERT INTO reading_queue (entry_id,status,added_at,updated_at,deleted_at)
+        VALUES ('e1','pending',1,1755648000060,1755648000060);
+      INSERT INTO content_cluster_exclusions (entry_id,fingerprint,created_at,updated_at,deleted_at)
+        VALUES ('e1','fingerprint',1,1755648000070,1755648000070);
+      INSERT INTO collections (entry_id,feed_id,view,updated_at) VALUES ('e1','f1',0,1755648000080);
+      INSERT INTO lists (id,title,view,updated_at) VALUES ('l1','Reading',0,1755648000090);
+    `)
     await pgPool.query(
       `insert into vocab_items (
         id, lang, term, lemma, phonetic, dict_summary, ai_note, status,
@@ -149,6 +163,20 @@ describe.skipIf(!reachable)("pg → sqlite 真实往返", () => {
     }
     for (const batch of byEntity.values()) await tx.upsert(batch)
     await tx.commit()
+
+    const merge = await new SqliteBackupStorage().beginRestore("merge")
+    for (const batch of byEntity.values()) await merge.upsert(batch)
+    await merge.commit()
+    expect(sqlite.raw.prepare("SELECT * FROM x_entry_replies").get()).toMatchObject({
+      id: "r1",
+      entry_id: "e1",
+      media_json: "[]",
+      fetched_at: 1755648000040,
+    })
+    expect(sqlite.raw.prepare("SELECT * FROM entries WHERE id='e1'").get()).toMatchObject({
+      read_updated_at: 1755648000010,
+      local_synced_at: 1755648000020,
+    })
 
     // 4. 逐字段核对
     const entries = sqlite.raw
@@ -247,6 +275,39 @@ describe.skipIf(!reachable)("pg → sqlite 真实往返", () => {
     }
     for (const batch of byEntity.values()) await tx.upsert(batch)
     await tx.commit()
+
+    const merge = await new PostgresBackupStorage().beginRestore("merge")
+    for (const batch of byEntity.values()) await merge.upsert(batch)
+    await merge.commit()
+    const restored = new Map<string, Record<string, unknown>>()
+    for await (const record of new PostgresBackupStorage().streamRecords()) {
+      if (record.entity !== "entries" || record.value.id === "e1")
+        restored.set(record.entity, record.value)
+    }
+    expect(restored.get("entries")).toMatchObject({
+      read_updated_at: 1755648000010,
+      local_synced_at: 1755648000020,
+    })
+    expect(restored.get("subscriptions")).toMatchObject({ updated_at: 1755648000030 })
+    expect(restored.get("x_entry_replies")).toMatchObject({
+      id: "r1",
+      media_json: "[]",
+      fetched_at: 1755648000040,
+    })
+    expect(restored.get("entry_tags")).toMatchObject({
+      updated_at: 1755648000050,
+      deleted_at: 1755648000050,
+    })
+    expect(restored.get("reading_queue")).toMatchObject({
+      updated_at: 1755648000060,
+      deleted_at: 1755648000060,
+    })
+    expect(restored.get("content_cluster_exclusions")).toMatchObject({
+      updated_at: 1755648000070,
+      deleted_at: 1755648000070,
+    })
+    expect(restored.get("collections")).toMatchObject({ updated_at: 1755648000080 })
+    expect(restored.get("lists")).toMatchObject({ updated_at: 1755648000090 })
 
     const { rows } = await pgPool.query<{
       id: string

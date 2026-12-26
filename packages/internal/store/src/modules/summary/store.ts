@@ -4,6 +4,7 @@ import type { SupportedActionLanguage } from "@suhui/shared"
 
 import type { Hydratable, Resetable } from "../../lib/base"
 import { createImmerSetter, createTransaction, createZustandStore } from "../../lib/helper"
+import { getLocalWriteIpc } from "../../runtime/local-write-ipc"
 import type { SummaryGeneratingStatus } from "./enum"
 import type { StatusID } from "./utils"
 
@@ -74,8 +75,10 @@ class SummaryActions implements Resetable, Hydratable {
   async upsertMany(summaries: SummaryModel[]) {
     this.upsertManyInSession(summaries)
 
+    const ipc = getLocalWriteIpc()
     for (const summary of summaries) {
-      summaryService.insertSummary(summary)
+      if (ipc) await ipc.invoke("db.insertSummary", summary)
+      else await summaryService.insertSummary(summary)
     }
   }
 

@@ -18,12 +18,15 @@ import type {
   TranslationProviderConfigView,
 } from "@suhui/shared"
 
+import { isReplica } from "~/application/sync/replica-config"
+import { HubOfflineError, replicaCoordinator } from "~/application/sync/replica-coordinator"
 import type { StoredTranslationProviderConfig } from "~/lib/store"
 import { store } from "~/lib/store"
 import { DBManager } from "~/manager/db"
 import { isLocalSecretCipher } from "~/runtime/local-secret"
 import { getMainRuntime } from "~/runtime/registry"
 
+import { recordSettings } from "../sync/sync-bridge"
 import type { TranslationTrace } from "./diagnostics"
 import { createTranslationTrace, logTranslation, translationErrorKind } from "./diagnostics"
 import {
@@ -312,16 +315,22 @@ export class EntryTranslationApplicationService {
     return getGlossaryState()
   }
 
-  upsertGlossaryEntry(input: TranslationGlossaryInput): TranslationGlossaryState {
-    return upsertGlossaryEntry(input)
+  async upsertGlossaryEntry(input: TranslationGlossaryInput): Promise<TranslationGlossaryState> {
+    const { entries, upsert } = upsertGlossaryEntry(input)
+    await recordSettings({ translationGlossary: { upsert } })
+    return { entries }
   }
 
-  deleteGlossaryEntry(id: string): TranslationGlossaryState {
-    return deleteGlossaryEntry(id)
+  async deleteGlossaryEntry(id: string): Promise<TranslationGlossaryState> {
+    const result = deleteGlossaryEntry(id)
+    await recordSettings({ translationGlossary: { deleteId: id.trim() } })
+    return result
   }
 
-  resetBuiltInGlossary(): TranslationGlossaryState {
-    return resetBuiltInGlossary()
+  async resetBuiltInGlossary(): Promise<TranslationGlossaryState> {
+    const result = resetBuiltInGlossary()
+    await recordSettings({ translationGlossary: { resetPresets: true } })
+    return result
   }
 
   async getPersistedTranslation(
@@ -578,6 +587,19 @@ export class EntryTranslationApplicationService {
         queueMs: Math.round(performance.now() - queuedAt),
         proxyMode: store.get("proxy") ? "custom" : "system",
       })
+      if (isReplica()) {
+        try {
+          return await replicaCoordinator.proxy<GeneratedEntryTranslation>(
+            `/api/entries/${encodeURIComponent(input.entryId)}/translation`,
+            input,
+          )
+        } catch (error) {
+          const config = this.getConfig()
+          const localKey =
+            config.provider === "deepl" ? config.deepl.hasApiKey : config.openAICompatible.hasApiKey
+          if (!(error instanceof HubOfflineError) || !localKey) throw error
+        }
+      }
       const result = await this.generateNow(input, onProgress, trace)
       logTranslation(
         trace,

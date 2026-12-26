@@ -1,3 +1,4 @@
+import { EntryService } from "@suhui/database/services/entry"
 import { vi } from "vitest"
 
 const { waitUntilUsable, getDB } = vi.hoisted(() => ({
@@ -30,7 +31,7 @@ vi.mock("@suhui/database/services/feed", () => ({
 }))
 
 vi.mock("@suhui/database/services/entry", () => ({
-  EntryService: { upsertMany: entryUpsertMany },
+  EntryService: { upsertMany: entryUpsertMany, patchMany: vi.fn() },
 }))
 
 vi.mock("electron", () => ({
@@ -75,16 +76,6 @@ vi.mock("~/manager/db", () => ({
     waitUntilUsable,
     getDB,
     getDialect: vi.fn(),
-  },
-}))
-
-vi.mock("~/manager/sync-applier", () => ({
-  drainPendingOps: vi.fn(async () => {}),
-}))
-
-vi.mock("~/manager/sync-logger", () => ({
-  syncLogger: {
-    record: vi.fn(),
   },
 }))
 
@@ -136,16 +127,34 @@ describe("DbService", () => {
     entryUpsertMany.mockResolvedValue(undefined)
   })
 
-  it.each([
-    [["feed-1", "feed-2"], "feeds"],
-    [[], "all"],
-  ])("broadcasts bulk read updates for %j", async (feedIds, scope) => {
+  it("persists the bulk read filter before broadcasting once", async () => {
     const broadcast = vi.spyOn(RemoteServerManager, "broadcast")
-    await new DbService().notifyBulkReadChanged({} as any, feedIds)
+    const feedIds = ["feed-1", "feed-2"]
+    const time = { insertedBefore: 500 }
+    await new DbService().updateBulkReadStatus({} as any, { feedIds, read: false, time })
+    expect(EntryService.patchMany).toHaveBeenCalledWith({ feedIds, entry: { read: false }, time })
+    expect(EntryService.patchMany).toHaveBeenCalledBefore(broadcast)
     expect(broadcast).toHaveBeenCalledExactlyOnceWith(
       "entries.updated",
-      expect.objectContaining({ version: 1, reason: "read", source: "desktop", scope, feedIds }),
+      expect.objectContaining({
+        version: 1,
+        reason: "read",
+        source: "desktop",
+        scope: "feeds",
+        feedIds,
+      }),
     )
+  })
+
+  it("does not broadcast empty or rejected bulk writes", async () => {
+    const broadcast = vi.spyOn(RemoteServerManager, "broadcast")
+    const service = new DbService()
+    await service.updateBulkReadStatus({} as any, { feedIds: [], read: true })
+    vi.mocked(EntryService.patchMany).mockRejectedValueOnce(new Error("write failed"))
+    await expect(
+      service.updateBulkReadStatus({} as any, { feedIds: ["feed"], read: true }),
+    ).rejects.toThrow("write failed")
+    expect(broadcast).not.toHaveBeenCalled()
   })
 
   it("broadcasts repairs that add articles or change the source URL", async () => {

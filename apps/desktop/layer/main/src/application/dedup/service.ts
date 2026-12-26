@@ -7,6 +7,7 @@ import { and, asc, between, eq, gt, isNull, ne } from "drizzle-orm"
 
 import { DBManager } from "~/manager/db"
 
+import { isReplica } from "../sync/replica-config"
 import { createEntryFingerprint, createTextFingerprint } from "./fingerprint"
 
 const ALGORITHM_VERSION = 1
@@ -26,6 +27,7 @@ export class DedupApplicationService {
   }
 
   processEntries(entryIds: string[]) {
+    if (isReplica()) return Promise.resolve({ processed: 0, clustered: 0 })
     return this.serializeClusterOperation(() =>
       DBManager.runTrackedOperation(() => this.processEntriesUnlocked(entryIds)),
     )
@@ -143,6 +145,7 @@ export class DedupApplicationService {
   }
 
   async rebuild(entryIds?: string[]) {
+    if (isReplica()) return { processed: 0, clustered: 0 }
     return this.serializeClusterOperation(() =>
       DBManager.runTrackedOperation(() => this.rebuildUnlocked(entryIds)),
     )

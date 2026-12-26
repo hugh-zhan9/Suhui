@@ -17,6 +17,8 @@ import {
   type EntryChangeReason,
   type EntryChangeScope,
 } from "@suhui/shared/entry-change"
+import type { VocabReviewRating, VocabSourceFilter, VocabStatus } from "@suhui/shared/vocab"
+import type { XReplyOrderBy } from "@suhui/database/services/x-reply"
 
 import { agentApplicationService } from "~/application/agent/service"
 import { annotationApplicationService } from "~/application/annotations/service"
@@ -39,6 +41,7 @@ import type {
 import { collectionApplicationService } from "~/application/collection/service"
 import { discoverApplicationService } from "~/application/discover/service"
 import { feedHistoryService } from "~/application/feed/history-service"
+import { feedRepairService } from "~/application/feed/repair-service"
 import { feedApplicationService } from "~/application/feed/service"
 import { importExportApplicationService } from "~/application/import-export/service"
 import { opmlApplicationService } from "~/application/opml/service"
@@ -59,6 +62,14 @@ import {
   RemoteSyncError,
   remoteSyncApplicationService,
 } from "~/application/sync/remote-sync-service"
+import { replicaCoordinator } from "~/application/sync/replica-coordinator"
+import { activeRole } from "~/application/sync/replica-config"
+import {
+  replicaPushApplier,
+  ReplicaRequestError,
+  type PushBatch,
+} from "~/application/sync/replica-push-applier"
+import { syncJournal } from "~/application/sync/sync-journal"
 import type { entryTranslationApplicationService } from "~/application/translation/service"
 import {
   VocabAiExplainConfigError,
@@ -77,8 +88,6 @@ import {
 import { xApplicationService, type XSaveSessionInput } from "~/application/x/service"
 import { redactXSecrets } from "~/application/x/session"
 import { XClientError } from "~/application/x/types"
-import type { VocabReviewRating, VocabSourceFilter, VocabStatus } from "@suhui/shared/vocab"
-import type { XReplyOrderBy } from "@suhui/database/services/x-reply"
 import { broadcastLocalFeedRefreshCompleted } from "~/manager/local-feed-refresh-events"
 import { DBManager } from "~/manager/db"
 import { getMainRuntime, hasMainRuntime } from "~/runtime/registry"
@@ -315,6 +324,8 @@ type RemoteServerStatus = RunningServerStatus | StoppedServerStatus
 
 type StartResult = RunningServerStatus
 type RemoteEventName =
+  | "replica.changed"
+  | "settings.updated"
   | "ready"
   | "ping"
   | "entries.updated"
@@ -1051,10 +1062,34 @@ type SseClient = {
   sessionId?: string
 }
 
-function getAdvertisedEndpoints(status: RemoteServerStatus): string[] {
+export function getAdvertisedEndpoints(status: RemoteServerStatus): string[] {
   return status.running
     ? resolveAdvertisedEndpoints(status.host, status.port, process.env.SUHUI_PUBLIC_URL)
     : []
+}
+
+function writeCatchUpError(request: IncomingMessage, response: ServerResponse, error: unknown) {
+  if (activeRole !== "replica" || request.method === "GET" || !replicaCoordinator.isCatchingUp)
+    return false
+  if (
+    !/^\/api\/(?:entries\/(?:read|star)|notes|highlights|reading-queue|vocab)(?:[/?]|$)/.test(
+      request.url!,
+    )
+  )
+    return false
+  if (
+    !(error instanceof Error) ||
+    !(
+      error.message === "REMOTE_ENTRY_NOT_FOUND" ||
+      error.message === "Entry not found" ||
+      ("statusCode" in error && error.statusCode === 404)
+    )
+  )
+    return false
+  json(response, 503, {
+    error: { code: "REPLICA_CATCHING_UP", message: "副本正在与主机同步，请稍后重试" },
+  })
+  return true
 }
 
 const createRequestHandler =
@@ -1314,6 +1349,61 @@ ${renderQrSvg(pairUri)}
       json(response, 200, {
         data: remoteAuthService.issueSseTicket(authResult.ok ? authResult.sessionId : undefined),
       })
+      return
+    }
+
+    if (url.pathname.startsWith("/api/replica/")) {
+      if (activeRole !== "hub") {
+        json(response, 404, { error: "NOT_A_HUB" })
+        return
+      }
+      if (!canUseTranslation(request)) {
+        requireRemoteAuth(response)
+        return
+      }
+      if (method === "GET" && url.pathname === "/api/replica/handshake") {
+        json(response, 200, {
+          data: await DBManager.runTrackedOperation(() => syncJournal.getHandshakeInfo()),
+        })
+        return
+      }
+      if (method === "GET" && url.pathname === "/api/replica/changes") {
+        const afterSeq = parseOptionalInteger(url.searchParams.get("afterSeq")) ?? 0
+        const limit = parseOptionalInteger(url.searchParams.get("limit")) ?? 300
+        if (
+          !Number.isSafeInteger(afterSeq) ||
+          afterSeq < 0 ||
+          !Number.isInteger(limit) ||
+          limit < 1 ||
+          limit > 500
+        )
+          throw new ReplicaRequestError()
+        json(response, 200, {
+          data: await DBManager.runTrackedOperation(() =>
+            syncJournal.readChangesAfter({ afterSeq, limit }),
+          ),
+        })
+        return
+      }
+      if (method === "POST" && url.pathname === "/api/replica/push") {
+        const input = await readJsonBody<PushBatch>(request, 32 * 1024 * 1024)
+        json(response, 200, { data: await replicaPushApplier.apply(input) })
+        return
+      }
+    }
+    if (method === "POST" && /^\/api\/feeds\/[^/]+\/repair$/.test(url.pathname)) {
+      if (!canUseTranslation(request)) {
+        requireRemoteAuth(response)
+        return
+      }
+      const feedId = decodeURIComponent(url.pathname.split("/")[3]!)
+      const mutation = await completeRemoteMutation({
+        operation: () => feedRepairService.repair(feedId),
+        buildChange: () => ({ reason: "refresh", scope: "feeds", feedIds: [feedId] }),
+        event: "entries.updated",
+        broadcast,
+      })
+      json(response, 200, { data: mutation.result })
       return
     }
 
@@ -1661,6 +1751,9 @@ ${renderQrSvg(pairUri)}
       json(response, 200, {
         data: {
           ...base,
+          ...(activeRole === "replica"
+            ? { replicaLagMs: await replicaCoordinator.getReplicaLagMs() }
+            : {}),
           ...(endpoints.length > 0 ? { endpoints } : {}),
           translation: base.translation && canUseTranslation(request),
         },
@@ -2630,7 +2723,7 @@ ${renderQrSvg(pairUri)}
           }
         }
       } catch (error) {
-        writeVocabError(response, error)
+        if (!writeCatchUpError(request, response, error)) writeVocabError(response, error)
         return
       }
     }
@@ -3069,7 +3162,7 @@ class RemoteServerManagerStatic {
       previewFeed: (payload) => feedApplicationService.previewFeed(payload),
       updateReadStatus: async (payload) => {
         const { entryApplicationService } = await import("~/application/entry/service")
-        return entryApplicationService.updateReadStatus(payload)
+        return entryApplicationService.updateReadStatus(payload, replicaCoordinator.isCatchingUp)
       },
       updateEntryStar: async (payload) => {
         await collectionApplicationService.updateEntryStar(payload)
@@ -3151,8 +3244,10 @@ class RemoteServerManagerStatic {
       lookupDictionaryWord: (term, lang) => vocabApplicationService.lookupWord(term, lang),
       listVocab: (query) => vocabApplicationService.list(query),
       getVocab: (id) => vocabApplicationService.get(id),
-      saveVocabWord: (input) => vocabApplicationService.saveWord(input),
-      addVocabContext: (vocabId, context) => vocabApplicationService.addContext(vocabId, context),
+      saveVocabWord: (input) =>
+        vocabApplicationService.saveWord(input, replicaCoordinator.isCatchingUp),
+      addVocabContext: (vocabId, context) =>
+        vocabApplicationService.addContext(vocabId, context, replicaCoordinator.isCatchingUp),
       updateVocab: (id, patch) => vocabApplicationService.update(id, patch),
       deleteVocab: (id) => vocabApplicationService.delete(id),
       listActiveVocabForEcho: (lang) => vocabApplicationService.listActiveForEcho(lang),
@@ -3358,10 +3453,12 @@ class RemoteServerManagerStatic {
           response.end()
           return
         }
+        if (writeCatchUpError(request, response, error)) return
         if (
           error instanceof AgentApplicationError ||
           error instanceof RemoteAuthError ||
           error instanceof SearchQueryError ||
+          error instanceof ReplicaRequestError ||
           error instanceof RemoteSyncError
         ) {
           json(response, error.statusCode, {
@@ -3440,7 +3537,8 @@ class RemoteServerManagerStatic {
 
   broadcast(event: RemoteEventName, payload: RemoteEventPayload = {}) {
     if (
-      (event === "annotations.updated" ||
+      (event === "settings.updated" ||
+        event === "annotations.updated" ||
         event === "reading-queue.updated" ||
         event === "vocab.updated") &&
       hasMainRuntime()
@@ -3488,3 +3586,4 @@ class RemoteServerManagerStatic {
 }
 
 export const RemoteServerManager = new RemoteServerManagerStatic()
+syncJournal.broadcast = (event) => RemoteServerManager.broadcast("replica.changed", event)

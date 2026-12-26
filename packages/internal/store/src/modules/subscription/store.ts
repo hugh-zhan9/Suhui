@@ -15,6 +15,7 @@ import { createImmerSetter, createTransaction, createZustandStore } from "../../
 import { dbStoreMorph } from "../../morph/db-store"
 import { buildSubscriptionDbId, storeDbMorph } from "../../morph/store-db"
 import { runtimeClient } from "../../runtime"
+import { getLocalWriteIpc } from "../../runtime/local-write-ipc"
 import { collectionActions, useCollectionStore } from "../collection/store"
 import { invalidateEntriesQuery } from "../entry/hooks"
 import { entryActions } from "../entry/store"
@@ -243,10 +244,11 @@ class SubscriptionActions implements Hydratable, Resetable {
       })
     })
 
-    tx.persist(() => {
-      return SubscriptionService.upsertMany(
-        subscriptions.map((s) => storeDbMorph.toSubscriptionSchema(s)),
-      )
+    tx.persist(async () => {
+      const rows = subscriptions.map((s) => storeDbMorph.toSubscriptionSchema(s))
+      const ipc = getLocalWriteIpc()
+      if (ipc) await ipc.invoke("db.upsertSubscriptions", rows)
+      else await SubscriptionService.upsertMany(rows)
     })
 
     await tx.run()
@@ -293,8 +295,10 @@ class SubscriptionActions implements Hydratable, Resetable {
       })
     })
 
-    tx.persist(() => {
-      return SubscriptionService.purgeAllForMaintenance()
+    tx.persist(async () => {
+      const ipc = getLocalWriteIpc()
+      if (ipc) await ipc.invoke("db.purgeForMaintenance", "subscriptions")
+      else await SubscriptionService.purgeAllForMaintenance()
     })
 
     await tx.run()
@@ -594,13 +598,8 @@ class SubscriptionSyncService {
       })
     })
 
-    tx.persist(() => {
-      return SubscriptionService.patch(
-        storeDbMorph.toSubscriptionSchema({
-          ...current,
-          view,
-        }),
-      )
+    tx.request(async () => {
+      await runtimeClient.subscriptions.update({ ...current, view })
     })
 
     await tx.run()
@@ -640,15 +639,6 @@ class SubscriptionSyncService {
         }
 
         draft.categories[view].add(category)
-      })
-    })
-
-    tx.persist(() => {
-      return SubscriptionService.patchMany({
-        feedIds,
-        data: {
-          category: null,
-        },
       })
     })
 
@@ -730,15 +720,6 @@ class SubscriptionSyncService {
           draft.categoryOpenStateByView[view][lastCategory] = lastCategoryOpenState
           delete draft.categoryOpenStateByView[view][newCategory]
         }
-      })
-    })
-
-    tx.persist(() => {
-      return SubscriptionService.patchMany({
-        feedIds,
-        data: {
-          category: newCategory,
-        },
       })
     })
 

@@ -195,7 +195,7 @@ export class SearchApplicationService {
             db
               .select({ id: entryTagsTable.entryId, text: entryTagsTable.tag })
               .from(entryTagsTable)
-              .where(inArray(entryTagsTable.entryId, ids))
+              .where(and(inArray(entryTagsTable.entryId, ids), isNull(entryTagsTable.deletedAt)))
               .orderBy(entryTagsTable.tag),
           ])
           for (const [field, values] of [

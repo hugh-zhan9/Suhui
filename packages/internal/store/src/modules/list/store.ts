@@ -3,6 +3,7 @@ import { ListService } from "@suhui/database/services/list"
 import type { Hydratable, Resetable } from "../../lib/base"
 import { createTransaction, createZustandStore } from "../../lib/helper"
 import { storeDbMorph } from "../../morph/store-db"
+import { getLocalWriteIpc } from "../../runtime/local-write-ipc"
 import { whoami } from "../user/getters"
 import type { CreateListModel, ListModel } from "./types"
 
@@ -54,8 +55,11 @@ class ListActions implements Hydratable, Resetable {
       this.upsertManyInSession(lists)
     })
 
-    tx.persist(() => {
-      return ListService.upsertMany(lists.map((list) => storeDbMorph.toListSchema(list)))
+    tx.persist(async () => {
+      const rows = lists.map((list) => storeDbMorph.toListSchema(list))
+      const ipc = getLocalWriteIpc()
+      if (ipc) await ipc.invoke("db.upsertLists", rows)
+      else await ListService.upsertMany(rows)
     })
     await tx.run()
   }
@@ -66,8 +70,10 @@ class ListActions implements Hydratable, Resetable {
       set(defaultState)
     })
 
-    tx.persist(() => {
-      return ListService.purgeAllForMaintenance()
+    tx.persist(async () => {
+      const ipc = getLocalWriteIpc()
+      if (ipc) await ipc.invoke("db.purgeForMaintenance", "lists")
+      else await ListService.purgeAllForMaintenance()
     })
 
     await tx.run()
@@ -125,41 +131,15 @@ class ListSyncServices {
   }
 
   async updateList(params: { listId: string; list: CreateListModel }) {
-    const tx = createTransaction()
     const snapshot = get().lists[params.listId]
     if (!snapshot) return
-
-    const nextModel = {
-      title: params.list.title,
-      description: params.list.description,
-      image: params.list.image,
-      view: params.list.view,
+    await listActions.upsertMany([{ ...snapshot, ...params.list }])
+    if (params.list.view === snapshot.view) return
+    const { subscriptionSyncService } = await import("../subscription/store")
+    await subscriptionSyncService.changeListView({
       listId: params.listId,
-    }
-
-    tx.store(async () => {
-      await listActions.upsertMany([
-        {
-          ...snapshot,
-          ...nextModel,
-        },
-      ])
+      view: params.list.view,
     })
-
-    tx.persist(async () => {
-      if (params.list.view === snapshot.view) return
-      const { subscriptionSyncService } = await import("../subscription/store")
-      await subscriptionSyncService.changeListView({
-        listId: params.listId,
-        view: params.list.view,
-      })
-    })
-
-    tx.rollback(async () => {
-      await listActions.upsertMany([snapshot])
-    })
-
-    await tx.run()
   }
 
   /**

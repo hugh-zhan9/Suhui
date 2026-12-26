@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto"
 
-import { runInMainTransaction } from "@suhui/database/db.main"
 import type { EntryRuleActions } from "@suhui/database/schemas/postgres"
 import {
   collectionsTable,
@@ -12,8 +11,10 @@ import {
 } from "@suhui/database/schemas/index"
 import { EntryService } from "@suhui/database/services/entry"
 import { EntryRuleService } from "@suhui/database/services/entry-rule"
+import { writeRows } from "@suhui/database/services/internal/write"
 import { and, asc, eq, gt, isNull, lte, sql } from "drizzle-orm"
 
+import { syncTransaction } from "~/application/sync/sync-bridge"
 import { DBManager } from "~/manager/db"
 
 import {
@@ -22,6 +23,7 @@ import {
   normalizeRuleTerms,
   normalizeTags,
 } from "../local-reading/domain"
+import { isReplica } from "../sync/replica-config"
 
 type RuleInput = {
   name: string
@@ -72,6 +74,7 @@ export class RuleApplicationService {
   }
 
   async processNewEntries(entryIds: string[]) {
+    if (isReplica()) return { processed: 0, applied: 0 }
     const [rules, entries] = await Promise.all([
       EntryRuleService.getActiveRules(),
       EntryService.getEntryMany(Array.from(new Set(entryIds))),
@@ -178,78 +181,121 @@ export class RuleApplicationService {
   ) {
     if (!rule || entries.length === 0) return 0
     // 用方言无关的事务：drizzle 的 sqlite 驱动是同步的，db.transaction 不接受异步回调
-    return runInMainTransaction(async (transaction) => {
+    return syncTransaction(async (transaction) => {
       let applied = 0
       for (const entry of entries) {
         const now = Date.now()
-        const inserted = await transaction
-          .insert(entryRuleApplicationsTable)
-          .values({
-            ruleId: rule.id,
-            entryId: entry.id,
-            ruleVersion: rule.version,
-            appliedAt: now,
-          })
-          .onConflictDoNothing()
-          .returning({ entryId: entryRuleApplicationsTable.entryId })
+        const inserted = await writeRows(
+          entryRuleApplicationsTable,
+          (tx) =>
+            tx
+              .insert(entryRuleApplicationsTable)
+              .values({
+                ruleId: rule.id,
+                entryId: entry.id,
+                ruleVersion: rule.version,
+                appliedAt: now,
+              })
+              .onConflictDoNothing(),
+          { returning: true, transaction },
+        )
         if (inserted.length === 0) continue
 
         if (rule.actions.markRead) {
-          await transaction
-            .update(entriesTable)
-            .set({ read: true })
-            .where(eq(entriesTable.id, entry.id))
+          await writeRows(
+            entriesTable,
+            (tx) =>
+              tx
+                .update(entriesTable)
+                .set({ read: true, readUpdatedAt: now })
+                .where(eq(entriesTable.id, entry.id)),
+            { read: true, transaction },
+          )
         }
         if (rule.actions.star) {
-          await transaction
-            .insert(collectionsTable)
-            .values({
-              entryId: entry.id,
-              feedId: entry.feedId,
-              createdAt: new Date(now).toISOString(),
-              view: 1,
-              deletedAt: null,
-            })
-            .onConflictDoUpdate({
-              target: collectionsTable.entryId,
-              set: { deletedAt: null, feedId: entry.feedId },
-            })
+          await writeRows(
+            collectionsTable,
+            (tx) =>
+              tx
+                .insert(collectionsTable)
+                .values({
+                  entryId: entry.id,
+                  feedId: entry.feedId,
+                  createdAt: new Date(now).toISOString(),
+                  view: 1,
+                  updatedAt: now,
+                  deletedAt: null,
+                })
+                .onConflictDoUpdate({
+                  target: collectionsTable.entryId,
+                  set: { deletedAt: null, updatedAt: now, feedId: entry.feedId },
+                }),
+            { transaction },
+          )
         }
         if (rule.actions.addToReadingQueue) {
-          await transaction
-            .insert(readingQueueTable)
-            .values({
-              entryId: entry.id,
-              status: "pending",
-              addedAt: now,
-              completedAt: null,
-              updatedAt: now,
-            })
-            .onConflictDoUpdate({
-              target: readingQueueTable.entryId,
-              set: {
-                status: "pending",
-                addedAt: sql`CASE WHEN ${readingQueueTable.status} = 'pending' THEN ${readingQueueTable.addedAt} ELSE ${now} END`,
-                completedAt: null,
-                updatedAt: now,
-              },
-            })
+          await writeRows(
+            readingQueueTable,
+            (tx) =>
+              tx
+                .insert(readingQueueTable)
+                .values({
+                  entryId: entry.id,
+                  status: "pending",
+                  addedAt: now,
+                  completedAt: null,
+                  deletedAt: null,
+                  updatedAt: now,
+                })
+                .onConflictDoUpdate({
+                  target: readingQueueTable.entryId,
+                  set: {
+                    status: "pending",
+                    addedAt: sql`CASE WHEN ${readingQueueTable.deletedAt} IS NULL AND ${readingQueueTable.status} = 'pending' THEN ${readingQueueTable.addedAt} ELSE ${now} END`,
+                    completedAt: null,
+                    deletedAt: null,
+                    updatedAt: now,
+                  },
+                }),
+            { transaction },
+          )
         }
         if (rule.actions.hide) {
-          await transaction
-            .insert(entryUserStateTable)
-            .values({ entryId: entry.id, hidden: true, updatedAt: now })
-            .onConflictDoUpdate({
-              target: entryUserStateTable.entryId,
-              set: { hidden: true, updatedAt: now },
-            })
+          await writeRows(
+            entryUserStateTable,
+            (tx) =>
+              tx
+                .insert(entryUserStateTable)
+                .values({ entryId: entry.id, hidden: true, updatedAt: now })
+                .onConflictDoUpdate({
+                  target: entryUserStateTable.entryId,
+                  set: { hidden: true, updatedAt: now },
+                }),
+            { transaction },
+          )
         }
         const tags = normalizeTags(rule.actions.tags ?? [])
         if (tags.length > 0) {
-          await transaction
-            .insert(entryTagsTable)
-            .values(tags.map((tag) => ({ entryId: entry.id, tag, createdAt: now })))
-            .onConflictDoNothing()
+          await writeRows(
+            entryTagsTable,
+            (tx) =>
+              tx
+                .insert(entryTagsTable)
+                .values(
+                  tags.map((tag) => ({
+                    entryId: entry.id,
+                    tag,
+                    createdAt: now,
+                    updatedAt: now,
+                    deletedAt: null,
+                  })),
+                )
+                .onConflictDoUpdate({
+                  target: [entryTagsTable.entryId, entryTagsTable.tag],
+                  set: { updatedAt: now, deletedAt: null },
+                }),
+            { transaction },
+          )
         }
         applied += 1
       }

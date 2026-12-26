@@ -7,6 +7,7 @@ import {
   entriesTable,
   entryHighlightsTable,
   entryNotesTable,
+  entryTagsTable,
   feedsTable,
   listsTable,
   readingQueueTable,
@@ -24,6 +25,8 @@ import { DBManager } from "~/manager/db"
 import { createNodeRuntime } from "~/runtime/node-runtime"
 import { resetMainRuntime, setMainRuntime } from "~/runtime/registry"
 
+import { entryQueryService } from "../entry/query-service"
+import { ruleApplicationService } from "../rules/service"
 import { computeTranslationSourceHash } from "../translation/service"
 import { remoteSyncApplicationService as sync, RemoteSyncError } from "./remote-sync-service"
 
@@ -88,6 +91,7 @@ beforeEach(async () => {
       ...newestSource,
       read: true,
       readabilityUpdatedAt: 80,
+      readUpdatedAt: 70,
     },
     { ...entry("newest-a", 300, 20), readabilityContent: "<p>Legacy readable body</p>" },
     { ...entry("earlier", 300, 15), read: false },
@@ -100,6 +104,7 @@ beforeEach(async () => {
     { entryId: "earlier", feedId: "active-feed", view: 0, deletedAt: 70 },
   ])
   await db.insert(readingQueueTable).values([
+    { entryId: "newest-a", status: "pending", addedAt: 20, updatedAt: 40, deletedAt: 40 },
     { entryId: "earlier", status: "pending", addedAt: 30, updatedAt: 30 },
     { entryId: "newest-b", status: "completed", addedAt: 35, completedAt: 50, updatedAt: 50 },
   ])
@@ -226,6 +231,54 @@ afterEach(async () => {
 })
 
 describe("RemoteSyncApplicationService", () => {
+  it("includes a newly replicated older entry at the incremental boundary", async () => {
+    const since = Date.now()
+    await DBManager.getDB()
+      .update(entriesTable)
+      .set({ localSyncedAt: since })
+      .where(eq(entriesTable.id, "earlier"))
+    expect((await sync.getDelta({ since })).entries.map((entry) => entry.id)).toEqual(["earlier"])
+    expect((await sync.getDelta({ since: since + 1 })).entries).toEqual([])
+  })
+
+  it("excludes tombstones from both entry views and restores rule actions once", async () => {
+    const db = DBManager.getDB()
+    const entryId = "newest-a"
+    await db
+      .insert(entryTagsTable)
+      .values({ entryId, tag: "news", createdAt: 1, updatedAt: 2, deletedAt: 2 })
+    for (const deduplicate of [false, true]) {
+      const page = await entryQueryService.list({
+        scope: { kind: "feeds", feedIds: ["active-feed"] },
+        deduplicate,
+      })
+      expect(page.items.find((item) => item.id === entryId)?.tags).toEqual([])
+    }
+    await ruleApplicationService.createRule({
+      name: "Read news",
+      feedIds: ["active-feed"],
+      titleKeywords: [],
+      actions: { markRead: true, star: true, tags: ["news"], addToReadingQueue: true },
+    })
+    expect(await ruleApplicationService.processNewEntries([entryId])).toMatchObject({ applied: 1 })
+    expect(await ruleApplicationService.processNewEntries([entryId])).toMatchObject({ applied: 0 })
+    const row = await db.query.entriesTable.findFirst({ where: eq(entriesTable.id, entryId) })
+    expect(row?.readUpdatedAt).toBeGreaterThan(40)
+    const updatedAt = row!.readUpdatedAt
+    expect(
+      await db.query.entryTagsTable.findFirst({ where: eq(entryTagsTable.entryId, entryId) }),
+    ).toMatchObject({ tag: "news", updatedAt, deletedAt: null })
+    expect(
+      await db.query.collectionsTable.findFirst({ where: eq(collectionsTable.entryId, entryId) }),
+    ).toMatchObject({ updatedAt, deletedAt: null })
+    const delta = await sync.getDelta({ entryLimit: 1, entryCursor: null })
+    expect(delta.readingQueue.find((item) => item.entryId === entryId)).toMatchObject({
+      status: "pending",
+      addedAt: updatedAt,
+      updatedAt,
+    })
+  })
+
   it("cold-syncs current metadata, annotations and descending summary pages", async () => {
     const first = await sync.getDelta({ entryLimit: 1, entryCursor: null })
     expect(first.subscriptions).toEqual(
@@ -266,6 +319,7 @@ describe("RemoteSyncApplicationService", () => {
         publishedAt: 300,
         insertedAt: 20,
         read: true,
+        readUpdatedAt: 70,
         hasReadability: true,
         readabilityUpdatedAt: 80,
         media: null,
@@ -440,10 +494,10 @@ describe("RemoteSyncApplicationService", () => {
       sync.getReadStates(["newest-b", "earlier", "deleted", "missing", "newest-b"]),
     ).resolves.toEqual({
       states: {
-        "newest-b": { read: true, deleted: false, readabilityUpdatedAt: 80 },
-        earlier: { read: false, deleted: false, readabilityUpdatedAt: null },
-        deleted: { read: true, deleted: true, readabilityUpdatedAt: null },
-        missing: { read: false, deleted: true, readabilityUpdatedAt: null },
+        "newest-b": { readUpdatedAt: 70, read: true, deleted: false, readabilityUpdatedAt: 80 },
+        earlier: { readUpdatedAt: null, read: false, deleted: false, readabilityUpdatedAt: null },
+        deleted: { readUpdatedAt: null, read: true, deleted: true, readabilityUpdatedAt: null },
+        missing: { readUpdatedAt: null, read: false, deleted: true, readabilityUpdatedAt: null },
       },
     })
     await expect(sync.getReadStates([])).resolves.toEqual({ states: {} })

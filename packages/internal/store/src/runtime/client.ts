@@ -11,6 +11,8 @@ import type {
 } from "@suhui/shared/vocab"
 import type { XReplyItem } from "@suhui/shared/x"
 
+import { getLocalWriteIpc } from "./local-write-ipc"
+
 import type {
   RuntimeDictionaryPackStatus,
   RuntimeExportVocabInput,
@@ -500,7 +502,7 @@ export const runtimeClient = {
         return handleRemoteMutationResponse(response)
       }
 
-      const ipc = getIpc()
+      const ipc = getLocalWriteIpc()
       if (ipc) {
         await ipc.invoke("db.updateReadStatus", payload)
         return
@@ -588,7 +590,7 @@ export const runtimeClient = {
     },
 
     async update(subscription: SubscriptionModel) {
-      if (!getRuntimeEnv().isRemote && !getIpc()) {
+      if (!getRuntimeEnv().isRemote && typeof window === "undefined") {
         await SubscriptionService.patch(storeDbMorph.toSubscriptionSchema(subscription))
         return
       }
@@ -639,7 +641,7 @@ export const runtimeClient = {
         return handleRemoteMutationResponse(response)
       }
 
-      const ipc = getIpc()
+      const ipc = getLocalWriteIpc()
       if (ipc) {
         await ipc.invoke("db.deleteSubscriptionByTargets", payload)
         return
@@ -660,7 +662,7 @@ export const runtimeClient = {
         return handleRemoteMutationResponse(response)
       }
 
-      const ipc = getIpc()
+      const ipc = getLocalWriteIpc()
       if (ipc) {
         await ipc.invoke("db.batchUpdateSubscriptions", payload)
         return

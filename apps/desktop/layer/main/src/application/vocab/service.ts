@@ -698,7 +698,7 @@ export class VocabApplicationService {
     return item ?? null
   }
 
-  async saveWord(input: SaveWordInput): Promise<SaveWordResult> {
+  async saveWord(input: SaveWordInput, requireEntry = false): Promise<SaveWordResult> {
     if (!input || typeof input !== "object") {
       throw new Error("Invalid saveWord input")
     }
@@ -754,6 +754,9 @@ export class VocabApplicationService {
             ? autoDictSummary
             : undefined
 
+      const contextAnchor = validatedContext
+        ? await this.resolveContextAnchor(validatedContext, requireEntry)
+        : null
       const saved = await VocabService.upsert({
         id: input.id,
         lang: normalizedLang,
@@ -767,8 +770,13 @@ export class VocabApplicationService {
       })
 
       let attachedContextId: string | null = null
-      if (validatedContext) {
-        const attached = await this.attachValidatedContext(saved.id, validatedContext, now)
+      if (validatedContext && contextAnchor) {
+        const attached = await this.attachValidatedContext(
+          saved.id,
+          validatedContext,
+          contextAnchor,
+          now,
+        )
         attachedContextId = attached.id
       }
 
@@ -791,6 +799,7 @@ export class VocabApplicationService {
   async addContext(
     vocabId: string,
     contextInput: VocabContextInput,
+    requireEntry = false,
   ): Promise<VocabContextWithEntry> {
     const normalizedVocabId = requireNonEmptyString(vocabId, "Vocab id")
     if (!contextInput || typeof contextInput !== "object") {
@@ -804,7 +813,12 @@ export class VocabApplicationService {
       }
 
       const validated = this.validateContextInput(contextInput, existingItem.term)
-      const attached = await this.attachValidatedContext(existingItem.id, validated, this.now())
+      const attached = await this.attachValidatedContext(
+        existingItem.id,
+        validated,
+        await this.resolveContextAnchor(validated, requireEntry),
+        this.now(),
+      )
       const enrichedList = await VocabService.getContextsByVocabIds([existingItem.id])
       const enriched = enrichedList.find((ctx) => ctx.id === attached.id)
       if (enriched) return enriched
@@ -1192,10 +1206,9 @@ export class VocabApplicationService {
   private async attachValidatedContext(
     vocabId: string,
     validated: ReturnType<VocabApplicationService["validateContextInput"]>,
+    resolved: Awaited<ReturnType<VocabApplicationService["resolveContextAnchor"]>>,
     now: number,
   ) {
-    const resolved = await this.resolveContextAnchor(validated)
-
     // Deduplicate identical (entryId, normalized sentence) occurrences for this word
     const existingContexts = await VocabService.getContextsByVocabIds([vocabId])
     const targetSentence = normalizeWhitespace(validated.sentence).toLowerCase()
@@ -1232,6 +1245,7 @@ export class VocabApplicationService {
 
   private async resolveContextAnchor(
     validated: ReturnType<VocabApplicationService["validateContextInput"]>,
+    requireEntry: boolean,
   ): Promise<{
     quote: string
     prefix: string
@@ -1284,6 +1298,7 @@ export class VocabApplicationService {
 
     const [entry] = await EntryService.getEntryMany([validated.entryId])
     if (!entry) {
+      if (requireEntry) throw new Error("REMOTE_ENTRY_NOT_FOUND")
       return {
         quote: effectiveQuote,
         prefix: effectivePrefix,

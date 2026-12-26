@@ -1,15 +1,32 @@
 import { randomUUID } from "node:crypto"
 
 import { executeMainRawSql } from "@suhui/database/db.main"
-import type { ExtraModel } from "@suhui/database/schemas/types"
+import type {
+  CollectionSchema,
+  EntrySchema,
+  ExtraModel,
+  ListSchema,
+  SubscriptionSchema,
+} from "@suhui/database/schemas/types"
+import { CollectionService } from "@suhui/database/services/collection"
 import { EntryService } from "@suhui/database/services/entry"
 import { FeedService } from "@suhui/database/services/feed"
+import { InboxService } from "@suhui/database/services/inbox"
+import { UserService } from "@suhui/database/services/user"
+import { summaryService } from "@suhui/database/services/summary"
+import { TranslationService } from "@suhui/database/services/translation"
+import { ListService } from "@suhui/database/services/list"
+import { SubscriptionService } from "@suhui/database/services/subscription"
 import { createEntryChangeEventV1 } from "@suhui/shared/entry-change"
 import { and, eq, inArray, isNotNull, isNull } from "drizzle-orm"
 import { session } from "electron"
 import type { IpcContext } from "electron-ipc-decorator"
 import { IpcMethod, IpcService } from "electron-ipc-decorator"
 
+import {
+  collectionApplicationService,
+  type UpdateEntryStarPayload,
+} from "~/application/collection/service"
 import { entryQueryService } from "~/application/entry/query-service"
 import type { EntryListQuery } from "~/application/entry/query-types"
 import { entryApplicationService } from "~/application/entry/service"
@@ -24,6 +41,7 @@ import { feedRepairService } from "~/application/feed/repair-service"
 import { feedApplicationService } from "~/application/feed/service"
 import { localReadingPipeline } from "~/application/local-reading/pipeline"
 import { subscriptionApplicationService } from "~/application/subscription/service"
+import { isReplica } from "~/application/sync/replica-config"
 import { X_DEFAULT_FEED_VIEW } from "~/application/x/service"
 import { isCanonicalXSourceUrl } from "~/application/x/url"
 import { store } from "~/lib/store"
@@ -33,7 +51,6 @@ import type { DbType } from "~/manager/db-config"
 import { FeedRefreshService } from "~/manager/feed-refresh"
 import { broadcastLocalFeedRefreshCompleted } from "~/manager/local-feed-refresh-events"
 import { appendRefreshAuditTrace } from "~/manager/refresh-audit-log"
-import { drainPendingOps } from "~/manager/sync-applier"
 import { RemoteServerManager } from "~/remote/manager"
 import { debugStartupReadTrace } from "~/startup-read-trace"
 
@@ -533,6 +550,7 @@ export class DbService extends IpcService {
         ...form,
         view: resolvedView,
       })
+      if (isReplica()) return result
       RemoteServerManager.broadcast(
         "subscriptions.updated",
         createEntryChangeEventV1({
@@ -561,6 +579,7 @@ export class DbService extends IpcService {
   @IpcMethod()
   async refreshFeed(_context: IpcContext, feedId: string, meta?: RefreshInvocationMeta) {
     await this.waitForDatabase()
+    if (isReplica()) return feedApplicationService.refreshFeed(feedId)
     return DBManager.runTrackedOperation(() =>
       runFeedOperation(feedId, () => this.refreshFeedUnlocked(feedId, meta)),
     )
@@ -569,6 +588,7 @@ export class DbService extends IpcService {
   @IpcMethod()
   async repairFeed(_context: IpcContext, feedId: string) {
     await this.waitForDatabase()
+    if (isReplica()) return feedRepairService.repair(feedId)
     const result = await feedRepairService.repair(feedId)
     const changeSet = createEntryChangeEventV1({
       batchId: randomUUID(),
@@ -588,6 +608,7 @@ export class DbService extends IpcService {
   @IpcMethod()
   async loadFeedHistory(_context: IpcContext, feedId: string) {
     await this.waitForDatabase()
+    if (isReplica()) return feedHistoryService.loadMore(feedId)
     const result = await feedHistoryService.loadMore(feedId)
     if (result.added > 0) {
       RemoteServerManager.broadcast(
@@ -605,22 +626,143 @@ export class DbService extends IpcService {
     return result
   }
 
+  private async write<T>(operation: () => Promise<T>) {
+    await this.waitForDatabase()
+    return DBManager.runTrackedOperation(operation)
+  }
+
   @IpcMethod()
-  async notifyBulkReadChanged(_context: IpcContext, feedIds: string[]) {
-    const normalizedFeedIds = Array.isArray(feedIds)
-      ? feedIds.map((id) => (typeof id === "string" ? id.trim() : "")).filter(Boolean)
-      : []
+  async updateBulkReadStatus(
+    _context: IpcContext,
+    payload: {
+      feedIds: string[]
+      read: boolean
+      time?: Parameters<typeof EntryService.patchMany>[0]["time"]
+    },
+  ) {
+    const { feedIds, read, time } = payload
+    if (feedIds.length === 0) return
+    await this.write(() => EntryService.patchMany({ feedIds, entry: { read }, time }))
     RemoteServerManager.broadcast(
       "entries.updated",
       createEntryChangeEventV1({
         batchId: randomUUID(),
         reason: "read",
         source: "desktop",
-        scope: normalizedFeedIds.length > 0 ? "feeds" : "all",
-        feedIds: normalizedFeedIds,
+        scope: "feeds",
+        feedIds,
         completedAt: Date.now(),
       }),
     )
+  }
+
+  private broadcastCollections(entryIds: string[]) {
+    RemoteServerManager.broadcast(
+      "entries.updated",
+      createEntryChangeEventV1({
+        batchId: randomUUID(),
+        reason: "collection",
+        source: "desktop",
+        scope: "all",
+        feedIds: [],
+        entryIds,
+        completedAt: Date.now(),
+      }),
+    )
+  }
+
+  @IpcMethod()
+  async updateEntryStar(_context: IpcContext, payload: UpdateEntryStarPayload) {
+    await this.write(() => collectionApplicationService.updateEntryStar(payload))
+    this.broadcastCollections([payload.entryId])
+  }
+
+  @IpcMethod()
+  async upsertCollections(
+    _context: IpcContext,
+    rows: CollectionSchema[],
+    options?: { reset?: boolean },
+  ) {
+    if (rows.length === 0) return
+    await this.write(() => CollectionService.upsertMany(rows, options))
+    this.broadcastCollections(rows.map((row) => row.entryId))
+  }
+
+  @IpcMethod()
+  async deleteCollections(_context: IpcContext, entryIds: string[]) {
+    if (entryIds.length === 0) return
+    await this.write(() => CollectionService.deleteMany(entryIds))
+    this.broadcastCollections(entryIds)
+  }
+
+  @IpcMethod()
+  async upsertEntries(_context: IpcContext, rows: EntrySchema[]) {
+    return this.write(() => EntryService.upsertMany(rows))
+  }
+
+  @IpcMethod()
+  async patchEntry(_context: IpcContext, patch: Parameters<typeof EntryService.patch>[0]) {
+    return this.write(() => EntryService.patch(patch))
+  }
+
+  @IpcMethod()
+  async deleteEntries(_context: IpcContext, entryIds: string[]) {
+    return this.write(() => EntryService.deleteMany(entryIds))
+  }
+
+  @IpcMethod()
+  async upsertSubscriptions(_context: IpcContext, rows: SubscriptionSchema[]) {
+    return this.write(() => SubscriptionService.upsertMany(rows))
+  }
+
+  @IpcMethod()
+  async upsertInboxes(_context: IpcContext, rows: Parameters<typeof InboxService.upsertMany>[0]) {
+    return this.write(() => InboxService.upsertMany(rows))
+  }
+
+  @IpcMethod()
+  async upsertUsers(_context: IpcContext, rows: Parameters<typeof UserService.upsertMany>[0]) {
+    return this.write(() => UserService.upsertMany(rows))
+  }
+
+  @IpcMethod()
+  async removeCurrentUser(_context: IpcContext) {
+    return this.write(() => UserService.removeCurrentUser())
+  }
+
+  @IpcMethod()
+  async insertSummary(
+    _context: IpcContext,
+    row: Parameters<typeof summaryService.insertSummary>[0],
+  ) {
+    return this.write(() => summaryService.insertSummary(row))
+  }
+
+  @IpcMethod()
+  async insertTranslation(
+    _context: IpcContext,
+    row: Parameters<typeof TranslationService.insertTranslation>[0],
+  ) {
+    return this.write(() => TranslationService.insertTranslation(row))
+  }
+
+  @IpcMethod()
+  async upsertLists(_context: IpcContext, rows: ListSchema[]) {
+    return this.write(() => ListService.upsertMany(rows))
+  }
+
+  @IpcMethod()
+  async purgeForMaintenance(
+    _context: IpcContext,
+    target: "collections" | "entries" | "subscriptions" | "lists",
+  ) {
+    const services = {
+      collections: CollectionService,
+      entries: EntryService,
+      subscriptions: SubscriptionService,
+      lists: ListService,
+    }
+    return this.write(() => services[target].purgeAllForMaintenance())
   }
 
   private async refreshFeedUnlocked(feedId: string, meta?: RefreshInvocationMeta) {
@@ -786,6 +928,7 @@ export class DbService extends IpcService {
           preserveRead: true,
           preserveExtra: true,
           preserveCorrectedPublishedAt: true,
+          skipUnchanged: true,
         })
         await applyFeedPublishedAtFallbackAfterUpsert({
           feed: { url: refreshedFeed.url, siteUrl: refreshedFeed.siteUrl },
@@ -803,13 +946,6 @@ export class DbService extends IpcService {
           .map((entry) => entry.id)
         await localReadingPipeline.processNewEntries(newEntryIds)
       }
-
-      refreshLog("info", trace, "refresh.schedule_pending_ops_drain")
-      drainPendingOps().catch((err) => {
-        refreshLog("error", trace, "refresh.pending_ops_drain_failed", {
-          reason: err instanceof Error ? err.message : String(err),
-        })
-      })
 
       refreshLog("info", trace, "refresh.completed", {
         entriesCount: entries.length,
@@ -884,6 +1020,22 @@ export class DbService extends IpcService {
   @IpcMethod()
   async refreshLocalSubscribedFeeds(_context: IpcContext, meta?: RefreshInvocationMeta) {
     await this.waitForDatabase()
+    if (isReplica()) {
+      const { total, successCount, failCount, results } =
+        await feedApplicationService.refreshAllFeeds()
+      const batchId = randomUUID()
+      const changeSet = createEntryChangeEventV1({
+        batchId,
+        source: "replica",
+        reason: "refresh",
+        scope: "feeds",
+        feedIds: collectSuccessfulBatchFeedIds(results),
+        refreshed: successCount,
+        failed: failCount,
+        completedAt: Date.now(),
+      })
+      return { total, refreshed: successCount, failed: failCount, results, batchId, changeSet }
+    }
     const batchTrace = buildRefreshTrace("batch", {
       source: meta?.source || "manual-batch",
       traceId: meta?.traceId,

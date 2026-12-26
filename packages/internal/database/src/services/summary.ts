@@ -4,6 +4,7 @@ import { db } from "../db"
 import { summariesTable } from "../schemas"
 import type { SummarySchema } from "../schemas/types"
 import type { Resetable } from "./internal/base"
+import { writeRows } from "./internal/write"
 
 class SummaryServiceStatic implements Resetable {
   async purgeAllForMaintenance() {
@@ -22,16 +23,18 @@ class SummaryServiceStatic implements Resetable {
       }).filter(([_, value]) => !!value),
     )
 
-    await db
-      .insert(summariesTable)
-      .values({
-        ...data,
-        createdAt: new Date().toISOString(),
-      })
-      .onConflictDoUpdate({
-        target: [summariesTable.entryId, summariesTable.language],
-        set: updateExceptEmpty,
-      })
+    await writeRows(summariesTable, (tx) =>
+      tx
+        .insert(summariesTable)
+        .values({
+          ...data,
+          createdAt: new Date().toISOString(),
+        })
+        .onConflictDoUpdate({
+          target: [summariesTable.entryId, summariesTable.language],
+          set: updateExceptEmpty,
+        }),
+    )
   }
 
   async getSummary(entryId: string) {

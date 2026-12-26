@@ -21,6 +21,34 @@ beforeEach(() => {
 })
 
 describe("readability persistence", () => {
+  it("projects content pulled from the hub without recording a second local write", async () => {
+    await entrySyncServices.fetchEntryReadabilityContent("e1", async () => ({
+      synced: true,
+      content: "Synced text",
+    }))
+    expect(EntryService.patch).not.toHaveBeenCalled()
+    expect(getEntry("e1")?.readabilityContent).toBe("Synced text")
+  })
+
+  it("uses desktop IPC once and propagates failures without retrying via SQL", async () => {
+    const error = new Error("write rejected")
+    const invoke = vi.fn().mockRejectedValue(error)
+    vi.stubGlobal("window", { electron: { ipcRenderer: { invoke } } })
+    try {
+      await expect(
+        entryActions.updateEntryContent({ entryId: "e1", content: "New RSS" }),
+      ).rejects.toBe(error)
+      expect(invoke).toHaveBeenCalledExactlyOnceWith("db.patchEntry", {
+        id: "e1",
+        content: "New RSS",
+      })
+      expect(EntryService.patch).not.toHaveBeenCalled()
+      expect(getEntry("e1")?.content).toBe("RSS")
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it("waits for the database before exposing newly fetched text", async () => {
     let finish!: () => void
     const write = new Promise<void>((resolve) => {

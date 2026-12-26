@@ -1,4 +1,4 @@
-import { getMainSqlite } from "@suhui/database/db.main"
+import { getMainDB, getMainSqlite } from "@suhui/database/db.main"
 import * as sqliteSchema from "@suhui/database/schemas/sqlite"
 import { getTableColumns, getTableName, is } from "drizzle-orm"
 import { SQLiteTable } from "drizzle-orm/sqlite-core"
@@ -10,7 +10,12 @@ import type {
   RestoreMode,
   TableDefinition,
 } from "./storage"
-import { backupTables, definitionsByEntity, quoteIdentifier } from "./storage"
+import {
+  backupTables,
+  definitionsByEntity,
+  quoteIdentifier,
+  restoreConflictAction,
+} from "./storage"
 
 const EXPORT_PAGE_SIZE = 200
 
@@ -144,8 +149,14 @@ class SqliteRestoreTransaction implements BackupRestoreTransaction {
     private readonly mode: RestoreMode,
   ) {}
 
+  get db() {
+    return getMainDB()
+  }
+
   async clear() {
     // 与 postgres 侧一致：先清瞬态表，再逆序清业务表
+    this.sqlite.prepare("DELETE FROM replica_outbox").run()
+    this.sqlite.prepare("DELETE FROM sync_peer_state WHERE key = 'replica'").run()
     this.sqlite.prepare("DELETE FROM pending_sync_ops").run()
     this.sqlite.prepare("DELETE FROM content_cluster_rebuild_state").run()
     for (const definition of [...backupTables].reverse()) {
@@ -181,32 +192,8 @@ class SqliteRestoreTransaction implements BackupRestoreTransaction {
     const table = quoteIdentifier(definition.table)
     const quotedColumns = columns.map(quoteIdentifier).join(", ")
     const conflictColumns = definition.keyColumns.map(quoteIdentifier).join(", ")
-    const nonKeyColumns = columns.filter((column) => !definition.keyColumns.includes(column))
 
-    const updateClause = nonKeyColumns
-      .map((column) => {
-        const quoted = quoteIdentifier(column)
-        if (this.mode === "merge" && column === "deleted_at") {
-          // 本地仍存活的行不因备份里的墓碑而被删除
-          return `${quoted} = CASE WHEN ${table}.${quoted} IS NULL THEN NULL ELSE excluded.${quoted} END`
-        }
-        if (this.mode === "merge" && definition.entity === "entries" && column === "read") {
-          // 已读状态单调
-          return `${quoted} = (${table}.${quoted} IS TRUE OR excluded.${quoted} IS TRUE)`
-        }
-        return `${quoted} = excluded.${quoted}`
-      })
-      .join(", ")
-
-    const timestamp = definition.entity === "translations" ? "created_at" : "updated_at"
-    const freshnessGuard =
-      this.mode === "merge" && columns.includes(timestamp)
-        ? ` WHERE excluded.${quoteIdentifier(timestamp)} >= ${table}.${quoteIdentifier(timestamp)}`
-        : ""
-
-    const conflictAction = updateClause
-      ? `DO UPDATE SET ${updateClause}${freshnessGuard}`
-      : "DO NOTHING"
+    const conflictAction = restoreConflictAction(definition, columns, this.mode)
 
     const rowPlaceholder = `(${columns.map(() => "?").join(", ")})`
     const values = effectiveRecords.flatMap((record) =>

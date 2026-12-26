@@ -1,4 +1,18 @@
-import { and, asc, between, count, eq, exists, gt, inArray, isNull, lt, or, sql } from "drizzle-orm"
+import {
+  and,
+  asc,
+  between,
+  count,
+  eq,
+  exists,
+  gt,
+  inArray,
+  isNull,
+  lt,
+  ne,
+  or,
+  sql,
+} from "drizzle-orm"
 
 import { db } from "../db"
 import { entriesTable, feedsTable, subscriptionsTable } from "../schemas"
@@ -7,6 +21,7 @@ import type { EntrySchema } from "../schemas/types"
 import { debugStartupReadTrace } from "../startup-read-trace"
 import type { Resetable } from "./internal/base"
 import { conflictUpdateAllExcept } from "./internal/utils"
+import { writeRows } from "./internal/write"
 
 const entryJsonColumns = [
   "media",
@@ -108,6 +123,12 @@ const buildPreserveCorrectedPublishedAtExpr = () => {
   return sql`CASE WHEN ${entriesTable.publishedAt} > 0 AND ${isCorrected} AND (excluded.published_at <= 0 OR excluded.published_at > ${entriesTable.publishedAt} + ${CORRECTED_PUBLISHED_AT_GUARD_TOLERANCE_MS}) THEN ${entriesTable.publishedAt} ELSE excluded.published_at END`
 }
 
+const entryPatch = (entry: Partial<EntrySchema>) => {
+  const patch = sanitizeEntryJsonFields(entry)
+  if (entry.read !== undefined) patch.readUpdatedAt = entry.readUpdatedAt ?? Date.now()
+  return patch
+}
+
 class EntryServiceStatic implements Resetable {
   async purgeAllForMaintenance() {
     await db.delete(entriesTable).execute()
@@ -124,32 +145,56 @@ class EntryServiceStatic implements Resetable {
       preserveRead?: boolean
       preserveExtra?: boolean
       preserveCorrectedPublishedAt?: boolean
+      skipUnchanged?: boolean
     },
   ) {
     if (entries.length === 0) return
     // Preserve local updates made after the feed refresh started.
     const excluded: (keyof EntrySchema)[] = ["id"]
     if (options?.preserveReadability) excluded.push("readabilityContent", "readabilityUpdatedAt")
-    if (options?.preserveRead) excluded.push("read")
+    if (options?.preserveRead) excluded.push("read", "readUpdatedAt", "localSyncedAt")
     if (options?.preserveExtra) excluded.push("extra")
     const conflictSet = conflictUpdateAllExcept(entriesTable, excluded) as Record<string, unknown>
     if (options?.preserveCorrectedPublishedAt) {
       conflictSet.publishedAt = buildPreserveCorrectedPublishedAtExpr()
     }
-    await db
-      .insert(entriesTable)
-      .values(entries.map((entry) => sanitizeEntryJsonFields(entry)))
-      .onConflictDoUpdate({
-        target: [entriesTable.id],
-        set: conflictSet as any,
-      })
+    if (options?.skipUnchanged && options.preserveExtra) {
+      conflictSet.extra = sql`coalesce(excluded.extra, ${entriesTable.extra})`
+    }
+    // Compare the values the conflict would actually write. RETURNING then yields
+    // only changed keys, without reading the feed's entire HTML history into JS.
+    const changed = options?.skipUnchanged
+      ? or(
+          ...Object.keys(conflictSet)
+            .filter((key) => key !== "insertedAt" && key !== "inboxHandle" && key !== "deletedAt")
+            .map(
+              (key) =>
+                sql`${entriesTable[key as keyof EntrySchema]} IS DISTINCT FROM ${conflictSet[key]}`,
+            ),
+        )
+      : undefined
+    await writeRows(entriesTable, (tx) =>
+      tx
+        .insert(entriesTable)
+        .values(entries.map((entry) => sanitizeEntryJsonFields(entry)))
+        .onConflictDoUpdate({
+          target: [entriesTable.id],
+          set: conflictSet as any,
+          setWhere: changed,
+        }),
+    )
   }
 
   async patch(entry: Partial<EntrySchema> & { id: string }) {
-    await db
-      .update(entriesTable)
-      .set(sanitizeEntryJsonFields(entry))
-      .where(and(eq(entriesTable.id, entry.id), isNull(entriesTable.deletedAt)))
+    await writeRows(
+      entriesTable,
+      (tx) =>
+        tx
+          .update(entriesTable)
+          .set(entryPatch(entry))
+          .where(and(eq(entriesTable.id, entry.id), isNull(entriesTable.deletedAt))),
+      { read: entry.read !== undefined, readability: entry.readabilityContent !== undefined },
+    )
   }
 
   async patchMany({
@@ -174,21 +219,33 @@ class EntryServiceStatic implements Resetable {
         time: time ?? null,
       }))
     }
-    await db
-      .update(entriesTable)
-      .set(sanitizeEntryJsonFields(entry))
-      .where(
-        and(
-          or(inArray(entriesTable.id, entryIds ?? []), inArray(entriesTable.feedId, feedIds ?? [])),
-          isNull(entriesTable.deletedAt),
-          time && "startTime" in time
-            ? between(entriesTable.publishedAt, time.startTime, time.endTime)
-            : undefined,
-          time && "insertedBefore" in time
-            ? lt(entriesTable.insertedAt, time.insertedBefore)
-            : undefined,
-        ),
-      )
+    await writeRows(
+      entriesTable,
+      (tx) =>
+        tx
+          .update(entriesTable)
+          .set(entryPatch(entry))
+          .where(
+            and(
+              or(
+                inArray(entriesTable.id, entryIds ?? []),
+                inArray(entriesTable.feedId, feedIds ?? []),
+              ),
+              isNull(entriesTable.deletedAt),
+              typeof entry.read === "boolean" &&
+                Object.keys(entry).every((key) => key === "read" || key === "readUpdatedAt")
+                ? or(isNull(entriesTable.read), ne(entriesTable.read, entry.read))
+                : undefined,
+              time && "startTime" in time
+                ? between(entriesTable.publishedAt, time.startTime, time.endTime)
+                : undefined,
+              time && "insertedBefore" in time
+                ? lt(entriesTable.insertedAt, time.insertedBefore)
+                : undefined,
+            ),
+          ),
+      { read: entry.read !== undefined, readability: entry.readabilityContent !== undefined },
+    )
   }
 
   getEntryMany(entryId: string[]) {
@@ -227,10 +284,12 @@ class EntryServiceStatic implements Resetable {
 
   async deleteMany(entryIds: string[]) {
     if (entryIds.length === 0) return
-    await db
-      .update(entriesTable)
-      .set({ deletedAt: Date.now() })
-      .where(and(inArray(entriesTable.id, entryIds), isNull(entriesTable.deletedAt)))
+    await writeRows(entriesTable, (tx) =>
+      tx
+        .update(entriesTable)
+        .set({ deletedAt: Date.now() })
+        .where(and(inArray(entriesTable.id, entryIds), isNull(entriesTable.deletedAt))),
+    )
   }
 }
 

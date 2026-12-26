@@ -7,7 +7,6 @@ import { encodeEntryCursor } from "~/application/entry/query-cursor"
 import { entryQueryService } from "~/application/entry/query-service"
 import { unreadApplicationService } from "~/application/unread/service"
 import { DBManager } from "~/manager/db"
-import { syncLogger } from "~/manager/sync-logger"
 
 import { decodeAgentEntriesCursor } from "./cursor"
 import {
@@ -270,14 +269,6 @@ export class AgentApplicationService {
       entryIds: targetEntryIds,
       entry: { read },
     })
-
-    for (const entryId of targetEntryIds) {
-      syncLogger.record({
-        type: read ? "entry.mark_read" : "entry.mark_unread",
-        entityType: "entry",
-        entityId: entryId,
-      })
-    }
 
     return {
       updated: targetEntryIds.length,

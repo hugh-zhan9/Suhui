@@ -36,8 +36,6 @@ vi.mock("~/lib/store", () => ({ store: { get: vi.fn(), set: vi.fn(), delete: vi.
 vi.mock("~/logger", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), log: vi.fn() },
 }))
-vi.mock("~/manager/sync-applier", () => ({ drainPendingOps: async () => {} }))
-vi.mock("~/manager/sync-logger", () => ({ syncLogger: { record: vi.fn() } }))
 vi.mock("~/manager/refresh-audit-log", () => ({ appendRefreshAuditTrace: vi.fn() }))
 vi.mock("~/manager/local-feed-refresh-events", () => ({
   broadcastLocalFeedRefreshCompleted: vi.fn(),
@@ -86,6 +84,30 @@ afterEach(() => {
 afterAll(() => raw.close())
 
 describe.each(["manual", "background"] as const)("%s refresh preserves local state", (mode) => {
+  it("skips unchanged articles even when the refresh timestamp changes", async () => {
+    const row = {
+      id: "e1",
+      feedId: "f1",
+      guid: "g1",
+      title: "Article",
+      content: "<p>Body</p>",
+      publishedAt: Date.now() - 1000,
+      insertedAt: Date.now() - 500,
+      read: false,
+    }
+    await EntryService.upsertMany([row])
+    const preview = { feed: { title: "Example" }, entries: [{ ...row, insertedAt: Date.now() }] }
+    if (mode === "manual") {
+      const service = new DbService()
+      vi.spyOn(service as any, "buildPreviewData").mockResolvedValue(preview)
+      await service.refreshFeed({} as any, "f1")
+    } else {
+      vi.spyOn(FeedRefreshService, "buildPreviewData").mockResolvedValue(preview as any)
+      await FeedRefreshService.refreshFeed("f1")
+    }
+    expect((await EntryService.getEntryMany(["e1"]))[0]?.insertedAt).toBe(row.insertedAt)
+  })
+
   it("keeps cached text and highlights while updating RSS and inserting new articles", async () => {
     const rssEntry = {
       id: "e1",

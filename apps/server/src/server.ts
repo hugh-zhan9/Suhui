@@ -6,7 +6,10 @@ import path from "node:path"
 import { createEntryChangeEventV1 } from "@suhui/shared/entry-change"
 import dotenv from "dotenv"
 
+import { backupApplicationService } from "~/application/backup/service"
 import { feedApplicationService } from "~/application/feed/service"
+import { isReplica } from "~/application/sync/replica-config"
+import { replicaCoordinator } from "~/application/sync/replica-coordinator"
 import { DBManager } from "~/manager/db"
 import { resolveEnvPaths } from "~/manager/env-loader"
 import { appendRefreshAuditLog } from "~/manager/refresh-audit-log"
@@ -107,7 +110,7 @@ export async function startSuhuiServer(
   let stopPromise: Promise<void> | undefined
 
   const runRefresh = async (source: "manual-batch" | "startup-auto" | "interval-auto") => {
-    if (stopPromise) return
+    if (stopPromise || isReplica()) return
     if (refreshRunning) {
       appendRefreshAuditLog({
         level: "warn",
@@ -165,6 +168,7 @@ export async function startSuhuiServer(
       clearTimeout(startupTimer)
       clearInterval(intervalTimer)
       try {
+        await replicaCoordinator.stop()
         await RemoteServerManager.stop()
       } finally {
         try {
@@ -185,6 +189,8 @@ export async function startSuhuiServer(
 
   try {
     await DBManager.init()
+    await backupApplicationService.recoverPendingMainSettings()
+    replicaCoordinator.start()
     const webRoot = staticWebDir ? path.resolve(staticWebDir) : undefined
     const remoteHtml = webRoot && path.join(webRoot, "remote.html")
     const useStaticWeb = webRoot && remoteHtml && existsSync(remoteHtml)

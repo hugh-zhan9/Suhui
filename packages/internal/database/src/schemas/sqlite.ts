@@ -43,6 +43,7 @@ export const subscriptionsTable = sqliteTable("subscriptions", {
   deletedAt: integer("deleted_at"),
   type: text("type").notNull().$type<"feed" | "list" | "inbox">(),
   id: text("id").primaryKey(),
+  updatedAt: integer("updated_at"),
 })
 
 export const inboxesTable = sqliteTable("inboxes", {
@@ -65,6 +66,7 @@ export const listsTable = sqliteTable("lists", {
   subscriptionCount: integer("subscription_count"),
   purchaseAmount: text("purchase_amount"),
   deletedAt: integer("deleted_at"),
+  updatedAt: integer("updated_at"),
 })
 
 export const unreadTable = sqliteTable("unread", {
@@ -119,6 +121,8 @@ export const entriesTable = sqliteTable("entries", {
   sources: text("sources", { mode: "json" }).$type<string[]>(),
   settings: text("settings", { mode: "json" }).$type<EntrySettings>(),
   deletedAt: integer("deleted_at"),
+  readUpdatedAt: integer("read_updated_at"),
+  localSyncedAt: integer("local_synced_at"),
 })
 
 export const collectionsTable = sqliteTable("collections", {
@@ -127,6 +131,7 @@ export const collectionsTable = sqliteTable("collections", {
   createdAt: text("created_at"),
   view: integer("view").notNull().$type<FeedViewType>(),
   deletedAt: integer("deleted_at"),
+  updatedAt: integer("updated_at"),
 })
 
 export const summariesTable = sqliteTable(
@@ -263,6 +268,57 @@ export const pendingSyncOpsTable = sqliteTable("pending_sync_ops", {
   appliedAt: integer("applied_at"),
 })
 
+export const syncChangeLogTable = sqliteTable(
+  "sync_change_log",
+  {
+    seq: integer("seq").notNull(),
+    entity: text("entity").notNull(),
+    entityKey: text("entity_key").notNull(),
+    action: text("action").$type<"upsert" | "delete">().notNull(),
+    hlc: text("hlc").notNull(),
+    originNodeId: text("origin_node_id").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.seq] }),
+    index("idx_sync_change_log_entity_key").on(table.entity, table.entityKey),
+  ],
+)
+
+export const replicaOutboxTable = sqliteTable(
+  "replica_outbox",
+  {
+    opId: text("op_id").primaryKey(),
+    opType: text("op_type").notNull(),
+    entityKey: text("entity_key").notNull(),
+    payloadJson: text("payload_json").notNull(),
+    hlc: text("hlc").notNull(),
+    baseUpdatedAt: integer("base_updated_at"),
+    status: text("status")
+      .$type<"pending" | "acked" | "conflict" | "failed">()
+      .notNull()
+      .default("pending"),
+    retryCount: integer("retry_count").notNull().default(0),
+    nextRetryAt: integer("next_retry_at").notNull().default(0),
+    lastError: text("last_error"),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [index("idx_replica_outbox_status_retry").on(table.status, table.nextRetryAt)],
+)
+
+export const syncPeerStateTable = sqliteTable("sync_peer_state", {
+  key: text("key").primaryKey(),
+  clusterServerId: text("cluster_server_id"),
+  nodeId: text("node_id"),
+  hubEpoch: integer("hub_epoch").notNull().default(1),
+  currentSeq: integer("current_seq").notNull().default(0),
+  lastAppliedSeq: integer("last_applied_seq").notNull().default(0),
+  lastSyncedAt: integer("last_synced_at"),
+  lastError: text("last_error"),
+  updatedAt: integer("updated_at").notNull(),
+})
+
 export type EntryRuleActions = {
   markRead?: boolean
   star?: boolean
@@ -300,6 +356,8 @@ export const contentClusterExclusionsTable = sqliteTable(
     entryId: text("entry_id").primaryKey(),
     fingerprint: text("fingerprint").notNull(),
     createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at"),
+    deletedAt: integer("deleted_at"),
   },
   (table) => [index("idx_content_cluster_exclusions_fingerprint").on(table.fingerprint)],
 )
@@ -347,6 +405,8 @@ export const entryTagsTable = sqliteTable(
     entryId: text("entry_id").notNull(),
     tag: text("tag").notNull(),
     createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at"),
+    deletedAt: integer("deleted_at"),
   },
   (table) => [
     primaryKey({ columns: [table.entryId, table.tag] }),
@@ -394,6 +454,7 @@ export const readingQueueTable = sqliteTable(
     addedAt: integer("added_at").notNull(),
     completedAt: integer("completed_at"),
     updatedAt: integer("updated_at").notNull(),
+    deletedAt: integer("deleted_at"),
   },
   (table) => [
     index("idx_reading_queue_status_added").on(table.status, table.addedAt),

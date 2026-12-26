@@ -33,7 +33,11 @@ vi.mock("@suhui/store/context", () => ({
   }),
 }))
 
-import { subscriptionActions, subscriptionSyncService, useSubscriptionStore } from "@suhui/store/subscription/store"
+import {
+  subscriptionActions,
+  subscriptionSyncService,
+  useSubscriptionStore,
+} from "@suhui/store/subscription/store"
 import { useEntryStore } from "@suhui/store/entry/store"
 
 const setMap = () => ({
@@ -128,10 +132,16 @@ describe("subscription unsubscribe local delete", () => {
   })
 
   it("取消订阅时应按 feedId 维度做本地数据库删除", async () => {
-    await subscriptionSyncService.unsubscribe("feed-a")
+    const invoke = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal("window", { electron: { ipcRenderer: { invoke } } })
+    try {
+      await subscriptionSyncService.unsubscribe("feed-a")
+    } finally {
+      vi.unstubAllGlobals()
+    }
 
-    expect(deleteByTargetsMock).toHaveBeenCalledTimes(1)
-    expect(deleteByTargetsMock).toHaveBeenCalledWith({
+    expect(deleteByTargetsMock).not.toHaveBeenCalled()
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("db.deleteSubscriptionByTargets", {
       ids: ["feed/feed-a"],
       feedIds: ["feed-a"],
       listIds: [],

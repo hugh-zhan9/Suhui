@@ -44,16 +44,6 @@ vi.mock("~/manager/db", () => ({
   },
 }))
 
-vi.mock("~/manager/sync-applier", () => ({
-  drainPendingOps: vi.fn(),
-}))
-
-vi.mock("~/manager/sync-logger", () => ({
-  syncLogger: {
-    record: vi.fn(),
-  },
-}))
-
 vi.mock("~/logger", () => ({
   logger: {
     info: vi.fn(),

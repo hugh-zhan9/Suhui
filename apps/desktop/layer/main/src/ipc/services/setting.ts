@@ -4,8 +4,8 @@ import { app } from "electron"
 import type { IpcContext } from "electron-ipc-decorator"
 import { IpcMethod, IpcService } from "electron-ipc-decorator"
 
-import { WindowManager } from "~/manager/window"
 import { settingsApplicationService } from "~/application/settings/service"
+import { WindowManager } from "~/manager/window"
 
 import { setProxyConfig, updateProxy } from "../../lib/proxy"
 import { store } from "../../lib/store"
@@ -50,8 +50,11 @@ export class SettingService extends IpcService {
   }
 
   @IpcMethod()
-  setAppearance(_context: IpcContext, appearance: "light" | "dark" | "system"): void {
-    settingsApplicationService.updateSettings({ appearance })
+  async setAppearance(
+    _context: IpcContext,
+    appearance: "light" | "dark" | "system",
+  ): Promise<void> {
+    await settingsApplicationService.updateSettings({ appearance })
   }
 
   @IpcMethod()
@@ -60,11 +63,11 @@ export class SettingService extends IpcService {
   }
 
   @IpcMethod()
-  setFeedReadability(
+  async setFeedReadability(
     _context: IpcContext,
     payload: { feedId: string; enabled: boolean | null },
-  ): void {
-    settingsApplicationService.setFeedReadability(payload.feedId, payload.enabled)
+  ): Promise<void> {
+    await settingsApplicationService.setFeedReadability(payload.feedId, payload.enabled)
   }
 
   @IpcMethod()
@@ -101,7 +104,7 @@ export class SettingService extends IpcService {
   }
 
   @IpcMethod()
-  setRsshubCustomUrl(_context: IpcContext, url: string): void {
-    settingsApplicationService.setRsshubCustomUrl(url)
+  async setRsshubCustomUrl(_context: IpcContext, url: string): Promise<void> {
+    await settingsApplicationService.setRsshubCustomUrl(url)
   }
 }

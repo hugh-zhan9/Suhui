@@ -28,7 +28,6 @@ import {
 } from "~/application/x/url"
 import { store } from "~/lib/store"
 import { DBManager } from "~/manager/db"
-import { drainPendingOps } from "~/manager/sync-applier"
 import { getMainRuntime } from "~/runtime/registry"
 
 import { fetchFeedUrl } from "../ipc/services/feed-fetch"
@@ -399,6 +398,7 @@ export class FeedRefreshService {
           preserveRead: true,
           preserveExtra: true,
           preserveCorrectedPublishedAt: true,
+          skipUnchanged: true,
         })
         if (splitReadEntryIdsToMarkRead.size > 0) {
           const splitIds = Array.from(splitReadEntryIdsToMarkRead)
@@ -414,10 +414,6 @@ export class FeedRefreshService {
           .map((entry) => entry.id)
         await localReadingPipeline.processNewEntries(newEntryIds)
       }
-
-      drainPendingOps().catch((err) => {
-        console.error("[FeedRefreshService] error draining pending ops after refresh:", err)
-      })
 
       return {
         feed: refreshedFeed,
@@ -525,6 +521,7 @@ export class FeedRefreshService {
           preserveRead: true,
           preserveExtra: true,
           preserveCorrectedPublishedAt: true,
+          skipUnchanged: true,
         })
         await applyFeedPublishedAtFallbackAfterUpsert({
           feed: { url: refreshedFeed.url, siteUrl: refreshedFeed.siteUrl },
@@ -542,11 +539,6 @@ export class FeedRefreshService {
           .map((entry) => entry.id)
         await localReadingPipeline.processNewEntries(newEntryIds)
       }
-
-      // 尝试重试由于前置依赖缺失而 pending 的同步操作（后台执行）
-      drainPendingOps().catch((err) => {
-        console.error("[FeedRefreshService] error draining pending ops after refresh:", err)
-      })
 
       return {
         feed: refreshedFeed,

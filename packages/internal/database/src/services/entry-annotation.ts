@@ -8,6 +8,7 @@ import { and, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm"
 import { db } from "../db"
 import { entriesTable, entryHighlightsTable, entryNotesTable, feedsTable } from "../schemas"
 import type { EntryHighlightSchema, EntryNoteSchema } from "../schemas/types"
+import { writeRows } from "./internal/write"
 
 class EntryAnnotationServiceStatic {
   async listLibrary({
@@ -112,65 +113,79 @@ class EntryAnnotationServiceStatic {
     expectedUpdatedAt: number,
     nextUpdatedAt: number,
   ) {
-    const [updated] = await db
-      .update(entryNotesTable)
-      .set({ content, updatedAt: nextUpdatedAt })
-      .where(
-        and(
-          eq(entryNotesTable.id, id),
-          eq(entryNotesTable.updatedAt, expectedUpdatedAt),
-          isNull(entryNotesTable.deletedAt),
-        ),
-      )
-      .returning()
+    const [updated] = await writeRows(
+      entryNotesTable,
+      (tx) =>
+        tx
+          .update(entryNotesTable)
+          .set({ content, updatedAt: nextUpdatedAt })
+          .where(
+            and(
+              eq(entryNotesTable.id, id),
+              eq(entryNotesTable.updatedAt, expectedUpdatedAt),
+              isNull(entryNotesTable.deletedAt),
+            ),
+          ),
+      { returning: true, baseUpdatedAt: expectedUpdatedAt },
+    )
     return updated
   }
 
   async createNote(note: EntryNoteSchema) {
-    const [created] = await db
-      .insert(entryNotesTable)
-      .values(note)
-      .onConflictDoNothing({ target: entryNotesTable.id })
-      .returning()
+    const [created] = await writeRows(
+      entryNotesTable,
+      (tx) =>
+        tx.insert(entryNotesTable).values(note).onConflictDoNothing({ target: entryNotesTable.id }),
+      { returning: true },
+    )
     return created
   }
 
   async createHighlight(highlight: EntryHighlightSchema) {
-    const [created] = await db
-      .insert(entryHighlightsTable)
-      .values(highlight)
-      .onConflictDoNothing({ target: entryHighlightsTable.id })
-      .returning()
+    const [created] = await writeRows(
+      entryHighlightsTable,
+      (tx) =>
+        tx
+          .insert(entryHighlightsTable)
+          .values(highlight)
+          .onConflictDoNothing({ target: entryHighlightsTable.id }),
+      { returning: true },
+    )
     return created
   }
 
   async upsertNote(note: EntryNoteSchema) {
-    await db
-      .insert(entryNotesTable)
-      .values(note)
-      .onConflictDoUpdate({
-        target: entryNotesTable.id,
-        set: { content: note.content, updatedAt: note.updatedAt, deletedAt: note.deletedAt },
-      })
+    await writeRows(entryNotesTable, (tx) =>
+      tx
+        .insert(entryNotesTable)
+        .values(note)
+        .onConflictDoUpdate({
+          target: entryNotesTable.id,
+          set: { content: note.content, updatedAt: note.updatedAt, deletedAt: note.deletedAt },
+        }),
+    )
   }
 
   async upsertHighlight(highlight: EntryHighlightSchema) {
-    await db
-      .insert(entryHighlightsTable)
-      .values(highlight)
-      .onConflictDoUpdate({
-        target: entryHighlightsTable.id,
-        set: {
-          quote: highlight.quote,
-          prefix: highlight.prefix,
-          suffix: highlight.suffix,
-          startOffset: highlight.startOffset,
-          endOffset: highlight.endOffset,
-          status: highlight.status,
-          updatedAt: highlight.updatedAt,
-          deletedAt: highlight.deletedAt,
-        },
-      })
+    await writeRows(entryHighlightsTable, (tx) =>
+      tx
+        .insert(entryHighlightsTable)
+        .values(highlight)
+        .onConflictDoUpdate({
+          target: entryHighlightsTable.id,
+          setWhere: isNull(entryHighlightsTable.deletedAt),
+          set: {
+            quote: highlight.quote,
+            prefix: highlight.prefix,
+            suffix: highlight.suffix,
+            startOffset: highlight.startOffset,
+            endOffset: highlight.endOffset,
+            status: highlight.status,
+            updatedAt: highlight.updatedAt,
+            deletedAt: highlight.deletedAt,
+          },
+        }),
+    )
   }
 
   getNotes(entryIds: string[]) {
@@ -191,17 +206,21 @@ class EntryAnnotationServiceStatic {
   }
 
   async deleteNote(id: string, deletedAt: number) {
-    await db
-      .update(entryNotesTable)
-      .set({ deletedAt, updatedAt: deletedAt })
-      .where(eq(entryNotesTable.id, id))
+    await writeRows(entryNotesTable, (tx) =>
+      tx
+        .update(entryNotesTable)
+        .set({ deletedAt, updatedAt: deletedAt })
+        .where(eq(entryNotesTable.id, id)),
+    )
   }
 
   async deleteHighlight(id: string, deletedAt: number) {
-    await db
-      .update(entryHighlightsTable)
-      .set({ deletedAt, updatedAt: deletedAt })
-      .where(eq(entryHighlightsTable.id, id))
+    await writeRows(entryHighlightsTable, (tx) =>
+      tx
+        .update(entryHighlightsTable)
+        .set({ deletedAt, updatedAt: deletedAt })
+        .where(eq(entryHighlightsTable.id, id)),
+    )
   }
 }
 

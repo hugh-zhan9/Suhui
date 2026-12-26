@@ -77,7 +77,9 @@ export const toggleEntryReadability = async ({
         if (typeof res.correctedPublishedAt === "number" && res.correctedPublishedAt > 0) {
           entryActions.updateEntryPublishedAtInSession(id, res.correctedPublishedAt)
         }
-        return res.content
+        return "synced" in res && res.synced
+          ? { synced: true as const, content: res.content }
+          : res.content
       })
 
       if (getReadabilityStatus()[id] !== ReadabilityStatus.WAITING) return
@@ -102,7 +104,10 @@ export const toggleEntryReadability = async ({
         return
       }
       toast.error("获取原始内容失败", {
-        description: diagnostic ?? "本地阅读处理失败，请查看应用日志。",
+        description:
+          error instanceof Error && error.message.includes("主机 A 当前离线")
+            ? "主机 A 当前离线，暂无法拉取新内容，已缓存内容可正常阅读与标注"
+            : (diagnostic ?? "本地阅读处理失败，请查看应用日志。"),
       })
       setReadabilityStatus({
         [id]: ReadabilityStatus.FAILURE,

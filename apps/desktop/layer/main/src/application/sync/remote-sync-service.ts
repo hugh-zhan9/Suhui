@@ -11,7 +11,7 @@ import { getActiveVisibilityState } from "@suhui/database/services/internal/acti
 import { VocabService } from "@suhui/database/services/vocab"
 import type { SupportedActionLanguage } from "@suhui/shared"
 import type { VocabContext, VocabItem } from "@suhui/shared/vocab"
-import { and, asc, desc, eq, gte, inArray, isNull, sql } from "drizzle-orm"
+import { and, asc, desc, eq, gte, inArray, isNull, or, sql } from "drizzle-orm"
 
 import { DBManager } from "~/manager/db"
 
@@ -57,6 +57,7 @@ export type RemoteSyncDelta = {
     publishedAt: number
     insertedAt: number
     read: boolean
+    readUpdatedAt: number | null
     hasReadability: boolean
     readabilityUpdatedAt: number | null
     media: unknown[] | null
@@ -93,6 +94,7 @@ export type RemoteSyncDelta = {
 }
 
 export type RemoteReadState = {
+  readUpdatedAt: number | null
   read: boolean
   deleted: boolean
   readabilityUpdatedAt: number | null
@@ -230,7 +232,17 @@ export class RemoteSyncApplicationService {
           })
           .from(collectionsTable)
           .where(isNull(collectionsTable.deletedAt)),
-        db.select().from(readingQueueTable).orderBy(desc(readingQueueTable.updatedAt)),
+        db
+          .select({
+            entryId: readingQueueTable.entryId,
+            status: readingQueueTable.status,
+            addedAt: readingQueueTable.addedAt,
+            completedAt: readingQueueTable.completedAt,
+            updatedAt: readingQueueTable.updatedAt,
+          })
+          .from(readingQueueTable)
+          .where(isNull(readingQueueTable.deletedAt))
+          .orderBy(desc(readingQueueTable.updatedAt)),
         db
           .select({
             id: entriesTable.id,
@@ -242,6 +254,7 @@ export class RemoteSyncApplicationService {
             publishedAt: entriesTable.publishedAt,
             insertedAt: entriesTable.insertedAt,
             read: entriesTable.read,
+            readUpdatedAt: entriesTable.readUpdatedAt,
             hasReadability:
               sql`CASE WHEN ${entriesTable.readabilityUpdatedAt} IS NOT NULL OR ${entriesTable.readabilityContent} <> '' THEN 1 ELSE 0 END`.mapWith(
                 Boolean,
@@ -257,7 +270,9 @@ export class RemoteSyncApplicationService {
               isNull(entriesTable.deletedAt),
               isNull(feedsTable.deletedAt),
               createEntryVisibilityWhere(entriesTable, visibility),
-              coldSync ? undefined : gte(entriesTable.insertedAt, since),
+              coldSync
+                ? undefined
+                : or(gte(entriesTable.insertedAt, since), gte(entriesTable.localSyncedAt, since)),
               cursorWhere ?? undefined,
             ),
           )
@@ -331,6 +346,7 @@ export class RemoteSyncApplicationService {
         .select({
           id: entriesTable.id,
           read: entriesTable.read,
+          readUpdatedAt: entriesTable.readUpdatedAt,
           deletedAt: entriesTable.deletedAt,
           readabilityUpdatedAt: entriesTable.readabilityUpdatedAt,
         })
@@ -344,6 +360,7 @@ export class RemoteSyncApplicationService {
             id,
             {
               read: row?.read === true,
+              readUpdatedAt: row?.readUpdatedAt ?? null,
               deleted: !row || row.deletedAt !== null,
               readabilityUpdatedAt: row?.readabilityUpdatedAt ?? null,
             },

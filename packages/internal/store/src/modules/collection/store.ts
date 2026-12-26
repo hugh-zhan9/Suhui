@@ -4,6 +4,7 @@ import { CollectionService } from "@suhui/database/services/collection"
 
 import type { Hydratable, Resetable } from "../../lib/base"
 import { createTransaction, createZustandStore } from "../../lib/helper"
+import { getLocalWriteIpc } from "../../runtime/local-write-ipc"
 
 interface CollectionState {
   collections: Record<string, CollectionSchema>
@@ -35,20 +36,15 @@ class CollectionSyncService {
     if (!entry) {
       return
     }
+    const item = { createdAt: new Date().toISOString(), entryId, feedId: entry.feedId, view }
     const tx = createTransaction()
-    tx.store(async () => {
-      await collectionActions.upsertMany([
-        {
-          createdAt: new Date().toISOString(),
-          entryId,
-          feedId: entry.feedId,
-          view,
-        },
-      ])
+    tx.store(() => collectionActions.upsertManyInSession([item]))
+    tx.request(async () => {
+      const ipc = getLocalWriteIpc()
+      if (ipc) await ipc.invoke("db.updateEntryStar", { entryId, view, starred: true })
+      else await CollectionService.upsertMany([item])
     })
-    tx.rollback(() => {
-      collectionActions.delete(entryId)
-    })
+    tx.rollback(() => collectionActions.deleteInSession(entryId))
 
     await tx.run()
 
@@ -59,16 +55,17 @@ class CollectionSyncService {
   }
 
   async unstarEntry({ entryId, invalidate = true }: { entryId: string; invalidate?: boolean }) {
+    const snapshot = get().collections[entryId]
+    if (!snapshot) return
     const tx = createTransaction()
-
-    const snapshot = useCollectionStore.getState().collections[entryId]
-    tx.store(() => {
-      collectionActions.delete(entryId)
+    tx.store(() => collectionActions.deleteInSession(entryId))
+    tx.request(async () => {
+      const ipc = getLocalWriteIpc()
+      if (ipc)
+        await ipc.invoke("db.updateEntryStar", { entryId, view: snapshot.view, starred: false })
+      else await CollectionService.deleteMany([entryId])
     })
-    tx.rollback(() => {
-      if (!snapshot) return
-      collectionActions.upsertMany([snapshot])
-    })
+    tx.rollback(() => collectionActions.upsertManyInSession([snapshot]))
 
     await tx.run()
 
@@ -107,8 +104,10 @@ class CollectionActions implements Hydratable, Resetable {
     tx.store(() => {
       this.upsertManyInSession(collections, options)
     })
-    tx.persist(() => {
-      return CollectionService.upsertMany(collections, options)
+    tx.persist(async () => {
+      const ipc = getLocalWriteIpc()
+      if (ipc) await ipc.invoke("db.upsertCollections", collections, options)
+      else await CollectionService.upsertMany(collections, options)
     })
     await tx.run()
   }
@@ -142,10 +141,12 @@ class CollectionActions implements Hydratable, Resetable {
     tx.store(() => {
       this.deleteInSession(entryId)
     })
-    tx.persist(() => {
-      return CollectionService.deleteMany(normalizedEntryId)
+    tx.persist(async () => {
+      const ipc = getLocalWriteIpc()
+      if (ipc) await ipc.invoke("db.deleteCollections", normalizedEntryId)
+      else await CollectionService.deleteMany(normalizedEntryId)
     })
-    tx.run()
+    await tx.run()
   }
 
   async reset() {
@@ -154,8 +155,10 @@ class CollectionActions implements Hydratable, Resetable {
       set(defaultState)
     })
 
-    tx.persist(() => {
-      return CollectionService.purgeAllForMaintenance()
+    tx.persist(async () => {
+      const ipc = getLocalWriteIpc()
+      if (ipc) await ipc.invoke("db.purgeForMaintenance", "collections")
+      else await CollectionService.purgeAllForMaintenance()
     })
 
     await tx.run()

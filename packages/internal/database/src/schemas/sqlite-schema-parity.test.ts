@@ -33,12 +33,15 @@ describe("sqlite schema 与 postgres 的对齐", () => {
   const tableNames = (source: string, fn: string) =>
     [...source.matchAll(new RegExp(`${fn}\\(\\s*"([a-z_]+)"`, "g"))].map((m) => m[1]).sort()
 
-  it("两侧表数量相同且不少于 27 张", () => {
+  it("两侧表数量相同且不少于 34 张", () => {
     const pg = tableNames(postgresSource, "pgTable")
     const sqlite = tableNames(sqliteSource, "sqliteTable")
 
     expect(sqlite.length).toBe(pg.length)
-    expect(pg.length).toBeGreaterThanOrEqual(27)
+    expect(pg.length).toBeGreaterThanOrEqual(34)
+    expect(pg).toEqual(
+      expect.arrayContaining(["sync_change_log", "replica_outbox", "sync_peer_state"]),
+    )
   })
 
   it("两侧表名集合相同", () => {

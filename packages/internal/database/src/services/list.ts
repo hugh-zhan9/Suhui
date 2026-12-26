@@ -5,6 +5,7 @@ import { listsTable } from "../schemas"
 import type { ListSchema } from "../schemas/types"
 import type { Resetable } from "./internal/base"
 import { conflictUpdateAllExcept } from "./internal/utils"
+import { writeRows } from "./internal/write"
 
 class ListServiceStatic implements Resetable {
   async purgeAllForMaintenance() {
@@ -17,20 +18,26 @@ class ListServiceStatic implements Resetable {
 
   async upsertMany(lists: ListSchema[]) {
     if (lists.length === 0) return
-    await db
-      .insert(listsTable)
-      .values(lists)
-      .onConflictDoUpdate({
-        target: [listsTable.id],
-        set: conflictUpdateAllExcept(listsTable, ["id"]),
-      })
+    const now = Date.now()
+    await writeRows(listsTable, (tx) =>
+      tx
+        .insert(listsTable)
+        .values(lists.map((item) => ({ ...item, updatedAt: now, deletedAt: null })))
+        .onConflictDoUpdate({
+          target: [listsTable.id],
+          set: conflictUpdateAllExcept(listsTable, ["id"]),
+        }),
+    )
   }
 
   async deleteList(listId: string) {
-    await db
-      .update(listsTable)
-      .set({ deletedAt: Date.now() })
-      .where(and(eq(listsTable.id, listId), isNull(listsTable.deletedAt)))
+    const now = Date.now()
+    await writeRows(listsTable, (tx) =>
+      tx
+        .update(listsTable)
+        .set({ deletedAt: now, updatedAt: now })
+        .where(and(eq(listsTable.id, listId), isNull(listsTable.deletedAt))),
+    )
   }
 
   getListAll() {

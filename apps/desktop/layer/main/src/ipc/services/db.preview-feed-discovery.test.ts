@@ -33,8 +33,6 @@ vi.mock("~/lib/store", () => ({
 vi.mock("~/manager/db", () => ({
   DBManager: { waitUntilUsable: vi.fn(), getDB: vi.fn(), getDialect: vi.fn() },
 }))
-vi.mock("~/manager/sync-applier", () => ({ drainPendingOps: vi.fn() }))
-vi.mock("~/manager/sync-logger", () => ({ syncLogger: { record: vi.fn() } }))
 vi.mock("~/logger", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), log: vi.fn() },
 }))

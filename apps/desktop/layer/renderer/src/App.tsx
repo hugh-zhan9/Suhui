@@ -14,7 +14,6 @@ import { markDbUsable } from "./initialize/readiness"
 import { removeAppSkeleton } from "./lib/app"
 import { ipcServices } from "./lib/client"
 import { appLog } from "./lib/log"
-import { useSettingSync } from "./hooks/biz/useSettingSync"
 import { Titlebar } from "./modules/app/Titlebar"
 import { RootProviders } from "./providers/root-providers"
 
@@ -90,7 +89,6 @@ const AppLayer = () => {
   const appIsReady = useAppIsReady()
   const shellReady = useStartupReadinessSelector((state) => state.shellReady)
   const dbStatus = useDatabaseStatus()
-  useSettingSync()
 
   useEffect(() => {
     if (dbStatus?.ready) {
