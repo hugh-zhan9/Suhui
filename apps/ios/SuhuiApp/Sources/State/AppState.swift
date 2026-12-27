@@ -38,6 +38,8 @@ final class AppState {
 
     init() {
         translationGlossaryEntries = translationGlossaryStore.loadEntries()
+        serverXAccounts = preferences.knownXAccounts.map(\.asCachedAccountItem)
+        primaryXAccountId = preferences.legacyDefaultXAccountId ?? serverXAccounts.first?.accountId
     }
     private let monitor = NWPathMonitor()
     private let defaults = UserDefaults.standard
@@ -445,6 +447,7 @@ final class AppState {
             errorBanner = nil
             stopSSE()
             startSSE()
+            Task { await refreshXStatus(silent: true) }
         } else if updated != creds {
             credentials = updated
         }
@@ -533,6 +536,7 @@ final class AppState {
         _ = await probeAndSwitchEndpointIfNeeded(force: true)
         startSSE()
         _ = await syncNow()
+        await refreshXStatus(silent: true)
     }
 
     func addAlternateServer(urlString: String) async throws -> URL {
@@ -1429,37 +1433,51 @@ final class AppState {
         loadingXListAccounts = []
     }
 
-    private func applyLegacyXStatus(_ status: XAccountStatus) {
+    private func applyLegacyXStatus(_ status: XAccountStatus, allowEmptyOverwrite: Bool = false) {
         xStatusRequestID = nil
         usesLegacyXSession = true
         if status.state == .disconnected {
-            serverXAccounts = []
-            primaryXAccountId = nil
-            xListsByAccount = [:]
+            serverXAccounts = allowEmptyOverwrite ? [] : preferences.knownXAccounts.map(\.asCachedAccountItem)
+            primaryXAccountId = allowEmptyOverwrite ? nil : (preferences.legacyDefaultXAccountId ?? serverXAccounts.first?.accountId)
+            if allowEmptyOverwrite { xListsByAccount = [:] }
         } else {
             // Old servers have no account ID. Keep the synthetic ID local to selection and caching.
             let id = status.accountId ?? status.userId ?? "__primary__"
             primaryXAccountId = id
             serverXAccounts = [XAccountItem(accountId: id, isPrimary: true, status: status)]
         }
-        preferences.rememberXAccounts(serverXAccounts, legacyDefaultId: primaryXAccountId ?? serverXAccounts.first?.accountId)
+        preferences.rememberXAccounts(
+            status.state == .disconnected ? [] : serverXAccounts,
+            legacyDefaultId: primaryXAccountId ?? serverXAccounts.first?.accountId,
+            allowEmptyOverwrite: allowEmptyOverwrite
+        )
     }
 
-    private func applyXAccounts(_ response: XAccountsListResponse) {
+    private func applyXAccounts(_ response: XAccountsListResponse, allowEmptyOverwrite: Bool = false) {
         // A status read started before an account update must not undo it.
         xStatusRequestID = nil
         usesLegacyXSession = false
+        if response.accounts.isEmpty && !allowEmptyOverwrite && !preferences.knownXAccounts.isEmpty {
+            // Replica node without local X cookies: preserve cached cluster X accounts rather than wiping UI.
+            serverXAccounts = preferences.knownXAccounts.map(\.asCachedAccountItem)
+            primaryXAccountId = preferences.legacyDefaultXAccountId ?? serverXAccounts.first?.accountId
+            return
+        }
         serverXAccounts = response.accounts
         let primary = serverXAccounts.first { $0.accountId == response.primaryAccountId }
             ?? serverXAccounts.first(where: \.isPrimary) ?? serverXAccounts.first
         primaryXAccountId = primary?.accountId
-        preferences.rememberXAccounts(serverXAccounts, legacyDefaultId: primaryXAccountId ?? serverXAccounts.first?.accountId)
+        preferences.rememberXAccounts(
+            serverXAccounts,
+            legacyDefaultId: primaryXAccountId ?? serverXAccounts.first?.accountId,
+            allowEmptyOverwrite: allowEmptyOverwrite
+        )
         let ids = Set(serverXAccounts.map(\.accountId))
         xListsByAccount = xListsByAccount.filter { ids.contains($0.key) }
     }
 
     func refreshXStatus(silent: Bool = false) async {
-        guard canUseServer, !isChangingConnection else { return }
+        guard isOnline, !authenticationExpired, !isChangingConnection, credentials != nil else { return }
         let session = sessionID
         let requestID = UUID()
         xStatusRequestID = requestID
@@ -1518,11 +1536,11 @@ final class AppState {
         if usesLegacyXSession {
             try await client.deleteXSession()
             guard session == sessionID else { return }
-            applyLegacyXStatus(XAccountStatus(connected: false, state: .disconnected))
+            applyLegacyXStatus(XAccountStatus(connected: false, state: .disconnected), allowEmptyOverwrite: true)
         } else {
             let response = try await client.removeXAccount(accountId: accountId)
             guard session == sessionID else { return }
-            applyXAccounts(response)
+            applyXAccounts(response, allowEmptyOverwrite: true)
         }
     }
 

@@ -61,10 +61,42 @@ final class ReaderPreferences {
         let displayHandle: String
         let userHandle: String?
         let userId: String?
+        let userName: String?
+        let userAvatar: String?
+
+        init(
+            accountId: String,
+            displayHandle: String,
+            userHandle: String?,
+            userId: String?,
+            userName: String? = nil,
+            userAvatar: String? = nil
+        ) {
+            self.accountId = accountId
+            self.displayHandle = displayHandle
+            self.userHandle = userHandle
+            self.userId = userId
+            self.userName = userName
+            self.userAvatar = userAvatar
+        }
 
         var tokens: Set<String> {
             Set([accountId, userId, userHandle?.trimmingCharacters(in: CharacterSet(charactersIn: "@"))]
                 .compactMap(XSourceURL.normalizeAccountId))
+        }
+
+        var asCachedAccountItem: XAccountItem {
+            let status = XAccountStatus(
+                connected: true,
+                state: .connected,
+                accountId: accountId,
+                isPrimary: false,
+                userId: userId,
+                userHandle: userHandle,
+                userName: userName,
+                userAvatar: userAvatar
+            )
+            return XAccountItem(accountId: accountId, isPrimary: false, status: status)
         }
     }
 
@@ -205,8 +237,28 @@ final class ReaderPreferences {
         }
     }
 
-    func rememberXAccounts(_ accounts: [XAccountItem], legacyDefaultId: String?) {
-        let snapshots = accounts.map(\.knownAccount)
+    func rememberXAccounts(
+        _ accounts: [XAccountItem],
+        legacyDefaultId: String?,
+        allowEmptyOverwrite: Bool = false
+    ) {
+        let incoming = accounts.map(\.knownAccount)
+        if incoming.isEmpty && !allowEmptyOverwrite && !knownXAccounts.isEmpty {
+            // Do not erase known cluster X accounts when failing over to a replica node without local X cookies.
+            return
+        }
+        let snapshots: [KnownXAccount]
+        if allowEmptyOverwrite {
+            snapshots = incoming
+        } else {
+            var merged = incoming
+            var seenTokens = Set(incoming.flatMap(\.tokens))
+            for previous in knownXAccounts where seenTokens.isDisjoint(with: previous.tokens) {
+                merged.append(previous)
+                seenTokens.formUnion(previous.tokens)
+            }
+            snapshots = merged
+        }
         // An offline selection can be a handle or user ID from the source URL.
         var hidden = hiddenXAccountIDs
         for account in snapshots where !account.tokens.isDisjoint(with: hidden) {
@@ -215,7 +267,11 @@ final class ReaderPreferences {
         }
         if hidden != hiddenXAccountIDs { hiddenXAccountIDs = hidden }
         knownXAccounts = snapshots
-        legacyDefaultXAccountId = XSourceURL.normalizeAccountId(legacyDefaultId)
+        if let normalizedDefault = XSourceURL.normalizeAccountId(legacyDefaultId) {
+            legacyDefaultXAccountId = normalizedDefault
+        } else if allowEmptyOverwrite || snapshots.isEmpty {
+            legacyDefaultXAccountId = nil
+        }
         defaults.set(try? JSONEncoder().encode(snapshots), forKey: "reader.knownXAccounts")
         defaults.set(legacyDefaultXAccountId, forKey: "reader.legacyDefaultXAccountId")
     }
@@ -247,8 +303,14 @@ final class ReaderPreferences {
 
 extension XAccountItem {
     var knownAccount: ReaderPreferences.KnownXAccount {
-        .init(accountId: accountId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              displayHandle: displayHandle, userHandle: userHandle, userId: userId)
+        .init(
+            accountId: accountId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            displayHandle: displayHandle,
+            userHandle: userHandle,
+            userId: userId,
+            userName: userName,
+            userAvatar: userAvatar
+        )
     }
 }
 

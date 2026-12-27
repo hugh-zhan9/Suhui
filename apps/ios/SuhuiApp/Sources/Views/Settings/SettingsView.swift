@@ -224,6 +224,8 @@ struct SettingsView: View {
                 do { try await state.refreshCacheStats() }
                 catch { self.error = AppState.message(for: error) }
                 await state.refreshDictionaryPacks()
+            }
+            .task(id: "\(state.isConnected)|\(state.credentials?.baseURL.absoluteString ?? "")") {
                 await state.refreshXStatus(silent: true)
             }
             .onDisappear {
