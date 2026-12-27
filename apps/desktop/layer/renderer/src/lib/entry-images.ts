@@ -1,3 +1,5 @@
+import type { MediaModel } from "@suhui/database/schemas/types"
+
 import { ipcServices } from "~/lib/client"
 
 export interface BatchImageDownloadInput {
@@ -277,6 +279,21 @@ export function extractEntryImageUrls({
   }
 
   return urls
+}
+
+export function mergeEntryMediaWithHtmlImages(input: {
+  media?: ReadonlyArray<MediaModel> | null
+  html?: string | null
+  baseUrl?: string | null
+}): MediaModel[] {
+  const media = input.media ? [...input.media] : []
+  if (!input.html) return media
+
+  const existing = new Set(media.map((item) => item.url))
+  for (const url of extractEntryImageUrls({ html: input.html, baseUrl: input.baseUrl })) {
+    if (!existing.has(url)) media.push({ url, type: "photo" })
+  }
+  return media
 }
 
 const getBatchDownloadAppIpc = () => ipcServices?.app as BatchDownloadAppIpc | undefined

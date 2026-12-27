@@ -1,5 +1,6 @@
 import { EntryService } from "@suhui/database/services/entry"
 import { readability } from "@suhui/readability"
+import { hasUnmergedArticlePagination } from "@suhui/shared/article-pagination"
 import { and, eq, isNull } from "drizzle-orm"
 
 import {
@@ -82,7 +83,7 @@ export class EntryApplicationService {
   }
 
   /**
-   * Extracted article body for an entry, fetching it once and keeping it.
+   * Reuse the extracted article unless it still contains an unmerged pagination bar.
    *
    * The desktop reads the same `readabilityContent` column, so whichever side
    * asks first pays for the fetch and both get the result afterwards. The URL
@@ -92,20 +93,38 @@ export class EntryApplicationService {
   async ensureReadabilityContent(entryId: string) {
     const entry = await entryQueryService.getDetail(entryId, "desktop-non-deleted")
     if (!entry) return null
-    if (entry.readabilityContent) return entry.readabilityContent
+    const cached = entry.readabilityContent
+    if (cached && !hasUnmergedArticlePagination(cached, entry.url)) return cached
 
     const url = entry.url
-    if (!url || !/^https?:\/\//i.test(url)) return null
+    if (!url || !/^https?:\/\//i.test(url)) return cached || null
 
-    if (isReplica())
-      return (
-        await replicaCoordinator.proxy<{ content: string | null }>(
-          `/api/entries/${encodeURIComponent(entryId)}/readability`,
-        )
-      ).content
-    const parsed = await readability(url)
-    const content = parsed?.content
-    if (!content) return null
+    if (isReplica()) {
+      try {
+        const proxied = (
+          await replicaCoordinator.proxy<{ content: string | null }>(
+            `/api/entries/${encodeURIComponent(entryId)}/readability`,
+          )
+        ).content
+        return proxied || cached || null
+      } catch (error) {
+        if (cached) return cached
+        throw error
+      }
+    }
+
+    let parsed
+    try {
+      parsed = await readability(url)
+    } catch (error) {
+      if (cached) return cached
+      throw error
+    }
+    if (!parsed?.content) return cached || null
+    const { content } = parsed
+    if (cached && hasUnmergedArticlePagination(content, url) && content.length <= cached.length) {
+      return cached
+    }
 
     const patch: {
       readabilityContent: string

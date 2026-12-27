@@ -5,6 +5,18 @@ import { parseHTML } from "linkedom/worker"
 
 import type { ArticleDatePrecision, ExtractedArticleDates } from "./article-dates"
 import { extractArticleDatesFromDocument } from "./article-dates"
+import {
+  computePageContentSignature,
+  discoverArticlePaginationWithBar,
+  isEquivalentArticleHost,
+  matchArticleSubpageUrl,
+  MAX_ARTICLE_PAGES,
+  PAGINATION_CONCURRENCY,
+  PAGINATION_TOTAL_BUDGET_MS,
+  stripArticlePaginationFromHtml,
+  stripDuplicateSubpageTitleHeading,
+  SUBPAGE_FETCH_TIMEOUT_MS,
+} from "./pagination"
 
 export type {
   ArticleDatePrecision,
@@ -993,6 +1005,137 @@ function buildRecoveredArticleResult({
   return attachMetadataAndDates(recovered, pageMeta, dates)
 }
 
+const EMPTY_PAGE_SIGNATURE = JSON.stringify(["", []])
+const noopDiagnostic = () => {}
+
+function isTransientHttpStatus(status: number): boolean {
+  return status === 408 || status === 425 || status === 429 || status >= 500
+}
+
+function resolveSameSiteEffectiveUrl(baseUrl: string, responseUrl: string): URL {
+  const requestedUrl = new URL(baseUrl)
+  let effectiveUrl = new URL(requestedUrl.href)
+  if (responseUrl) {
+    try {
+      const redirected = new URL(responseUrl)
+      const isHttpsDowngrade = requestedUrl.protocol === "https:" && redirected.protocol === "http:"
+      if (
+        (redirected.protocol === "http:" || redirected.protocol === "https:") &&
+        !isHttpsDowngrade &&
+        isEquivalentArticleHost(requestedUrl, redirected)
+      ) {
+        effectiveUrl = redirected
+      }
+    } catch {
+      // Keep requestedUrl when response.url is not a valid absolute URL.
+    }
+  }
+  effectiveUrl.username = ""
+  effectiveUrl.password = ""
+  effectiveUrl.hash = ""
+  return effectiveUrl
+}
+
+function unwrapReadabilityPageWrapper(html: string): { isWrapped: boolean; innerHtml: string } {
+  const trimmed = html.trim()
+  if (!trimmed) return { isWrapped: false, innerHtml: "" }
+  const { document } = parseHTML(wrapHtmlFragment(trimmed))
+  const body = document.body
+  if (!body || body.children.length !== 1) {
+    return { isWrapped: false, innerHtml: trimmed }
+  }
+  const onlyChild = body.children[0]!
+  if (
+    onlyChild.tagName?.toLowerCase() === "div" &&
+    onlyChild.getAttribute("id") === "readability-page-1"
+  ) {
+    return { isWrapped: true, innerHtml: onlyChild.innerHTML.trim() }
+  }
+  return { isWrapped: false, innerHtml: trimmed }
+}
+
+function mergeDiscoveredSubpages(target: Map<number, string>, source: Map<number, string>): void {
+  for (const [pageNum, url] of source) {
+    if (!target.has(pageNum)) {
+      target.set(pageNum, url)
+    }
+  }
+}
+
+async function fetchAndExtractSubpage({
+  pageNum,
+  subUrl,
+  effectiveArticleUrl,
+  timeoutMs,
+}: {
+  pageNum: number
+  subUrl: string
+  effectiveArticleUrl: string
+  timeoutMs: number
+}): Promise<
+  | { ok: false; pageNum: number; transient: boolean }
+  | { ok: true; pageNum: number; content: string; discovered: Map<number, string> }
+> {
+  const controller = new AbortController()
+  const timer = setTimeout(
+    () => {
+      controller.abort(new Error(`Sub-page ${pageNum} fetch timed out`))
+    },
+    Math.max(1, timeoutMs),
+  )
+
+  try {
+    const requestedSubUrl = new URL(subUrl)
+    const subResponse = await fetch(subUrl, {
+      headers: { "User-Agent": userAgents, Accept: "text/html" },
+      signal: controller.signal,
+    })
+    if (!subResponse.ok) {
+      return { ok: false, pageNum, transient: isTransientHttpStatus(subResponse.status) }
+    }
+
+    let subEffectiveUrl = new URL(subUrl)
+    if (subResponse.url) {
+      try {
+        const redirected = new URL(subResponse.url)
+        const isHttpsDowngrade =
+          requestedSubUrl.protocol === "https:" && redirected.protocol === "http:"
+        if (
+          (redirected.protocol !== "http:" && redirected.protocol !== "https:") ||
+          isHttpsDowngrade ||
+          matchArticleSubpageUrl(effectiveArticleUrl, redirected.href) !== pageNum
+        ) {
+          return { ok: false, pageNum, transient: false }
+        }
+        subEffectiveUrl = redirected
+      } catch {
+        return { ok: false, pageNum, transient: false }
+      }
+    }
+    subEffectiveUrl.username = ""
+    subEffectiveUrl.password = ""
+    subEffectiveUrl.hash = ""
+
+    const safeSubBaseUrl = `${subEffectiveUrl.origin}${subEffectiveUrl.pathname}`
+    const subDirtyHtml = await decodeResponseBodyChars(subResponse, noopDiagnostic)
+    const extracted = extractSinglePageFromHtml(safeSubBaseUrl, subDirtyHtml, effectiveArticleUrl)
+    if (!extracted.result?.content) {
+      return { ok: false, pageNum, transient: false }
+    }
+
+    return {
+      ok: true,
+      pageNum,
+      content: extracted.result.content,
+      discovered: extracted.discoveredSubpages,
+    }
+  } catch {
+    return { ok: false, pageNum, transient: true }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 export async function readability(
   baseUrl: string,
   onDiagnostic?: (event: ReadabilityDiagnostic) => void,
@@ -1014,11 +1157,138 @@ export async function readability(
     report({ phase: "reading_response", httpStatus: response.status })
     const dirtyDocumentString = await decodeResponseBodyChars(response, report)
     report({ phase: "extracting", characters: dirtyDocumentString.length })
-    const parsedUrl = new URL(baseUrl)
-    const safeBaseUrl = `${parsedUrl.origin}${parsedUrl.pathname}`
-    const result = readabilityFromHtml(safeBaseUrl, dirtyDocumentString)
-    report({ phase: "completed", characters: result?.content?.length ?? 0 })
-    return result
+
+    const effectiveUrl = resolveSameSiteEffectiveUrl(baseUrl, response.url)
+    const effectiveArticleUrl = effectiveUrl.href
+    const safeBaseUrl = `${effectiveUrl.origin}${effectiveUrl.pathname}`
+
+    const page1 = extractSinglePageFromHtml(safeBaseUrl, dirtyDocumentString, effectiveArticleUrl)
+    const page1Result = page1.result
+    if (!page1Result || page1.discoveredSubpages.size === 0) {
+      report({ phase: "completed", characters: page1Result?.content?.length ?? 0 })
+      return page1Result
+    }
+
+    const visitedUrls = new Set<string>([effectiveArticleUrl])
+    const attemptedPageNumbers = new Set<number>([1])
+    const queuedSubpages = new Map<number, string>()
+    for (const [pageNum, url] of page1.discoveredSubpages) {
+      if (pageNum >= 2 && !visitedUrls.has(url)) {
+        queuedSubpages.set(pageNum, url)
+      }
+    }
+
+    const page1Content = page1Result.content ?? ""
+    const page1Stripped = stripArticlePaginationFromHtml(page1Content, effectiveArticleUrl)
+    const acceptedPages = new Map<number, string>([[1, page1Stripped.html]])
+    const acceptedSignatures = new Set<string>([computePageContentSignature(page1Stripped.html)])
+    const page1WithoutTitle = stripDuplicateSubpageTitleHeading(
+      page1Stripped.html,
+      page1Result.title,
+    )
+    if (page1WithoutTitle !== page1Stripped.html) {
+      const bodySig = computePageContentSignature(page1WithoutTitle)
+      if (bodySig !== EMPTY_PAGE_SIGNATURE) {
+        acceptedSignatures.add(bodySig)
+      }
+    }
+
+    const deadlineMs = Date.now() + PAGINATION_TOTAL_BUDGET_MS
+    let hadTransientSubpageFailure = false
+
+    while (queuedSubpages.size > 0 && attemptedPageNumbers.size < MAX_ARTICLE_PAGES) {
+      const remainingBudgetMs = deadlineMs - Date.now()
+      if (remainingBudgetMs <= 0) {
+        hadTransientSubpageFailure = true
+        break
+      }
+
+      const remainingSlots = MAX_ARTICLE_PAGES - attemptedPageNumbers.size
+      const batch = Array.from(queuedSubpages.entries())
+        .sort((a, b) => a[0] - b[0])
+        .slice(0, Math.min(PAGINATION_CONCURRENCY, remainingSlots))
+
+      for (const [pageNum, subUrl] of batch) {
+        queuedSubpages.delete(pageNum)
+        attemptedPageNumbers.add(pageNum)
+        visitedUrls.add(subUrl)
+      }
+
+      const batchResults = await Promise.all(
+        batch.map(([pageNum, subUrl]) =>
+          fetchAndExtractSubpage({
+            pageNum,
+            subUrl,
+            effectiveArticleUrl,
+            timeoutMs: Math.min(SUBPAGE_FETCH_TIMEOUT_MS, remainingBudgetMs),
+          }),
+        ),
+      )
+
+      batchResults.sort((a, b) => a.pageNum - b.pageNum)
+      for (const subResult of batchResults) {
+        if (!subResult.ok) {
+          if (subResult.transient) {
+            hadTransientSubpageFailure = true
+          }
+          continue
+        }
+
+        for (const [newPageNum, newUrl] of subResult.discovered) {
+          if (
+            newPageNum >= 2 &&
+            !attemptedPageNumbers.has(newPageNum) &&
+            !queuedSubpages.has(newPageNum) &&
+            !visitedUrls.has(newUrl)
+          ) {
+            queuedSubpages.set(newPageNum, newUrl)
+          }
+        }
+
+        const { html: withoutBar } = stripArticlePaginationFromHtml(
+          subResult.content,
+          effectiveArticleUrl,
+          { allowFirstPageOnlyBar: true },
+        )
+        const cleanedSubHtml = stripDuplicateSubpageTitleHeading(withoutBar, page1Result.title)
+        const sig = computePageContentSignature(cleanedSubHtml)
+        if (sig === EMPTY_PAGE_SIGNATURE || acceptedSignatures.has(sig)) {
+          continue
+        }
+        acceptedSignatures.add(sig)
+        acceptedPages.set(subResult.pageNum, cleanedSubHtml)
+      }
+    }
+
+    const sortedPages = Array.from(acceptedPages.entries()).sort((a, b) => a[0] - b[0])
+    const page1Unwrapped = unwrapReadabilityPageWrapper(sortedPages[0]![1])
+    const fragments = sortedPages
+      .map(([, fragment]) => unwrapReadabilityPageWrapper(fragment).innerHtml)
+      .filter(Boolean)
+
+    const retainedBarCandidate = page1Stripped.strippedBarHtml ?? page1.discoveredBarHtml
+    if (hadTransientSubpageFailure && retainedBarCandidate) {
+      const sanitizedBar = sanitizeFragmentHtml(retainedBarCandidate).trim()
+      if (sanitizedBar) {
+        fragments.push(sanitizedBar)
+      }
+    }
+
+    const combinedInner = fragments.join("\n")
+    const mergedHtml = page1Unwrapped.isWrapped
+      ? `<div id="readability-page-1" class="page">${combinedInner}</div>`
+      : combinedInner
+
+    const normalized = normalizeExtractedArticleHtml(mergedHtml)
+    const finalResult = {
+      ...page1Result,
+      content: normalized.content,
+      textContent: normalized.textContent,
+      length: normalized.length,
+    }
+
+    report({ phase: "completed", characters: finalResult.content.length })
+    return finalResult
   } catch (error) {
     report({ phase, error })
     throw error
@@ -1027,6 +1297,14 @@ export async function readability(
 
 /** Extract without making another network request; callers own URL and response validation. */
 export function readabilityFromHtml(baseUrl: string, dirtyDocumentString: string) {
+  return extractSinglePageFromHtml(baseUrl, dirtyDocumentString).result
+}
+
+function extractSinglePageFromHtml(
+  baseUrl: string,
+  dirtyDocumentString: string,
+  paginationDiscoveryUrl?: string,
+) {
   const { sanitizedDocumentString, dates, pageMeta } =
     sanitizeHTMLAndExtractDates(dirtyDocumentString)
 
@@ -1050,50 +1328,43 @@ export function readabilityFromHtml(baseUrl: string, dirtyDocumentString: string
 
   stripAuxiliaryChrome(document, baseUrl)
 
+  const preparedDiscovery = paginationDiscoveryUrl
+    ? discoverArticlePaginationWithBar(document, paginationDiscoveryUrl)
+    : { subpages: new Map<number, string>(), firstBarHtml: null }
+  const discoveredSubpages = preparedDiscovery.subpages
+  let discoveredBarHtml = preparedDiscovery.firstBarHtml
+
   // Snapshot the prepared DOM before Mozilla Readability mutates it in-place.
   const preparedDocumentHtml = document.toString()
 
-  const reader = new Readability(document, READABILITY_OPTIONS)
-  const parsed = reader.parse()
+  const extractResult = () => {
+    const reader = new Readability(document, READABILITY_OPTIONS)
+    const parsed = reader.parse()
 
-  const parsedTextLength = (parsed?.textContent ?? "").trim().length
-  const parsedHasRealImage = parsed?.content ? hasRealImageInHtml(parsed.content) : false
-  const leakedPageChrome = Boolean(parsed?.content && hasLeakedPageChrome(parsed.content))
-  const isPotentiallyDegraded =
-    !parsed ||
-    leakedPageChrome ||
-    (!parsedHasRealImage && parsedTextLength < DEGRADED_TEXT_THRESHOLD)
+    const parsedTextLength = (parsed?.textContent ?? "").trim().length
+    const parsedHasRealImage = parsed?.content ? hasRealImageInHtml(parsed.content) : false
+    const leakedPageChrome = Boolean(parsed?.content && hasLeakedPageChrome(parsed.content))
+    const isPotentiallyDegraded =
+      !parsed ||
+      leakedPageChrome ||
+      (!parsedHasRealImage && parsedTextLength < DEGRADED_TEXT_THRESHOLD)
 
-  if (!isPotentiallyDegraded) {
-    return attachMetadataAndDates(parsed, pageMeta, dates)
-  }
+    if (!isPotentiallyDegraded) {
+      return attachMetadataAndDates(parsed, pageMeta, dates)
+    }
 
-  const { document: cloneDoc } = parseHTML(preparedDocumentHtml)
-  stripBoilerplateElements(cloneDoc)
-  const isFooterFallback = Boolean(
-    parsed?.content &&
-    (isFooterOrWidgetMarkup(parsed.content) ||
-      wasExtractedFromStrippedBoilerplate(parsed, cloneDoc)),
-  )
+    const { document: cloneDoc } = parseHTML(preparedDocumentHtml)
+    stripBoilerplateElements(cloneDoc)
+    const isFooterFallback = Boolean(
+      parsed?.content &&
+      (isFooterOrWidgetMarkup(parsed.content) ||
+        wasExtractedFromStrippedBoilerplate(parsed, cloneDoc)),
+    )
 
-  const galleryCandidate = findImageRichArticleCandidate(cloneDoc)
-  if (galleryCandidate) {
-    const recovered = buildRecoveredArticleResult({
-      candidate: galleryCandidate,
-      cloneDoc,
-      parsed,
-      isFooterFallback,
-      pageMeta,
-      dates,
-    })
-    if (recovered) return recovered
-  }
-
-  if (leakedPageChrome || isFooterFallback || !parsed) {
-    const articleCandidate = findUniqueArticleCandidate(cloneDoc)
-    if (articleCandidate) {
+    const galleryCandidate = findImageRichArticleCandidate(cloneDoc)
+    if (galleryCandidate) {
       const recovered = buildRecoveredArticleResult({
-        candidate: articleCandidate,
+        candidate: galleryCandidate,
         cloneDoc,
         parsed,
         isFooterFallback,
@@ -1102,18 +1373,49 @@ export function readabilityFromHtml(baseUrl: string, dirtyDocumentString: string
       })
       if (recovered) return recovered
     }
-  }
 
-  if (isFooterFallback) {
-    const retried = new Readability(cloneDoc, READABILITY_OPTIONS).parse()
-    if (retried && !(retried.content && isFooterOrWidgetMarkup(retried.content))) {
-      return attachMetadataAndDates(retried, pageMeta, dates)
+    if (leakedPageChrome || isFooterFallback || !parsed) {
+      const articleCandidate = findUniqueArticleCandidate(cloneDoc)
+      if (articleCandidate) {
+        const recovered = buildRecoveredArticleResult({
+          candidate: articleCandidate,
+          cloneDoc,
+          parsed,
+          isFooterFallback,
+          pageMeta,
+          dates,
+        })
+        if (recovered) return recovered
+      }
     }
-    return null
+
+    if (isFooterFallback) {
+      const retried = new Readability(cloneDoc, READABILITY_OPTIONS).parse()
+      if (retried && !(retried.content && isFooterOrWidgetMarkup(retried.content))) {
+        return attachMetadataAndDates(retried, pageMeta, dates)
+      }
+      return null
+    }
+
+    if (!parsed) return null
+    return attachMetadataAndDates(parsed, pageMeta, dates)
   }
 
-  if (!parsed) return null
-  return attachMetadataAndDates(parsed, pageMeta, dates)
+  const result = extractResult()
+  if (paginationDiscoveryUrl && result?.content) {
+    const { document: extractedDoc } = parseHTML(wrapHtmlFragment(result.content))
+    const extractedDiscovery = discoverArticlePaginationWithBar(
+      extractedDoc,
+      paginationDiscoveryUrl,
+      { scopeToArticleContainers: false },
+    )
+    mergeDiscoveredSubpages(discoveredSubpages, extractedDiscovery.subpages)
+    if (!discoveredBarHtml && extractedDiscovery.firstBarHtml) {
+      discoveredBarHtml = extractedDiscovery.firstBarHtml
+    }
+  }
+
+  return { result, discoveredSubpages, discoveredBarHtml }
 }
 
 const replaceRelativeAddress = (baseUrl: string, url: string) => {

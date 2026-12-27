@@ -17,7 +17,7 @@ enum AutoReadabilityMode: String, CaseIterable, Sendable {
         }
     }
 
-    func shouldExtract(_ html: String?) async -> Bool {
+    func shouldExtract(_ html: String?, articleURL: String? = nil) async -> Bool {
         switch self {
         case .manual:
             return false
@@ -36,7 +36,7 @@ enum AutoReadabilityMode: String, CaseIterable, Sendable {
             return text.count < 500 || text.range(
                 of: #"(?i)(?:阅读全文|查看原文|continue reading|read more|\[\s*(?:\.{3}|…)\s*\]|…|\.{3})[\s»›→>。.!！:：…]*$"#,
                 options: .regularExpression
-            ) != nil
+            ) != nil || hasUnmergedArticlePagination(html: html, articleURL: articleURL)
         }
     }
 }

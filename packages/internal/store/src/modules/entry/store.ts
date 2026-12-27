@@ -1,5 +1,6 @@
 import { FeedViewType } from "@suhui/constants"
 import { EntryService } from "@suhui/database/services/entry"
+import { hasUnmergedArticlePagination } from "@suhui/shared/article-pagination"
 import { cloneDeep } from "es-toolkit"
 import { debounce } from "es-toolkit/compat"
 
@@ -706,15 +707,36 @@ class EntrySyncServices {
   ) {
     const entry = getEntry(entryId)
     if (!entry?.url) return entry
-    if (
+    const hasRecentCache = Boolean(
       entry.readabilityContent &&
       entry.readabilityUpdatedAt &&
-      new Date(entry.readabilityUpdatedAt).getTime() > Date.now() - 1000 * 60 * 60 * 24 * 3
+      new Date(entry.readabilityUpdatedAt).getTime() > Date.now() - 1000 * 60 * 60 * 24 * 3,
+    )
+    if (hasRecentCache && !hasUnmergedArticlePagination(entry.readabilityContent, entry.url)) {
+      return entry
+    }
+
+    let readabilityContent: Awaited<ReturnType<typeof resolveContent>>
+    try {
+      readabilityContent = await resolveContent()
+    } catch (error) {
+      if (hasRecentCache) return entry
+      throw error
+    }
+    const nextHtml =
+      typeof readabilityContent === "object" && readabilityContent !== null
+        ? readabilityContent.content
+        : readabilityContent
+    if (
+      hasRecentCache &&
+      entry.readabilityContent &&
+      (!nextHtml ||
+        (hasUnmergedArticlePagination(nextHtml, entry.url) &&
+          nextHtml.length <= entry.readabilityContent.length))
     ) {
       return entry
     }
 
-    const readabilityContent = await resolveContent()
     if (readabilityContent && typeof readabilityContent === "object") {
       entryActions.updateEntryContentInSession({
         entryId,

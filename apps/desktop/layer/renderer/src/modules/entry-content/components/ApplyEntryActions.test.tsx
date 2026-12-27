@@ -7,7 +7,7 @@ import { ApplyEntryActions } from "./ApplyEntryActions"
 const { enableEntryReadability, entry, preferences, shouldAutoEnableReadability } = vi.hoisted(
   () => ({
     enableEntryReadability: vi.fn(),
-    entry: { feedId: "feed", url: "https://example.com/article", content: "" },
+    entry: { feedId: "feed", url: "https://example.com/article", content: "<p>RSS summary</p>" },
     preferences: {} as Record<string, boolean>,
     shouldAutoEnableReadability: vi.fn(() => true),
   }),
@@ -46,6 +46,7 @@ it("waits for RSS detail and enables readability only once per opening", async (
   expect(enableEntryReadability).not.toHaveBeenCalled()
 
   await act(async () => root.render(<ApplyEntryActions entryId="entry" />))
+  expect(shouldAutoEnableReadability).toHaveBeenCalledExactlyOnceWith(entry.content, entry.url)
   expect(enableEntryReadability).toHaveBeenCalledExactlyOnceWith({
     id: "entry",
     url: entry.url,

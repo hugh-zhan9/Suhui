@@ -71,6 +71,7 @@ for (const migration of sqliteMigrations) {
 }
 
 beforeEach(() => {
+  vi.mocked(readability).mockClear()
   setRuntimeDbType("sqlite")
   raw.exec(
     "DELETE FROM entry_highlights; DELETE FROM entries; DELETE FROM subscriptions; DELETE FROM feeds;",
@@ -342,6 +343,58 @@ it("stores extracted text with a timestamp and reuses it on the next read", asyn
   ])
   await expect(entryApplicationService.ensureReadabilityContent("e1")).resolves.toBe(content)
   expect(readability).toHaveBeenCalledExactlyOnceWith("https://example.com/1")
+})
+
+describe("cached first page", () => {
+  const url = "https://example.com/post/"
+  const first =
+    '<p>First</p><div class="page-link">Pages: 1 <a href="2/">2</a> <a href="3/">3</a></div>'
+
+  beforeEach(() => {
+    raw
+      .prepare(
+        "INSERT INTO entries (id, feed_id, guid, url, inserted_at, published_at, source_content, readability_updated_at) VALUES ('e1', 'f1', 'g1', ?, 1, 1, ?, 100)",
+      )
+      .run(url, first)
+  })
+
+  it("refreshes and persists the complete article once, then reuses it", async () => {
+    const content = "<p>First</p><p>Second</p><p>Third</p>"
+    vi.mocked(readability).mockResolvedValueOnce({ content } as Awaited<
+      ReturnType<typeof readability>
+    >)
+    vi.spyOn(Date, "now").mockReturnValue(1234)
+
+    await expect(entryApplicationService.ensureReadabilityContent("e1")).resolves.toBe(content)
+    await expect(EntryService.getEntryMany(["e1"])).resolves.toMatchObject([
+      { readabilityContent: content, readabilityUpdatedAt: 1234 },
+    ])
+    await expect(entryApplicationService.ensureReadabilityContent("e1")).resolves.toBe(content)
+    expect(readability).toHaveBeenCalledExactlyOnceWith(url)
+  })
+
+  it.each(["offline", "empty", "degraded-partial"])(
+    "keeps cached partial content when extraction is %s",
+    async (failure) => {
+      const fullerCached = `<p>First</p><p>Second</p><p>Fourth</p>${first}`
+      raw.prepare("UPDATE entries SET source_content = ? WHERE id = 'e1'").run(fullerCached)
+
+      if (failure === "offline") vi.mocked(readability).mockRejectedValueOnce(new Error("offline"))
+      else if (failure === "empty") vi.mocked(readability).mockResolvedValueOnce(null)
+      else
+        vi.mocked(readability).mockResolvedValueOnce({ content: first } as Awaited<
+          ReturnType<typeof readability>
+        >)
+
+      await expect(entryApplicationService.ensureReadabilityContent("e1")).resolves.toBe(
+        fullerCached,
+      )
+      expect(readability).toHaveBeenCalledExactlyOnceWith(url)
+      await expect(EntryService.getEntryMany(["e1"])).resolves.toMatchObject([
+        { readabilityContent: fullerCached, readabilityUpdatedAt: 100 },
+      ])
+    },
+  )
 })
 
 it("corrects publishedAt and preserves existing extra inside ensureReadabilityContent, and ignores mismatched URLs", async () => {

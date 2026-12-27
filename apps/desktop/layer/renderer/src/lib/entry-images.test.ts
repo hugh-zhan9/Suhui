@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   downloadEntryImages,
   extractEntryImageUrls,
+  mergeEntryMediaWithHtmlImages,
   openDownloadedImageFolder,
 } from "./entry-images"
 
@@ -160,6 +161,45 @@ describe("extractEntryImageUrls", () => {
         ],
       }),
     ).toEqual(["https://cdn.example.com/ok.jpg"])
+  })
+})
+
+describe("mergeEntryMediaWithHtmlImages", () => {
+  const media = [
+    { type: "video", url: "https://example.com/clip.mp4" },
+    {
+      type: "photo",
+      url: "https://example.com/1.jpg",
+      width: 800,
+      height: 600,
+      blurhash: "LEHV6nWB2yk8pyo0adR*.7kCMdnj",
+      preview_image_url: "https://example.com/thumb.jpg",
+    },
+  ] as const
+
+  it("preserves RSS order and metadata and appends new photos once in document order", () => {
+    const html = '<img src="/1.jpg"><img src="2.jpg"><img data-src="2.jpg"><img src="/3.jpg">'
+    const merged = mergeEntryMediaWithHtmlImages({
+      media,
+      html,
+      baseUrl: "https://example.com/post/",
+    })
+    expect(merged).toEqual([
+      ...media,
+      { type: "photo", url: "https://example.com/post/2.jpg" },
+      { type: "photo", url: "https://example.com/3.jpg" },
+    ])
+    expect(media).toHaveLength(2)
+  })
+
+  it("returns a copy for RSS-only media and supports HTML-only galleries", () => {
+    const copy = mergeEntryMediaWithHtmlImages({ media, html: null })
+    expect(copy).toEqual(media)
+    expect(copy).not.toBe(media)
+    expect(mergeEntryMediaWithHtmlImages({})).toEqual([])
+    expect(
+      mergeEntryMediaWithHtmlImages({ html: '<img src="https://example.com/2.jpg">' }),
+    ).toEqual([{ type: "photo", url: "https://example.com/2.jpg" }])
   })
 })
 

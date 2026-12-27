@@ -1241,12 +1241,21 @@ struct EntryReaderView: View {
         if let html = value.readabilityContent, !html.allSatisfy(\.isWhitespace) {
             fullText = html
         }
+        showSource(full: fullText != nil && shouldUseFullText(value))
+    }
+
+    private func shouldUseFullText(_ value: EntryDetail) -> Bool {
         let feedPref = value.feedId.flatMap { state.preferences.feedReadability[$0] }
         let automatic = feedPref ?? (state.preferences.autoReadabilityMode != .manual)
         let onlyFull = value.content?.allSatisfy(\.isWhitespace) != false &&
             value.description?.allSatisfy(\.isWhitespace) != false
-        let useFull = choice == .full || (choice == .automatic && (automatic || onlyFull))
-        showSource(full: useFull && fullText != nil)
+        return choice == .full || (choice == .automatic && (automatic || onlyFull))
+    }
+
+    private func refreshPaginatedFullText() {
+        guard state.isOnline, !state.authenticationExpired, extractionID == nil,
+              let detail, hasUnmergedArticlePagination(html: fullText, articleURL: detail.url) else { return }
+        extractionID = UUID()
     }
 
     private func showSource(full: Bool) {
@@ -1282,6 +1291,7 @@ struct EntryReaderView: View {
         pendingHighlight = highlight
         if !full || fullText != nil {
             showSource(full: full)
+            if full && !loading { refreshPaginatedFullText() }
         } else if !loading && extractionID == nil {
             extractionID = UUID()
         }
@@ -1306,7 +1316,7 @@ struct EntryReaderView: View {
             fullText = html
             if choice != .rss { showSource(full: true) }
         } catch {
-            guard current(), choice == .full else { return }
+            guard current(), choice == .full, fullText == nil else { return }
             choice = .rss
             pendingHighlight = nil
             pendingVocabTraceback = nil
@@ -1380,7 +1390,11 @@ struct EntryReaderView: View {
             return
         }
         guard current() else { return }
-        guard let detail, fullText == nil, extractionID == nil else { return }
+        guard let detail, extractionID == nil else { return }
+        if fullText != nil {
+            if showingFullText || shouldUseFullText(detail) { refreshPaginatedFullText() }
+            return
+        }
         if choice == .full {
             extractionID = UUID()
             return
@@ -1398,7 +1412,7 @@ struct EntryReaderView: View {
                   detail.description?.allSatisfy(\.isWhitespace) != false else { return }
         case nil:
             if isXEntry { return }
-            guard await state.preferences.autoReadabilityMode.shouldExtract(detail.content) else { return }
+            guard await state.preferences.autoReadabilityMode.shouldExtract(detail.content, articleURL: detail.url) else { return }
         }
         guard current(), choice == .automatic else { return }
         extractionID = UUID()

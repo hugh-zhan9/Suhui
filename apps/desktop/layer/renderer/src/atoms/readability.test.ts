@@ -33,6 +33,17 @@ it("measures decoded text without tags, hidden elements or repeated whitespace",
   expect(shouldAutoEnableReadability(`<p>${"文".repeat(500)}</p>`)).toBe(false)
 })
 
+it("distinguishes pagination from prose and footnotes in long articles", () => {
+  const url = "https://example.com/post/"
+  const body = `<p>${"文".repeat(500)}</p>`
+  const pages = '<div>Pages: 1 <a href="2/">2</a> <a href="3/">3</a></div>'
+  expect(shouldAutoEnableReadability(body + pages, url)).toBe(true)
+  expect(
+    shouldAutoEnableReadability(body + '<p>See <a href="2/">part 2</a> for details.</p>', url),
+  ).toBe(false)
+  expect(shouldAutoEnableReadability(body + '<p>1 <a href="#fn-2">2</a></p>', url)).toBe(false)
+})
+
 it.each(["阅读全文 »", "...", "[ … ]", "Read more →", "&#x2026;", "&#8230;", "&hellip;"])(
   "identifies a long summary ending in %s",
   (ending) => {

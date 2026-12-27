@@ -1,3 +1,4 @@
+import { hasUnmergedArticlePagination } from "@suhui/shared/article-pagination"
 import { getRuntimeEnv } from "@suhui/store/remote/env"
 import { runtimeClient } from "@suhui/store/runtime"
 import { atom } from "jotai"
@@ -10,7 +11,10 @@ import { decodeRssHtmlEntities } from "~/lib/rss-content-normalize"
 const truncatedContentEnding =
   /(?:阅读全文|查看原文|continue reading|read more|\[\s*(?:\.{3}|…)\s*\]|…|\.{3})[\s»›→>。.!！:：…]*$/i
 
-export function shouldAutoEnableReadability(content?: string | null): boolean {
+export function shouldAutoEnableReadability(
+  content?: string | null,
+  entryUrl?: string | null,
+): boolean {
   const text = decodeRssHtmlEntities(
     (content ?? "")
       .replaceAll(/<(script|style|noscript)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, " ")
@@ -19,7 +23,11 @@ export function shouldAutoEnableReadability(content?: string | null): boolean {
     .replaceAll("&hellip;", "…")
     .replaceAll(/\s+/g, " ")
     .trim()
-  return text.length < 500 || truncatedContentEnding.test(text)
+  return (
+    text.length < 500 ||
+    truncatedContentEnding.test(text) ||
+    hasUnmergedArticlePagination(content, entryUrl)
+  )
 }
 
 export const [

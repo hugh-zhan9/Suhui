@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 
+import { parseHTML } from "linkedom/worker"
 import { readability, readabilityFromHtml } from "./index"
+import { discoverArticlePagination, MAX_ARTICLE_PAGES } from "./pagination"
 
 const SVG_PLACEHOLDER =
   "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%201%201'%3E%3C/svg%3E"
@@ -643,5 +645,394 @@ describe("readability short-post chrome stripping and reactions compacting", () 
     expect(content).not.toContain("<!--")
     expect(content).not.toContain("<script")
     expect(content).not.toContain("custom-callout")
+  })
+})
+
+describe("readability multi-page article pagination", () => {
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  })
+
+  it("merges a 5-page MissKON-style lazy-image photo gallery in exact order and strips all Pages bars", async () => {
+    const buildPage = (pageNum: number) => {
+      const imgNum = String(pageNum).padStart(2, "0")
+      const pageLinks = [1, 2, 3, 4, 5]
+        .map((n) =>
+          n === pageNum
+            ? String(n)
+            : `<a href="https://misskon.com/vol-123/${n === 1 ? "" : `${n}/`}"><span class="num">${n}</span></a>`,
+        )
+        .join(" ")
+      return `<!doctype html>
+<html>
+  <head><title>[Vol.123] Spring Gallery - MissKON</title></head>
+  <body>
+    <article>
+      <div class="entry">
+        <p><img class="lazy" src="${SVG_PLACEHOLDER}" data-src="https://kul.misskon.com/2026/${imgNum}a.webp" alt="${imgNum}a"></p>
+        <p><img class="lazy" src="${SVG_PLACEHOLDER}" data-src="https://kul.misskon.com/2026/${imgNum}b.webp" alt="${imgNum}b"></p>
+        <div class="page-link">Pages: ${pageLinks}</div>
+      </div>
+    </article>
+  </body>
+</html>`
+    }
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      const match = url.match(/\/vol-123\/(?:(\d+)\/)?$/)
+      const page = match?.[1] ? Number(match[1]) : 1
+      return new Response(buildPage(page), { status: 200 })
+    })
+    vi.stubGlobal("fetch", fetchMock)
+
+    const result = await readability("https://misskon.com/vol-123/")
+    expect(result).not.toBeNull()
+    expect(fetchMock).toHaveBeenCalledTimes(5)
+
+    const content = result?.content ?? ""
+    expect(content).not.toContain("Pages:")
+    expect(content).not.toContain(SVG_PLACEHOLDER)
+
+    let lastPos = -1
+    for (let p = 1; p <= 5; p++) {
+      const imgNum = String(p).padStart(2, "0")
+      const urlA = `https://kul.misskon.com/2026/${imgNum}a.webp`
+      const urlB = `https://kul.misskon.com/2026/${imgNum}b.webp`
+      const posA = content.indexOf(urlA)
+      const posB = content.indexOf(urlB)
+      expect(posA).toBeGreaterThan(lastPos)
+      expect(posB).toBeGreaterThan(posA)
+      lastPos = posB
+    }
+  })
+
+  it("merges transitive ellipsis prose pagination in order without duplicate wrapper id or article h1", async () => {
+    const pages: Record<number, { links: string; body: string }> = {
+      1: {
+        links: `Pages: <span>1</span> <a href="https://site.test/deep-dive/2/">2</a> <a href="https://site.test/deep-dive/3/">3</a> … <a href="https://site.test/deep-dive/6/">6</a>`,
+        body: `<h2>Introduction</h2><p>Page 1 prose. ${longProse}</p>`,
+      },
+      2: {
+        links: `Pages: <a href="https://site.test/deep-dive/">1</a> <span>2</span> <a href="https://site.test/deep-dive/3/">3</a> … <a href="https://site.test/deep-dive/6/">6</a>`,
+        body: `<h1>Deep Dive - Page 2</h1><h2>Architecture</h2><p>Page 2 prose. ${longProse}</p>`,
+      },
+      3: {
+        links: `Pages: <a href="https://site.test/deep-dive/">1</a> <a href="https://site.test/deep-dive/2/">2</a> <span>3</span> <a href="https://site.test/deep-dive/4/">4</a> <a href="https://site.test/deep-dive/5/">5</a> <a href="https://site.test/deep-dive/6/">6</a>`,
+        body: `<h2>Deep Dive (3)</h2><h2>Benchmarks</h2><p>Page 3 prose. ${longProse}</p>`,
+      },
+      4: {
+        links: `Pages: <a href="https://site.test/deep-dive/">1</a> … <a href="https://site.test/deep-dive/4/">4</a>`,
+        body: `<h1>Deep Dive</h1><p>Page 4 prose. ${longProse}</p>`,
+      },
+      5: {
+        links: `Pages: <a href="https://site.test/deep-dive/">1</a> … <a href="https://site.test/deep-dive/5/">5</a> <a href="https://site.test/deep-dive/6/">6</a>`,
+        body: `<p>Page 5 prose. ${longProse}</p>`,
+      },
+      6: {
+        links: `Pages: <a href="https://site.test/deep-dive/">1</a> … <a href="https://site.test/deep-dive/5/">5</a> <span>6</span>`,
+        body: `<h2>Conclusion</h2><p>Page 6 prose. ${longProse}</p>`,
+      },
+    }
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      const match = url.match(/\/deep-dive\/(?:(\d+)\/)?$/)
+      const pageNum = match?.[1] ? Number(match[1]) : 1
+      const entry = pages[pageNum]!
+      const html = `<!doctype html>
+<html>
+  <head><title>Deep Dive</title></head>
+  <body>
+    <article>
+      <h1>Deep Dive</h1>
+      ${entry.body}
+      <p class="post-nav-links">${entry.links}</p>
+    </article>
+  </body>
+</html>`
+      return new Response(html, { status: 200 })
+    })
+    vi.stubGlobal("fetch", fetchMock)
+
+    const result = await readability("https://site.test/deep-dive/")
+    expect(result).not.toBeNull()
+    expect(fetchMock).toHaveBeenCalledTimes(6)
+
+    const content = result?.content ?? ""
+    expect(content.match(/id="readability-page-1"/g)?.length ?? 0).toBeLessThanOrEqual(1)
+    expect(content).not.toContain("Pages:")
+    expect(content).not.toContain("Deep Dive - Page 2")
+    expect(content).not.toContain("Deep Dive (3)")
+    expect(content).toContain("<h2>Introduction</h2>")
+    expect(content).toContain("<h2>Architecture</h2>")
+    expect(content).toContain("<h2>Benchmarks</h2>")
+    expect(content).toContain("<h2>Conclusion</h2>")
+
+    let lastPos = -1
+    for (let p = 1; p <= 6; p++) {
+      const pos = content.indexOf(`Page ${p} prose.`)
+      expect(pos).toBeGreaterThan(lastPos)
+      lastPos = pos
+    }
+  })
+
+  it("supports query pagination (?p=123&page=2) and static .html pagination (article_2.html)", async () => {
+    const queryPages: Record<string, string> = {
+      "https://q.example.com/?p=123": `<!doctype html><html><head><title>Query Post</title></head><body><article><p>Query page 1. ${longProse}</p><div class="page-links">Pages: 1 <a href="/?p=123&page=2">2</a> <a href="/?p=123&page=3">3</a></div></article></body></html>`,
+      "https://q.example.com/?p=123&page=2": `<!doctype html><html><head><title>Query Post</title></head><body><article><p>Query page 2. ${longProse}</p><div class="page-links">Pages: <a href="/?p=123">1</a> 2 <a href="/?p=123&page=3">3</a></div></article></body></html>`,
+      "https://q.example.com/?p=123&page=3": `<!doctype html><html><head><title>Query Post</title></head><body><article><p>Query page 3. ${longProse}</p></article></body></html>`,
+    }
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async (input: RequestInfo | URL) =>
+          new Response(queryPages[String(input)] ?? "", { status: 200 }),
+      ),
+    )
+
+    const qResult = await readability("https://q.example.com/?p=123")
+    expect(qResult?.content).toContain("Query page 1.")
+    expect(qResult?.content).toContain("Query page 2.")
+    expect(qResult?.content).toContain("Query page 3.")
+    expect(qResult?.content).not.toContain("Pages:")
+
+    const staticPages: Record<string, string> = {
+      "https://news.example.com/2026/article.html": `<!doctype html><html><head><title>Static Story</title></head><body><article><p>Static page 1. ${longProse}</p><div class="fenye">分页：1 <a href="article_2.html">2</a></div></article></body></html>`,
+      "https://news.example.com/2026/article_2.html": `<!doctype html><html><head><title>Static Story</title></head><body><article><p>Static page 2. ${longProse}</p><div class="fenye">分页：<a href="article.html">1</a> 2</div></article></body></html>`,
+    }
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async (input: RequestInfo | URL) =>
+          new Response(staticPages[String(input)] ?? "", { status: 200 }),
+      ),
+    )
+
+    const sResult = await readability("https://news.example.com/2026/article.html")
+    expect(sResult?.content).toContain("Static page 1.")
+    expect(sResult?.content).toContain("Static page 2.")
+    expect(sResult?.content).not.toContain("分页")
+  })
+
+  it("deduplicates sub-page echo returning identical content to Page 1", async () => {
+    const page1Html = `<!doctype html>
+<html>
+  <head><title>Echo Test</title></head>
+  <body>
+    <article>
+      <h1>Echo Test</h1>
+      <p>Unique body paragraph one. ${longProse}</p>
+      <div class="page-links">Pages: 1 <a href="https://echo.example.com/post/2/">2</a></div>
+    </article>
+  </body>
+</html>`
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(page1Html, { status: 200 })),
+    )
+
+    const result = await readability("https://echo.example.com/post/")
+    expect(result).not.toBeNull()
+    const matches = result?.content?.match(/Unique body paragraph one\./g) ?? []
+    expect(matches).toHaveLength(1)
+    expect(result?.content).not.toContain("Pages:")
+  })
+
+  it("survives partial HTTP 500 and timeout failures while retaining the pagination bar", async () => {
+    const page1 = `<!doctype html><html><head><title>Partial</title></head><body><article><p>Part 1 body. ${longProse}</p><div class="page-links">Pages: 1 <a href="https://partial.example.com/post/2/">2</a> <a href="https://partial.example.com/post/3/">3</a></div></article></body></html>`
+    const page2 = `<!doctype html><html><head><title>Partial</title></head><body><article><p>Part 2 body. ${longProse}</p></article></body></html>`
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.endsWith("/2/")) return new Response(page2, { status: 200 })
+        if (url.endsWith("/3/")) return new Response("Server error", { status: 500 })
+        return new Response(page1, { status: 200 })
+      }),
+    )
+
+    const partial500 = await readability("https://partial.example.com/post/")
+    expect(partial500?.content).toContain("Part 1 body.")
+    expect(partial500?.content).toContain("Part 2 body.")
+    const { document: retainedDoc } = parseHTML(
+      `<!doctype html><html><body>${partial500?.content ?? ""}</body></html>`,
+    )
+    expect(
+      discoverArticlePagination(retainedDoc, "https://partial.example.com/post/", {
+        scopeToArticleContainers: false,
+      }).size,
+    ).toBeGreaterThan(0)
+
+    vi.useFakeTimers()
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (url.endsWith("/2/")) return Promise.resolve(new Response(page2, { status: 200 }))
+        if (url.endsWith("/3/")) {
+          return new Promise<Response>((_, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              reject(new DOMException("Aborted", "AbortError"))
+            })
+          })
+        }
+        return Promise.resolve(new Response(page1, { status: 200 }))
+      }),
+    )
+
+    const pending = readability("https://partial.example.com/post/")
+    await vi.advanceTimersByTimeAsync(7_000)
+    const partialTimeout = await pending
+    expect(partialTimeout?.content).toContain("Part 1 body.")
+    expect(partialTimeout?.content).toContain("Part 2 body.")
+    expect(partialTimeout?.content).toContain("Pages: 1")
+  })
+
+  it("handles http->https + apex->www redirects, 'Page 1 of N' / heading bars, dead 404 sub-pages, and rejects soft /login redirects", async () => {
+    const p1 = `<!doctype html><html><head><title>Redirect Story</title></head><body><article><p>Canonical page 1. ${longProse}</p><h4>Page 1 of 4 <span>1</span> <a href="https://www.canon.test/story/2/">2</a> <a href="https://www.canon.test/story/3/">3</a> <a href="https://www.canon.test/story/4/">4</a></h4></article></body></html>`
+    const p2 = `<!doctype html><html><head><title>Redirect Story</title></head><body><article><p>Canonical page 2. ${longProse}</p><h4>Page 2 of 4 <a href="https://www.canon.test/story/">1</a> <span>2</span></h4></article></body></html>`
+    const loginHtml = `<!doctype html><html><head><title>Sign In</title></head><body><article><p>Please sign in to your account to continue. ${longProse}</p></article></body></html>`
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.endsWith("/2/")) {
+          const res = new Response(p2, { status: 200 })
+          Object.defineProperty(res, "url", { value: "https://www.canon.test/story/2/" })
+          return res
+        }
+        if (url.endsWith("/3/")) {
+          const res = new Response(loginHtml, { status: 200 })
+          Object.defineProperty(res, "url", { value: "https://www.canon.test/login" })
+          return res
+        }
+        if (url.endsWith("/4/")) {
+          return new Response("Not Found", { status: 404 })
+        }
+        const res = new Response(p1, { status: 200 })
+        Object.defineProperty(res, "url", { value: "https://www.canon.test/story/" })
+        return res
+      }),
+    )
+
+    const result = await readability("http://canon.test/story/")
+    expect(result).not.toBeNull()
+    const content = result?.content ?? ""
+    expect(content).toContain("Canonical page 1.")
+    expect(content).toContain("Canonical page 2.")
+    expect(content).not.toContain("Please sign in")
+    expect(content).not.toContain("Page 1 of 4")
+  })
+
+  it("caps multi-page merges at MAX_ARTICLE_PAGES (20) without looping and strips the pagination bar", async () => {
+    const totalPages = 25
+    const allLinks = Array.from({ length: totalPages }, (_, i) => {
+      const n = i + 1
+      return n === 1 ? "1" : `<a href="https://cap.example.com/long-post/${n}/">${n}</a>`
+    }).join(" ")
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      const match = url.match(/\/long-post\/(?:(\d+)\/)?$/)
+      const n = match?.[1] ? Number(match[1]) : 1
+      return new Response(
+        `<!doctype html><html><head><title>25 Page Post</title></head><body><article><p>Chapter ${n} content. ${longProse}</p><div class="page-links">Pages: ${allLinks}</div></article></body></html>`,
+        { status: 200 },
+      )
+    })
+    vi.stubGlobal("fetch", fetchMock)
+
+    const result = await readability("https://cap.example.com/long-post/")
+    expect(result).not.toBeNull()
+    expect(fetchMock).toHaveBeenCalledTimes(MAX_ARTICLE_PAGES)
+
+    const content = result?.content ?? ""
+    expect(content).toContain("Chapter 1 content.")
+    expect(content).toContain(`Chapter ${MAX_ARTICLE_PAGES} content.`)
+    expect(content).not.toContain(`Chapter ${MAX_ARTICLE_PAGES + 1} content.`)
+    expect(content).not.toContain("Pages:")
+  })
+
+  it("enforces security: rejects cross-origin sub-page redirects, hides credentials/tokens, and ignores sibling posts/footnotes", async () => {
+    const page1 = `<!doctype html>
+<html>
+  <head><title>Secure Gallery</title></head>
+  <body>
+    <article>
+      <div class="entry">
+        <img src="${SVG_PLACEHOLDER}" data-src="img/01.webp" alt="1">
+        <img src="${SVG_PLACEHOLDER}" data-src="img/02.webp" alt="2">
+        <p><a href="#fn-2">2</a> <a href="https://gallery.example.com/posts/issue-341/">Next Post</a></p>
+        <div class="page-link">Pages: 1 <a href="https://gallery.example.com/albums/2026/?token=private&page=2">2</a> <a href="https://gallery.example.com/albums/2026/?token=private&page=3">3</a></div>
+      </div>
+    </article>
+  </body>
+</html>`
+
+    const page2 = `<!doctype html>
+<html>
+  <head><title>Secure Gallery</title></head>
+  <body>
+    <article>
+      <div class="entry">
+        <img src="${SVG_PLACEHOLDER}" data-src="img/03.webp" alt="3">
+        <img src="${SVG_PLACEHOLDER}" data-src="img/04.webp" alt="4">
+      </div>
+    </article>
+  </body>
+</html>`
+
+    const evilPage = `<!doctype html><html><body><article><p>Injected cross-origin payload</p></article></body></html>`
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes("page=2")) {
+        return new Response(page2, { status: 200 })
+      }
+      if (url.includes("page=3")) {
+        const redirected = new Response(evilPage, { status: 200 })
+        Object.defineProperty(redirected, "url", { value: "https://evil.example/hijack" })
+        return redirected
+      }
+      return new Response(page1, { status: 200 })
+    })
+    vi.stubGlobal("fetch", fetchMock)
+
+    const result = await readability(
+      "https://user:secret@gallery.example.com/albums/2026/?token=private",
+    )
+    expect(result).not.toBeNull()
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    for (const [calledUrl] of fetchMock.mock.calls) {
+      expect(String(calledUrl)).not.toContain("issue-341")
+      expect(String(calledUrl)).not.toContain("#fn-2")
+    }
+
+    const content = result?.content ?? ""
+    expect(content).toContain("https://gallery.example.com/albums/2026/img/01.webp")
+    expect(content).toContain("https://gallery.example.com/albums/2026/img/03.webp")
+    expect(content).not.toContain("Injected cross-origin payload")
+    expect(content).not.toContain("secret")
+    expect(content).not.toContain("img/03.webp?token=private")
+    expect(content).not.toContain('token=private">')
+  })
+
+  it("keeps readabilityFromHtml synchronous with zero network calls even on paginated HTML", () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal("fetch", fetchMock)
+
+    const html = `<!doctype html><html><head><title>Sync Only</title></head><body><article><p>Page 1. ${longProse}</p><div class="page-links">Pages: 1 <a href="https://site.test/post/2/">2</a></div></article></body></html>`
+    const result = readabilityFromHtml("https://site.test/post/", html)
+    expect(result).not.toBeNull()
+    expect(result?.content).toContain("Page 1.")
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 })

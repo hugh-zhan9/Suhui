@@ -13,6 +13,7 @@ import { doesTextContainHTML } from "@suhui/utils/utils"
 import { useMemo } from "react"
 
 import { useShowAITranslation, useShowAITranslationAuto } from "~/atoms/ai-translation"
+import { extractEntryImageUrls } from "~/lib/entry-images"
 import { MENU_ITEM_SEPARATOR, MenuItemSeparator, MenuItemText } from "~/atoms/context-menu"
 import {
   getReadabilityStatus,
@@ -251,7 +252,17 @@ const entrySelector = (state: EntryModel) => {
 
   const media = state.media || []
   const images = media.filter((a) => a.type === "photo")
-  const imagesLength = images.length
+  const imagesLength =
+    images.length > 5 || !state.readabilityContent
+      ? images.length
+      : Math.max(
+          images.length,
+          extractEntryImageUrls({
+            html: state.readabilityContent,
+            media: state.media,
+            baseUrl: state.url,
+          }).length,
+        )
 
   return {
     feedId: state.feedId,

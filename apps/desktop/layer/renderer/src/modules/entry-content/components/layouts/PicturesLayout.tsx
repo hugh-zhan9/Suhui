@@ -1,9 +1,12 @@
 import { useEntry } from "@suhui/store/entry/hooks"
 import { cn } from "@suhui/utils/utils"
+import { useMemo } from "react"
 
+import { useEntryIsInReadability } from "~/atoms/readability"
 import { usePreviewMedia } from "~/components/ui/media/hooks"
 import { SwipeMedia } from "~/components/ui/media/SwipeMedia"
 import { readableContentMaxWidthClassName } from "~/constants/ui"
+import { mergeEntryMediaWithHtmlImages } from "~/lib/entry-images"
 
 import { DownloadEntryImagesButton } from "../DownloadEntryImagesButton"
 import { AuthorHeader, ContentBody } from "./shared"
@@ -15,7 +18,21 @@ export const PicturesLayout: React.FC<EntryLayoutProps> = ({
   noMedia = false,
   translation,
 }) => {
-  const entry = useEntry(entryId, (state) => ({ media: state.media, id: state.id }))
+  const entry = useEntry(entryId, (state) => ({
+    media: state.media,
+    readabilityContent: state.readabilityContent,
+    url: state.url,
+  }))
+  const isInReadability = useEntryIsInReadability(entryId)
+  const resolvedMedia = useMemo(
+    () =>
+      mergeEntryMediaWithHtmlImages({
+        media: entry?.media,
+        html: isInReadability ? entry?.readabilityContent : null,
+        baseUrl: entry?.url,
+      }),
+    [entry?.media, entry?.readabilityContent, entry?.url, isInReadability],
+  )
   const previewMedia = usePreviewMedia()
 
   if (!entry) return null
@@ -24,7 +41,7 @@ export const PicturesLayout: React.FC<EntryLayoutProps> = ({
     <div className="group mx-auto max-w-4xl space-y-6 p-6">
       {!noMedia && (
         <SwipeMedia
-          media={entry?.media || []}
+          media={resolvedMedia}
           className={cn("aspect-square", "w-full shrink-0 rounded-md [&_img]:rounded-md")}
           imgClassName="object-contain"
           onPreview={previewMedia}

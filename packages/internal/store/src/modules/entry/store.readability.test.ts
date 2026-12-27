@@ -12,7 +12,7 @@ beforeEach(() => {
     data: {
       e1: {
         id: "e1",
-        url: "https://example.com/1",
+        url: "https://example.com/post/",
         content: "RSS",
         readabilityContent: null,
       } as any,
@@ -21,6 +21,61 @@ beforeEach(() => {
 })
 
 describe("readability persistence", () => {
+  const pages =
+    '<div class="page-link">Pages: 1 <a href="https://example.com/post/2/"><span>2</span></a></div>'
+
+  it("refreshes a recent first page and persists the complete article", async () => {
+    entryActions.updateEntryContentInSession({
+      entryId: "e1",
+      readabilityContent: "<p>First</p>" + pages,
+      readabilityUpdatedAt: Date.now(),
+    })
+    const content = "<p>First</p><p>Second</p>"
+    const resolveContent = vi.fn().mockResolvedValue(content)
+    await entrySyncServices.fetchEntryReadabilityContent("e1", resolveContent)
+    expect(resolveContent).toHaveBeenCalledOnce()
+    expect(EntryService.patch).toHaveBeenCalledWith(
+      expect.objectContaining({ readabilityContent: content }),
+    )
+    expect(getEntry("e1")?.readabilityContent).toBe(content)
+  })
+
+  it("reuses recent complete content without refetching", async () => {
+    const readabilityContent = "<p>Complete</p>"
+    entryActions.updateEntryContentInSession({
+      entryId: "e1",
+      readabilityContent,
+      readabilityUpdatedAt: Date.now(),
+    })
+    const resolveContent = vi.fn()
+    const entry = await entrySyncServices.fetchEntryReadabilityContent("e1", resolveContent)
+    expect(entry?.readabilityContent).toBe(readabilityContent)
+    expect(resolveContent).not.toHaveBeenCalled()
+  })
+
+  it("keeps recent cached content when a pagination refresh fails offline or degrades to fewer pages", async () => {
+    const fourPagesPartial = `<p>Page 1</p><p>Page 2</p><p>Page 4</p>${pages}`
+    entryActions.updateEntryContentInSession({
+      entryId: "e1",
+      readabilityContent: fourPagesPartial,
+      readabilityUpdatedAt: Date.now(),
+    })
+
+    await entrySyncServices.fetchEntryReadabilityContent(
+      "e1",
+      vi.fn().mockRejectedValue(new Error("offline")),
+    )
+    expect(getEntry("e1")?.readabilityContent).toBe(fourPagesPartial)
+    expect(EntryService.patch).not.toHaveBeenCalled()
+
+    await entrySyncServices.fetchEntryReadabilityContent(
+      "e1",
+      vi.fn().mockResolvedValue(`<p>Page 1</p>${pages}`),
+    )
+    expect(getEntry("e1")?.readabilityContent).toBe(fourPagesPartial)
+    expect(EntryService.patch).not.toHaveBeenCalled()
+  })
+
   it("projects content pulled from the hub without recording a second local write", async () => {
     await entrySyncServices.fetchEntryReadabilityContent("e1", async () => ({
       synced: true,

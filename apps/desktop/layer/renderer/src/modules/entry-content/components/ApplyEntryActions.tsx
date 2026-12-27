@@ -32,7 +32,7 @@ export const ApplyEntryActions = ({
       (!isContentPending &&
         (entry.readability ||
           entry.readabilityContent?.trim() ||
-          shouldAutoEnableReadability(entry.content)))
+          shouldAutoEnableReadability(entry.content, entry.url)))
     ) {
       hasAutoEnabled.current = true
       void enableEntryReadability({ id: entryId, url: entry.url, silent: true })
