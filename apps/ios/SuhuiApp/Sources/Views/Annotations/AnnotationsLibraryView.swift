@@ -73,7 +73,7 @@ struct AnnotationsLibraryView: View {
         .scrollContentBackground(.hidden)
         .background(p.canvas)
         .navigationTitle("笔记与高亮")
-        .task(id: [kind?.rawValue ?? "", String(state.dataRevision), String(state.canUseServer)]) {
+        .task(id: [kind?.rawValue ?? "", String(state.dataRevision), String(state.canUseServer), String(state.isNotificationsViewHidden)]) {
             await load(reset: true)
         }
         .refreshable { await load(reset: true) }
@@ -95,11 +95,23 @@ struct AnnotationsLibraryView: View {
         do {
             if !local {
                 do {
-                    let page = try await state.requireClient().listAnnotationLibrary(kind: filter, limit: pageSize, cursor: cursor)
-                    guard request == current, !Task.isCancelled else { return }
-                    items += page.items
-                    cursor = page.nextCursor
-                    hasMore = cursor != nil
+                    var nextCursor = cursor
+                    var remainingSkips = state.isNotificationsViewHidden ? 3 : 0
+                    var collected: [AnnotationLibraryItem] = []
+                    while true {
+                        let page = try await state.requireClient().listAnnotationLibrary(kind: filter, limit: pageSize, cursor: nextCursor)
+                        guard request == current, !Task.isCancelled else { return }
+                        let visible = state.isNotificationsViewHidden
+                            ? page.items.filter { !state.isFeedHidden($0.feedId) }
+                            : page.items
+                        collected += visible
+                        nextCursor = page.nextCursor
+                        if !collected.isEmpty || nextCursor == nil || remainingSkips <= 0 { break }
+                        remainingSkips -= 1
+                    }
+                    items += collected
+                    cursor = nextCursor
+                    hasMore = nextCursor != nil
                     return
                 } catch SuhuiAPIError.networkError {
                     guard request == current, !Task.isCancelled else { return }
@@ -107,7 +119,10 @@ struct AnnotationsLibraryView: View {
                     items = []
                 }
             }
-            let page = try await state.sqliteStore?.loadAnnotationLibrary(kind: filter, limit: pageSize, offset: items.count) ?? []
+            let page = try await state.sqliteStore?.loadAnnotationLibrary(
+                kind: filter, limit: pageSize, offset: items.count,
+                excludedViews: state.excludedTimelineViews
+            ) ?? []
             guard request == current, !Task.isCancelled else { return }
             items += page
             hasMore = page.count == pageSize

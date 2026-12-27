@@ -77,7 +77,7 @@ struct SubscriptionsView: View {
     @State private var feedError: String?
 
     private var feedSubscriptions: [SubscriptionItem] {
-        state.subscriptions.filter { $0.feedId != nil }
+        state.visibleSubscriptions.filter { $0.feedId != nil }
     }
 
     private var availableViews: [Int?] {
@@ -98,7 +98,7 @@ struct SubscriptionsView: View {
     }
 
     private var countTaskKey: String {
-        "\(state.dataRevision)|\(selectedView.map(String.init) ?? "all")"
+        "\(state.dataRevision)|\(selectedView.map(String.init) ?? "all")|\(state.isNotificationsViewHidden)"
     }
 
     var body: some View {
@@ -196,11 +196,17 @@ struct SubscriptionsView: View {
                 self.selectedView = nil
             }
         }
+        .onChange(of: state.isNotificationsViewHidden) { _, hidden in
+            if hidden, selectedView == ReaderPreferences.notificationsViewID {
+                selectedView = nil
+            }
+        }
         .task(id: countTaskKey) {
             do {
                 let targetView = selectedView
-                let value = try await state.sqliteStore?.timelineCounts(view: targetView)
-                let starred = try await state.sqliteStore?.starredCount(view: targetView)
+                let excluded = state.excludedTimelineViews
+                let value = try await state.sqliteStore?.timelineCounts(view: targetView, excludedViews: excluded)
+                let starred = try await state.sqliteStore?.starredCount(view: targetView, excludedViews: excluded)
                 try Task.checkCancellation()
                 counts = value
                 starredCount = starred
@@ -299,12 +305,14 @@ struct SubscriptionsView: View {
 
     private var overview: some View {
         let p = state.preferences.palette
-        let displayedStarred = selectedView == nil ? state.collections.count : starredCount
+        let displayedStarred = (selectedView == nil && !state.isNotificationsViewHidden)
+            ? state.collections.count
+            : starredCount
         return LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
             tile(.all(selectedView), "tray.full.fill", counts?.all, p.accent)
             tile(.unread(selectedView), "circle.fill", counts?.unread, p.accent)
             tile(.starred(selectedView), "star.fill", displayedStarred, p.ornament)
-            tile(.queue, "clock.fill", state.readingQueue.count { $0.status == .pending }, p.ornament)
+            tile(.queue, "clock.fill", state.visibleReadingQueue.count { $0.status == .pending }, p.ornament)
         }
         .buttonStyle(.plain)
         .listRowInsets(EdgeInsets())

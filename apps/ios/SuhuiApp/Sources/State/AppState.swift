@@ -96,9 +96,42 @@ final class AppState {
     private(set) var unreadById: [String: Int] = [:]
     private(set) var collections: Set<String> = []
     private(set) var readingQueue: [ReadingQueueItem] = []
+    private(set) var readingQueueFeedIDs: [String: String] = [:]
     private(set) var pendingQueueIDs: Set<String> = []
     private(set) var capabilities: ServerCapabilities?
     private(set) var latestTranslationProgress: TranslationProgressEvent?
+
+    var isNotificationsViewHidden: Bool { preferences.hideNotificationsView }
+
+    var excludedTimelineViews: Set<Int> {
+        preferences.hideNotificationsView ? [ReaderPreferences.notificationsViewID] : []
+    }
+
+    var hiddenFeedIDs: Set<String> {
+        let excluded = excludedTimelineViews
+        guard !excluded.isEmpty else { return [] }
+        return Set(subscriptions.lazy.filter { excluded.contains($0.view) }.compactMap(\.feedId))
+    }
+
+    func isFeedHidden(_ feedId: String?) -> Bool {
+        guard let feedId else { return false }
+        return hiddenFeedIDs.contains(feedId)
+    }
+
+    var visibleSubscriptions: [SubscriptionItem] {
+        let excluded = excludedTimelineViews
+        guard !excluded.isEmpty else { return subscriptions }
+        return subscriptions.filter { !excluded.contains($0.view) }
+    }
+
+    var visibleReadingQueue: [ReadingQueueItem] {
+        let hiddenFeeds = hiddenFeedIDs
+        guard !hiddenFeeds.isEmpty else { return readingQueue }
+        return readingQueue.filter { item in
+            guard let fid = readingQueueFeedIDs[item.entryId] else { return true }
+            return !hiddenFeeds.contains(fid)
+        }
+    }
 
     // MARK: - X Account & Lists State
     private(set) var xAccountStatus: XAccountStatus?
@@ -530,6 +563,7 @@ final class AppState {
         unreadById = [:]
         collections = []
         readingQueue = []
+        readingQueueFeedIDs = [:]
         pendingQueueIDs = []
         lastSyncAt = nil
         cachedEntriesCount = 0
@@ -751,10 +785,12 @@ final class AppState {
         while true {
             let version = localMutationVersion
             let snapshot = try await sqliteStore.loadSnapshot()
+            let queueFeeds = try await sqliteStore.loadReadingQueueFeedIDs()
             try Task.checkCancellation()
             guard session == sessionID else { return }
             guard version == localMutationVersion else { continue }
             subscriptions = snapshot.subscriptions
+            readingQueueFeedIDs = queueFeeds
             let feedsMap = Dictionary(uniqueKeysWithValues: snapshot.feeds.map { ($0.id, $0) })
             feedsById = feedsMap
             var subTitleByFeed: [String: String] = [:]

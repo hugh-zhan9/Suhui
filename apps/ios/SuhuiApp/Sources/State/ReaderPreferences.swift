@@ -43,6 +43,7 @@ enum AutoReadabilityMode: String, CaseIterable, Sendable {
 
 @MainActor @Observable
 final class ReaderPreferences {
+    static let notificationsViewID = 5
     enum FontFamily: String, CaseIterable, Identifiable {
         case system, serif, rounded
         var id: Self { self }
@@ -94,6 +95,7 @@ final class ReaderPreferences {
     var offlineUnreadLimit: Int { didSet { save(offlineUnreadLimit, "offlineUnreadLimit") } }
     var offlinePrefetchImages: Bool { didSet { save(offlinePrefetchImages, "offlinePrefetchImages") } }
     var vocabEnabled: Bool { didSet { save(vocabEnabled, "vocabEnabled") } }
+    var hideNotificationsView: Bool { didSet { save(hideNotificationsView, "hideNotificationsView") } }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -115,6 +117,7 @@ final class ReaderPreferences {
         offlineUnreadLimit = defaults.object(forKey: "reader.offlineUnreadLimit") as? Int ?? 100
         offlinePrefetchImages = defaults.object(forKey: "reader.offlinePrefetchImages") as? Bool ?? true
         vocabEnabled = defaults.object(forKey: "reader.vocabEnabled") as? Bool ?? false
+        hideNotificationsView = defaults.object(forKey: "reader.hideNotificationsView") as? Bool ?? false
     }
 
     func remember(_ term: String) {

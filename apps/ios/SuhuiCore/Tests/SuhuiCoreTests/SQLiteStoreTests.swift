@@ -532,6 +532,91 @@ final class SQLiteStoreTests: XCTestCase {
         XCTAssertEqual(cleared, 0)
         XCTAssertEqual(try Data(contentsOf: unrelated), Data([9]))
     }
+
+    func testExcludedViewsFiltersNotificationsFromTimelineStarredSearchAnnotationsAndQueue() async throws {
+        let temp = try TempDirectory()
+        let store = try SQLiteStore(url: temp.url.appending(path: "hidden-view.sqlite"))
+
+        let delta = RemoteSyncDelta(
+            serverTime: 100,
+            subscriptions: [
+                .init(id: "sub-article", feedId: "feed-article", userId: "u", view: 0, type: "feed"),
+                .init(id: "sub-notif", feedId: "feed-notif", userId: "u", view: 5, type: "feed"),
+            ],
+            feeds: [
+                .init(id: "feed-article", title: "Articles", url: "https://articles.invalid"),
+                .init(id: "feed-notif", title: "Notifications", url: "https://notif.invalid"),
+            ],
+            unread: [
+                .init(id: "feed-article", count: 1),
+                .init(id: "feed-notif", count: 1),
+            ],
+            collections: [
+                .init(entryId: "e-article", feedId: "feed-article", view: 0),
+                .init(entryId: "e-notif", feedId: "feed-notif", view: 5),
+            ],
+            readingQueue: [
+                .init(entryId: "e-article", status: .pending, addedAt: 10, updatedAt: 10),
+                .init(entryId: "e-notif", status: .pending, addedAt: 20, updatedAt: 20),
+            ],
+            entries: [
+                .init(id: "e-article", feedId: "feed-article", title: "Shared Keyword Article", publishedAt: 10, insertedAt: 11, read: false),
+                .init(id: "e-notif", feedId: "feed-notif", title: "Shared Keyword Secret Alert", publishedAt: 20, insertedAt: 21, read: false),
+            ],
+            hasMoreEntries: false,
+            nextEntryCursor: nil,
+            annotations: .init(
+                notes: [
+                    .init(id: "n-article", entryId: "e-article", content: "Public note", createdAt: 10, updatedAt: 10),
+                    .init(id: "n-notif", entryId: "e-notif", content: "Secret note", createdAt: 20, updatedAt: 20),
+                ],
+                highlights: []
+            )
+        )
+        try await store.applySyncDelta(delta)
+
+        // Unfiltered baseline
+        let baselineCounts = try await store.timelineCounts()
+        let baselineStarredCount = try await store.starredCount()
+        let baselineEntries = try await store.loadEntries()
+        let baselineSearch = try await store.searchOffline(query: "Shared Keyword")
+        let baselineNotes = try await store.loadAnnotationLibrary()
+        let queueFeeds = try await store.loadReadingQueueFeedIDs()
+
+        XCTAssertEqual(baselineCounts.all, 2)
+        XCTAssertEqual(baselineCounts.unread, 2)
+        XCTAssertEqual(baselineStarredCount, 2)
+        XCTAssertEqual(baselineEntries.map(\.id), ["e-notif", "e-article"])
+        XCTAssertEqual(baselineSearch.map(\.id), ["e-notif", "e-article"])
+        XCTAssertEqual(baselineNotes.map(\.id), ["n-notif", "n-article"])
+        XCTAssertEqual(queueFeeds, ["e-article": "feed-article", "e-notif": "feed-notif"])
+
+        // Filtered with view 5 (Notifications) excluded
+        let hidden: Set<Int> = [5]
+        let filteredAllCounts = try await store.timelineCounts(view: nil, excludedViews: hidden)
+        let filteredNotifCounts = try await store.timelineCounts(view: 5, excludedViews: hidden)
+        let filteredStarredCount = try await store.starredCount(view: nil, excludedViews: hidden)
+        let filteredNotifStarredCount = try await store.starredCount(view: 5, excludedViews: hidden)
+        let filteredEntries = try await store.loadEntries(excludedViews: hidden)
+        let filteredNotifEntries = try await store.loadEntries(view: 5, excludedViews: hidden)
+        let filteredFeedEntries = try await store.loadEntries(feedId: "feed-notif", excludedViews: hidden)
+        let filteredStarredEntries = try await store.loadEntries(starredOnly: true, excludedViews: hidden)
+        let filteredSearch = try await store.searchOffline(query: "Shared Keyword", excludedViews: hidden)
+        let filteredNotes = try await store.loadAnnotationLibrary(excludedViews: hidden)
+
+        XCTAssertEqual(filteredAllCounts.all, 1)
+        XCTAssertEqual(filteredAllCounts.unread, 1)
+        XCTAssertEqual(filteredNotifCounts.all, 0)
+        XCTAssertEqual(filteredNotifCounts.unread, 0)
+        XCTAssertEqual(filteredStarredCount, 1)
+        XCTAssertEqual(filteredNotifStarredCount, 0)
+        XCTAssertEqual(filteredEntries.map(\.id), ["e-article"])
+        XCTAssertTrue(filteredNotifEntries.isEmpty)
+        XCTAssertTrue(filteredFeedEntries.isEmpty)
+        XCTAssertEqual(filteredStarredEntries.map(\.id), ["e-article"])
+        XCTAssertEqual(filteredSearch.map(\.id), ["e-article"])
+        XCTAssertEqual(filteredNotes.map(\.id), ["n-article"])
+    }
 }
 
 final class TempDirectory {

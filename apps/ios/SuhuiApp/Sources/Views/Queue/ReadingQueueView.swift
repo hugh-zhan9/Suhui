@@ -13,18 +13,19 @@ struct ReadingQueueView: View {
             default: false
             }
         }
-        if state.canUseServer, !pendingQueue, let remoteStats { return remoteStats }
+        if state.canUseServer, !pendingQueue, !state.isNotificationsViewHidden, let remoteStats { return remoteStats }
+        let visibleQueue = state.visibleReadingQueue
         let now = Int64(Date().timeIntervalSince1970 * 1_000)
-        let completionTimes = state.readingQueue.compactMap(\.completedAt)
+        let completionTimes = visibleQueue.compactMap(\.completedAt)
         let day: Int64 = 86_400_000
-        return .init(pending: state.readingQueue.count { $0.status == .pending },
+        return .init(pending: visibleQueue.count { $0.status == .pending },
                      completedLast7Days: completionTimes.count { $0 >= now - 7 * day },
                      completedLast30Days: completionTimes.count { $0 >= now - 30 * day })
     }
 
     var body: some View {
         let p = state.preferences.palette
-        let items = state.readingQueue.filter { $0.status == status }
+        let items = state.visibleReadingQueue.filter { $0.status == status }
         let itemIDs = items.map(\.entryId)
         List {
             Section {

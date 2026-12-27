@@ -1,9 +1,14 @@
 import SuhuiCore
 import SwiftUI
+import UIKit
 
 struct SettingsView: View {
+    private static let secretUnlockTapThreshold = 5
+    private static let secretTapMaxInterval: TimeInterval = 1.8
+
     @Environment(AppState.self) private var state
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var showingAppearance = false
     @State private var confirmingDisconnect = false
     @State private var disconnecting = false
@@ -18,6 +23,9 @@ struct SettingsView: View {
     @State private var showingXLogin = false
     @State private var confirmingXDisconnect = false
     @State private var confirmingDictionaryRemove = false
+    @State private var secretTapCount = 0
+    @State private var lastSecretTapAt: Date = .distantPast
+    @State private var hiddenControlsUnlocked = false
 
     var body: some View {
         @Bindable var preferences = state.preferences
@@ -199,6 +207,7 @@ struct SettingsView: View {
                     }
                     .listRowBackground(p.card)
                 }
+                aboutSection(preferences: $preferences, palette: p)
                 Section {
                     Button("断开连接", role: .destructive) { confirmingDisconnect = true }
                 }
@@ -217,6 +226,14 @@ struct SettingsView: View {
                 catch { self.error = AppState.message(for: error) }
                 await state.refreshDictionaryPacks()
                 await state.refreshXStatus(silent: true)
+            }
+            .onDisappear {
+                resetSecretUnlockState()
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase != .active {
+                    resetSecretUnlockState()
+                }
             }
             .confirmationDialog("断开 X 账号", isPresented: $confirmingXDisconnect, titleVisibility: .visible) {
                 Button("断开连接", role: .destructive) {
@@ -266,6 +283,70 @@ struct SettingsView: View {
         if state.isSwitchingEndpoint { return "正在探测切换…" }
         if state.isConnected { return "已连接" }
         return state.isOnline ? "未连接" : "离线"
+    }
+
+    private var appVersionText: String {
+        let info = Bundle.main.infoDictionary
+        let version = (info?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+        let build = (info?["CFBundleVersion"] as? String) ?? "1"
+        return "\(version) (\(build))"
+    }
+
+    private func resetSecretUnlockState() {
+        hiddenControlsUnlocked = false
+        secretTapCount = 0
+        lastSecretTapAt = .distantPast
+    }
+
+    private func registerSecretVersionTap() {
+        guard !hiddenControlsUnlocked else { return }
+        let now = Date()
+        if now.timeIntervalSince(lastSecretTapAt) > Self.secretTapMaxInterval {
+            secretTapCount = 1
+        } else {
+            secretTapCount += 1
+        }
+        lastSecretTapAt = now
+        if secretTapCount >= Self.secretUnlockTapThreshold {
+            secretTapCount = 0
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            withAnimation(.snappy(duration: 0.22)) {
+                hiddenControlsUnlocked = true
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func aboutSection(preferences: Bindable<ReaderPreferences>, palette p: AppPalette) -> some View {
+        Section {
+            HStack(spacing: 10) {
+                Image("BrandIcon")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 24, height: 24)
+                    .clipShape(.rect(cornerRadius: 6))
+                    .accessibilityHidden(true)
+                Text("溯洄版本")
+                Spacer()
+                Text(appVersionText)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            .contentShape(.rect)
+            .onTapGesture {
+                registerSecretVersionTap()
+            }
+            if hiddenControlsUnlocked {
+                Toggle("隐藏「通知」视图及内容", isOn: preferences.hideNotificationsView)
+            }
+        } header: {
+            Text("关于")
+        } footer: {
+            if hiddenControlsUnlocked {
+                Text("开启后将在订阅视图栏、全部文章、未读计数、搜索、稍后读与笔记高亮中隐藏「通知」分类下的全部内容。关闭设置页后此开关会自动重新隐藏。")
+            }
+        }
+        .listRowBackground(p.card)
     }
 
     private var translationConfigSummary: String {

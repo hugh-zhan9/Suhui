@@ -22,7 +22,7 @@ struct SearchView: View {
     }
 
     private var sources: [String] {
-        Set(state.subscriptions.compactMap(\.feedId)).sorted {
+        Set(state.visibleSubscriptions.compactMap(\.feedId)).sorted {
             name($0).localizedStandardCompare(name($1)) == .orderedAscending
         }
     }
@@ -118,7 +118,7 @@ struct SearchView: View {
         .onChange(of: sources) { _, ids in
             if let id = feedID, !ids.contains(id) { feedID = nil }
         }
-        .task(id: [keyword, preferences.searchScope.rawValue, String(online), feedID ?? ""]) {
+        .task(id: [keyword, preferences.searchScope.rawValue, String(online), feedID ?? "", String(state.isNotificationsViewHidden)]) {
             await search(reset: true, online: online)
         }
     }
@@ -262,6 +262,7 @@ struct SearchView: View {
         let keyword = self.keyword
         let scope = state.preferences.searchScope
         let source = feedID
+        if let source, state.isFeedHidden(source) { loading = false; return }
         guard !keyword.isEmpty else { loading = false; return }
         let current = request
         loading = true
@@ -270,12 +271,24 @@ struct SearchView: View {
             if reset { try await Task.sleep(for: .milliseconds(250)) }
             if !local {
                 do {
-                    let page = try await state.requireClient().search(
-                        query: keyword, scope: scope, feedId: source, limit: 50, cursor: cursor
-                    )
-                    guard request == current, !Task.isCancelled else { return }
-                    results += page.items
-                    cursor = page.nextCursor
+                    var nextCursor = cursor
+                    var remainingSkips = state.isNotificationsViewHidden ? 3 : 0
+                    var collected: [SearchEntryResult] = []
+                    while true {
+                        let page = try await state.requireClient().search(
+                            query: keyword, scope: scope, feedId: source, limit: 50, cursor: nextCursor
+                        )
+                        guard request == current, !Task.isCancelled else { return }
+                        let visible = state.isNotificationsViewHidden
+                            ? page.items.filter { !state.isFeedHidden($0.feedId) }
+                            : page.items
+                        collected += visible
+                        nextCursor = page.nextCursor
+                        if !collected.isEmpty || nextCursor == nil || remainingSkips <= 0 { break }
+                        remainingSkips -= 1
+                    }
+                    results += collected
+                    cursor = nextCursor
                     return
                 } catch SuhuiAPIError.networkError {
                     guard request == current, !Task.isCancelled else { return }
@@ -284,7 +297,8 @@ struct SearchView: View {
                 }
             }
             let page = try await state.sqliteStore?.searchOffline(
-                query: keyword, scope: scope, feedId: source, limit: 50
+                query: keyword, scope: scope, feedId: source, limit: 50,
+                excludedViews: state.excludedTimelineViews
             ) ?? []
             guard request == current, !Task.isCancelled else { return }
             results = page

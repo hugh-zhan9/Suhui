@@ -57,12 +57,19 @@ struct EditSubscriptionSheet: View {
 }
 
 struct SubscriptionViewPicker: View {
+    @Environment(AppState.self) private var state
     @Binding var selection: Int
     private let labels = ["文章", "社交", "图片", "视频", "音频", "通知"]
 
+    private var visibleIndices: [Int] {
+        labels.indices.filter {
+            !state.isNotificationsViewHidden || $0 != ReaderPreferences.notificationsViewID || $0 == selection
+        }
+    }
+
     var body: some View {
         Picker("视图", selection: $selection) {
-            ForEach(labels.indices, id: \.self) { Text(labels[$0]).tag($0) }
+            ForEach(visibleIndices, id: \.self) { Text(labels[$0]).tag($0) }
             if !labels.indices.contains(selection) { Text("视图 \(selection)").tag(selection) }
         }
     }

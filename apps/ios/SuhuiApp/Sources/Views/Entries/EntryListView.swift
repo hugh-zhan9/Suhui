@@ -77,10 +77,16 @@ struct EntryListView: View {
         return Int64(day.start.timeIntervalSince1970 * 1_000)..<Int64(day.end.timeIntervalSince1970 * 1_000)
     }
 
+    private var isFilterHidden: Bool {
+        if let v = filter.view, state.excludedTimelineViews.contains(v) { return true }
+        if let fid = filter.feedID, state.isFeedHidden(fid) { return true }
+        return false
+    }
+
     private var categoryFeedIDs: [String]? {
         guard case let .category(category, view) = filter else { return nil }
         return Set(
-            state.subscriptions
+            state.visibleSubscriptions
                 .filter { SubscriptionCategory($0.category) == category && (view == nil || $0.view == view) }
                 .compactMap(\.feedId)
         ).sorted()
@@ -89,7 +95,7 @@ struct EntryListView: View {
     var body: some View {
         let p = state.preferences.palette
         List {
-            if entries.isEmpty && (initialized || state.isSyncing || state.subscriptions.isEmpty) {
+            if entries.isEmpty && (initialized || state.isSyncing || state.visibleSubscriptions.isEmpty) {
                 emptyState.listRowBackground(Color.clear)
             }
             ForEach(rowModels) { model in
@@ -183,8 +189,11 @@ struct EntryListView: View {
             }
         }
         .task(id: query) { await reset() }
-        .task(id: state.dataRevision) {
+        .task(id: "\(state.dataRevision)|\(state.isNotificationsViewHidden)") {
             if initialized {
+                if isFilterHidden {
+                    hasRemoteMore = false
+                }
                 do { try await reloadLocal() } catch { state.report(error) }
             }
         }
@@ -193,7 +202,7 @@ struct EntryListView: View {
 
     @ViewBuilder
     private var emptyState: some View {
-        if state.subscriptions.isEmpty {
+        if state.visibleSubscriptions.isEmpty {
             ContentUnavailableView {
                 Label("还没有订阅", systemImage: "dot.radiowaves.left.and.right")
             } actions: {
@@ -234,10 +243,12 @@ struct EntryListView: View {
     }
 
     private func localEntries(limit: Int, unread: Bool) async throws -> [EntrySummary] {
+        if isFilterHidden { return [] }
         guard let store = state.sqliteStore else { return [] }
         return try await store.loadEntries(
             feedId: filter.feedID, view: filter.view, onlyUnread: unread, starredOnly: filter.isStarred,
-            limit: limit, feedIDs: categoryFeedIDs, order: query.ordering, published: today
+            limit: limit, feedIDs: categoryFeedIDs, order: query.ordering, published: today,
+            excludedViews: state.excludedTimelineViews
         )
     }
 
@@ -270,7 +281,7 @@ struct EntryListView: View {
         limit = 50
         remoteCursor = nil
         remoteFeedIndex = 0
-        hasRemoteMore = filter != .todayUnread && categoryFeedIDs?.isEmpty != true
+        hasRemoteMore = !isFilterHidden && filter != .todayUnread && categoryFeedIDs?.isEmpty != true
         do {
             try await reloadLocal()
             initialized = true
@@ -280,34 +291,44 @@ struct EntryListView: View {
 
     private func loadMore() async {
         guard !loading else { return }
+        if isFilterHidden {
+            hasRemoteMore = false
+            return
+        }
         let currentQuery = query
         let session = state.sessionID
         loading = true
         defer { loading = false }
         do {
             if !hasLocalMore && state.isOnline && hasRemoteMore {
-                let feedIDs = categoryFeedIDs
-                let feedID = feedIDs.flatMap { $0.indices.contains(remoteFeedIndex) ? $0[remoteFeedIndex] : nil }
-                    ?? filter.feedID
-                if let feedIDs, !feedIDs.indices.contains(remoteFeedIndex) {
-                    hasRemoteMore = false
-                    return
-                }
-                let (rows, page) = try await state.requireClient().listEntries(
-                    feedId: feedID, view: feedID == nil ? filter.view : nil,
-                    isCollection: filter.isStarred ? true : nil,
-                    read: onlyUnread ? false : nil, limit: 50, cursor: remoteCursor
-                )
-                try Task.checkCancellation()
-                guard session == state.sessionID, currentQuery == query else { return }
-                try await state.sqliteStore?.saveEntrySummaries(rows)
-                guard currentQuery == query else { return }
-                if page.hasMore, let next = page.nextCursor, next != remoteCursor {
-                    remoteCursor = next
-                } else {
-                    remoteCursor = nil
-                    remoteFeedIndex += 1
-                    hasRemoteMore = feedIDs.map { remoteFeedIndex < $0.count } ?? false
+                var remainingSkips = state.isNotificationsViewHidden ? 4 : 0
+                while hasRemoteMore {
+                    let feedIDs = categoryFeedIDs
+                    let feedID = feedIDs.flatMap { $0.indices.contains(remoteFeedIndex) ? $0[remoteFeedIndex] : nil }
+                        ?? filter.feedID
+                    if let feedIDs, !feedIDs.indices.contains(remoteFeedIndex) {
+                        hasRemoteMore = false
+                        return
+                    }
+                    let (rows, page) = try await state.requireClient().listEntries(
+                        feedId: feedID, view: feedID == nil ? filter.view : nil,
+                        isCollection: filter.isStarred ? true : nil,
+                        read: onlyUnread ? false : nil, limit: 50, cursor: remoteCursor
+                    )
+                    try Task.checkCancellation()
+                    guard session == state.sessionID, currentQuery == query else { return }
+                    try await state.sqliteStore?.saveEntrySummaries(rows)
+                    guard currentQuery == query else { return }
+                    if page.hasMore, let next = page.nextCursor, next != remoteCursor {
+                        remoteCursor = next
+                    } else {
+                        remoteCursor = nil
+                        remoteFeedIndex += 1
+                        hasRemoteMore = feedIDs.map { remoteFeedIndex < $0.count } ?? false
+                    }
+                    let hasVisibleRow = !state.isNotificationsViewHidden || rows.contains { !state.isFeedHidden($0.feedId) }
+                    if hasVisibleRow || remainingSkips <= 0 { break }
+                    remainingSkips -= 1
                 }
             }
             limit = max(50, entries.count + 50)
