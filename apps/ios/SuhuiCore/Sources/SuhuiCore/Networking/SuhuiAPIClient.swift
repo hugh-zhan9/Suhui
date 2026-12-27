@@ -551,8 +551,20 @@ public struct SuhuiAPIClient: Sendable {
 
     // MARK: - X Client API
 
-    public func getXStatus() async throws -> XAccountStatus {
-        try await data("GET", "/api/x/status")
+    public func getXStatus(accountId: String? = nil) async throws -> XAccountStatus {
+        try await data("GET", "/api/x/status", query: [("accountId", accountId)])
+    }
+
+    public func listXAccounts() async throws -> XAccountsListResponse {
+        try await data("GET", "/api/x/accounts")
+    }
+
+    public func setPrimaryXAccount(accountId: String) async throws -> XAccountsListResponse {
+        try await data("POST", "/api/x/accounts/primary", body: ["accountId": accountId])
+    }
+
+    public func removeXAccount(accountId: String) async throws -> XAccountsListResponse {
+        try await data("DELETE", "/api/x/accounts/\(pathSegment(accountId))")
     }
 
     @discardableResult
@@ -566,25 +578,31 @@ public struct SuhuiAPIClient: Sendable {
     public func setXSession(
         authToken: String,
         ct0: String,
+        accountId: String? = nil,
+        userId: String? = nil,
         userHandle: String? = nil,
         userName: String? = nil,
-        userAvatar: String? = nil
+        userAvatar: String? = nil,
+        setPrimary: Bool? = nil
     ) async throws -> XAccountStatus {
         try await setXSession(XSessionInput(
             authToken: authToken,
             ct0: ct0,
+            accountId: accountId,
+            userId: userId,
             userHandle: userHandle,
             userName: userName,
-            userAvatar: userAvatar
+            userAvatar: userAvatar,
+            setPrimary: setPrimary
         ))
     }
 
-    public func deleteXSession() async throws {
-        let _: Acknowledgment = try await request("DELETE", "/api/x/session")
+    public func deleteXSession(accountId: String? = nil) async throws {
+        let _: Acknowledgment = try await request("DELETE", "/api/x/session", query: [("accountId", accountId)])
     }
 
-    public func listXLists() async throws -> [XListSummary] {
-        try await data("GET", "/api/x/lists", timeoutInterval: 30)
+    public func listXLists(accountId: String? = nil) async throws -> [XListSummary] {
+        try await data("GET", "/api/x/lists", query: [("accountId", accountId)], timeoutInterval: 30)
     }
 
     @discardableResult

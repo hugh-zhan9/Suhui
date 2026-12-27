@@ -135,9 +135,18 @@ final class AppState {
 
     // MARK: - X Account & Lists State
     private(set) var xAccountStatus: XAccountStatus?
-    private(set) var xLists: [XListSummary] = []
-    private(set) var isLoadingXStatus = false
-    private(set) var isLoadingXLists = false
+    private(set) var xAccounts: [XAccountItem] = []
+    private(set) var primaryXAccountId: String?
+    private(set) var xListsByAccount: [String: [XListSummary]] = [:]
+    private(set) var usesLegacyXSession = false
+    private var xStatusRequestID: UUID?
+    private(set) var loadingXListAccounts: Set<String> = []
+
+    var isLoadingXStatus: Bool { xStatusRequestID != nil }
+    var connectedXAccounts: [XAccountItem] { xAccounts.filter(\.connected) }
+    var xAccountsNeedingReauth: [XAccountItem] { xAccounts.filter { $0.state.needsReauth } }
+    var xLists: [XListSummary] { xListsByAccount[primaryXAccountId ?? "__primary__"] ?? [] }
+    var canAddXAccount: Bool { canUseServer && (!usesLegacyXSession || xAccounts.isEmpty) }
 
     // MARK: - Offline Dictionary & Vocabulary State
     private(set) var dictionaryPacks: [DictionaryPackStatus] = []
@@ -303,6 +312,7 @@ final class AppState {
             authenticationExpired = false
             latestTranslationProgress = nil
             errorBanner = nil
+            clearXAccountState()
             configure(enriched)
             self.capabilities = capabilities
             lastCapabilitiesAt = Date()
@@ -313,6 +323,7 @@ final class AppState {
         }
         _ = await syncNow(prefetchOffline: true)
         startSSE()
+        Task { await refreshXStatus(silent: true) }
     }
 
     private func prepareStorage() throws {
@@ -570,8 +581,7 @@ final class AppState {
         pendingOpsCount = 0
         imageCacheBytes = 0
         pendingOps = []
-        xAccountStatus = nil
-        xLists = []
+        clearXAccountState()
         activeVocabItems = []
         vocabDueCount = 0
         vocabRevision += 1
@@ -1332,26 +1342,78 @@ final class AppState {
         }
     }
 
-    func isSubscribedToXSource(_ sourceURL: String) -> Bool {
-        let normalizedTarget = sourceURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !normalizedTarget.isEmpty else { return false }
-        let subscribedFeedIDs = Set(subscriptions.compactMap(\.feedId))
-        return subscribedFeedIDs.contains { feedId in
-            feedsById[feedId]?.url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normalizedTarget
+    func isSubscribedToXSource(
+        _ sourceURL: String, isPrimaryAccount: Bool = false, unscopedFallbackURL: String? = nil
+    ) -> Bool {
+        guard let target = XSourceURL.parse(sourceURL) else { return false }
+        let legacy = isPrimaryAccount ? XSourceURL.parse(unscopedFallbackURL) : nil
+        return subscriptions.contains { subscription in
+            guard let id = subscription.feedId, let source = XSourceURL.parse(feedsById[id]?.url) else {
+                return false
+            }
+            return source == target || source == legacy
         }
+    }
+
+    private func clearXAccountState() {
+        xAccountStatus = nil
+        xAccounts = []
+        primaryXAccountId = nil
+        xListsByAccount = [:]
+        usesLegacyXSession = false
+        xStatusRequestID = nil
+        loadingXListAccounts = []
+    }
+
+    private func applyLegacyXStatus(_ status: XAccountStatus) {
+        xStatusRequestID = nil
+        usesLegacyXSession = true
+        xAccountStatus = status
+        if status.state == .disconnected {
+            xAccounts = []
+            primaryXAccountId = nil
+            xListsByAccount = [:]
+        } else {
+            // Old servers have no account ID. Keep the synthetic ID local to selection and caching.
+            let id = status.accountId ?? status.userId ?? "__primary__"
+            primaryXAccountId = id
+            xAccounts = [XAccountItem(accountId: id, isPrimary: true, status: status)]
+        }
+    }
+
+    private func applyXAccounts(_ response: XAccountsListResponse) {
+        // A status read started before a primary switch or removal must not undo it.
+        xStatusRequestID = nil
+        usesLegacyXSession = false
+        xAccounts = response.accounts
+        let primary = xAccounts.first { $0.accountId == response.primaryAccountId }
+            ?? xAccounts.first(where: \.isPrimary) ?? xAccounts.first
+        primaryXAccountId = primary?.accountId
+        xAccountStatus = primary?.asAccountStatus ?? XAccountStatus(connected: false, state: .disconnected)
+        let ids = Set(xAccounts.map(\.accountId))
+        xListsByAccount = xListsByAccount.filter { ids.contains($0.key) }
     }
 
     func refreshXStatus(silent: Bool = false) async {
         guard canUseServer, !isChangingConnection else { return }
         let session = sessionID
-        isLoadingXStatus = true
-        defer { if session == sessionID { isLoadingXStatus = false } }
+        let requestID = UUID()
+        xStatusRequestID = requestID
+        defer { if xStatusRequestID == requestID { xStatusRequestID = nil } }
         do {
-            let status = try await requireClient().getXStatus()
-            guard session == sessionID else { return }
-            xAccountStatus = status
+            let client = try requireClient()
+            do {
+                let response = try await client.listXAccounts()
+                guard session == sessionID, xStatusRequestID == requestID else { return }
+                applyXAccounts(response)
+            } catch SuhuiAPIError.httpError(404, _, _) {
+                guard session == sessionID, xStatusRequestID == requestID else { return }
+                let status = try await client.getXStatus()
+                guard session == sessionID, xStatusRequestID == requestID else { return }
+                applyLegacyXStatus(status)
+            }
         } catch {
-            guard session == sessionID else { return }
+            guard session == sessionID, xStatusRequestID == requestID else { return }
             if !silent { report(error) }
         }
     }
@@ -1360,42 +1422,66 @@ final class AppState {
     func connectXSession(
         authToken: String,
         ct0: String,
+        accountId: String? = nil,
+        userId: String? = nil,
         userHandle: String? = nil,
         userName: String? = nil,
-        userAvatar: String? = nil
+        userAvatar: String? = nil,
+        setPrimary: Bool? = nil
     ) async throws -> XAccountStatus {
         guard canUseServer else { throw AppError.offline }
         let session = sessionID
         let status = try await requireClient().setXSession(
             authToken: authToken.trimmingCharacters(in: .whitespacesAndNewlines),
             ct0: ct0.trimmingCharacters(in: .whitespacesAndNewlines),
+            accountId: usesLegacyXSession ? nil : accountId,
+            userId: userId,
             userHandle: userHandle,
             userName: userName,
-            userAvatar: userAvatar
+            userAvatar: userAvatar,
+            setPrimary: setPrimary
         )
         guard session == sessionID else { return status }
-        xAccountStatus = status
+        if let id = status.accountId ?? accountId { xListsByAccount[id] = nil }
+        await refreshXStatus(silent: true)
         return status
     }
 
-    func disconnectXSession() async throws {
+    func setPrimaryXAccount(accountId: String) async throws {
         guard canUseServer else { throw AppError.offline }
         let session = sessionID
-        try await requireClient().deleteXSession()
+        let response = try await requireClient().setPrimaryXAccount(accountId: accountId)
         guard session == sessionID else { return }
-        xAccountStatus = XAccountStatus(connected: false, state: .disconnected)
-        xLists = []
+        applyXAccounts(response)
+    }
+
+    func removeXAccount(accountId: String) async throws {
+        guard canUseServer else { throw AppError.offline }
+        let session = sessionID
+        let client = try requireClient()
+        if usesLegacyXSession {
+            try await client.deleteXSession()
+            guard session == sessionID else { return }
+            applyLegacyXStatus(XAccountStatus(connected: false, state: .disconnected))
+        } else {
+            let response = try await client.removeXAccount(accountId: accountId)
+            guard session == sessionID else { return }
+            applyXAccounts(response)
+        }
     }
 
     @discardableResult
-    func loadXLists() async throws -> [XListSummary] {
+    func loadXLists(accountId: String? = nil) async throws -> [XListSummary] {
         guard canUseServer else { throw AppError.offline }
         let session = sessionID
-        isLoadingXLists = true
-        defer { if session == sessionID { isLoadingXLists = false } }
-        let lists = try await requireClient().listXLists()
+        let id = accountId ?? primaryXAccountId
+        let key = id ?? "__primary__"
+        loadingXListAccounts.insert(key)
+        defer { if session == sessionID { loadingXListAccounts.remove(key) } }
+        let lists = try await requireClient().listXLists(accountId: usesLegacyXSession ? nil : accountId)
         guard session == sessionID else { return lists }
-        xLists = lists
+        if let id, !xAccounts.contains(where: { $0.accountId == id }) { return lists }
+        xListsByAccount[key] = lists
         return lists
     }
 

@@ -13,6 +13,7 @@ struct AddSubscriptionSheet: View {
     @State private var busy = false
     @State private var error: String?
     @State private var showingXLogin = false
+    @State private var selectedAccountId: String?
     @State private var quickSubscribingURL: String?
     @State private var quickSuccessMessage: String?
 
@@ -50,7 +51,11 @@ struct AddSubscriptionSheet: View {
                         if let parsedX = recognizedXSource {
                             Spacer()
                             Button("直接订阅到社交") {
-                                Task { await quickSubscribe(sourceURL: parsedX.url, title: defaultTitle(for: parsedX)) }
+                                let account = state.xAccounts.first { $0.accountId == parsedX.accountId }
+                                Task {
+                                    await quickSubscribe(sourceURL: parsedX.url,
+                                                         title: parsedX.subscriptionTitle(handle: account?.userHandle))
+                                }
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
@@ -106,12 +111,15 @@ struct AddSubscriptionSheet: View {
                 }
             }
             .sheet(isPresented: $showingXLogin) {
-                XLoginSheet { _ in
-                    Task { _ = try? await state.loadXLists() }
+                XLoginSheet { status in
+                    selectedAccountId = status.accountId ?? state.primaryXAccountId
                 }
             }
-            .task {
-                await state.refreshXStatus(silent: true)
+            .task { await state.refreshXStatus(silent: true) }
+            .onChange(of: state.connectedXAccounts, initial: true) { _, accounts in
+                if !accounts.contains(where: { $0.accountId == selectedAccountId }) {
+                    selectedAccountId = accounts.first(where: \.isPrimary)?.accountId ?? accounts.first?.accountId
+                }
             }
         }
         .interactiveDismissDisabled(busy)
@@ -119,97 +127,34 @@ struct AddSubscriptionSheet: View {
 
     @ViewBuilder
     private func xQuickSubscribeSection(palette p: AppPalette) -> some View {
-        let connected = state.xAccountStatus?.connected == true
-        Section {
-            if !connected {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("绑定 X 账号后，可一键订阅 Following、For You、书签与我的 X Lists（只读安全模式）。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Button("登录 X 账号", systemImage: "person.badge.key") {
-                        showingXLogin = true
+        let accounts = state.connectedXAccounts
+        Section("X（Twitter）快捷订阅") {
+            if accounts.count > 1, accounts.contains(where: { $0.accountId == selectedAccountId }) {
+                Picker("选择 X 账号", selection: $selectedAccountId) {
+                    ForEach(accounts) { account in
+                        Text(account.displayHandle).tag(Optional(account.accountId))
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(!state.canUseServer)
                 }
-                .padding(.vertical, 2)
+            } else if let account = accounts.first {
+                LabeledContent("已连接 X", value: account.displayHandle).font(.footnote)
             } else {
-                if let handle = state.xAccountStatus?.userHandle, !handle.isEmpty {
-                    LabeledContent("已连接 X", value: "@\(handle)")
-                        .font(.footnote)
+                Text("绑定 X 账号后，可一键订阅 Following、For You、书签与我的 X Lists。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Button(state.xAccounts.isEmpty ? "登录 X 账号" : "添加其他 X 账号", systemImage: "person.badge.plus") {
+                showingXLogin = true
+            }
+            .disabled(!state.canAddXAccount)
+            if let account = accounts.first(where: { $0.accountId == selectedAccountId }) {
+                XTimelineRows(account: account, subscribingURL: quickSubscribingURL) { url, title in
+                    Task { await quickSubscribe(sourceURL: url, title: title) }
                 }
-                xSourceRow("Following（正在关注）", subtitle: "关注时间线", sourceURL: XSourceURL.timelineFollowing, defaultTitle: "X · Following")
-                xSourceRow("For You（为你推荐）", subtitle: "仅手动刷新，不后台轮询", sourceURL: XSourceURL.timelineForYou, defaultTitle: "X · For You")
-                xSourceRow("Bookmarks（书签）", subtitle: "永久本地归档", sourceURL: XSourceURL.bookmarks, defaultTitle: "X · Bookmarks")
-                Button {
-                    error = nil
-                    Task {
-                        do { _ = try await state.loadXLists() }
-                        catch { self.error = AppState.message(for: error) }
-                    }
-                } label: {
-                    HStack {
-                        Label(state.xLists.isEmpty ? "加载我的 X Lists" : "刷新 X Lists", systemImage: "list.bullet.rectangle")
-                        Spacer()
-                        if state.isLoadingXLists { ProgressView().controlSize(.small) }
-                    }
-                }
-                .disabled(state.isLoadingXLists || !state.canUseServer)
-
-                ForEach(state.xLists) { list in
-                    xSourceRow(
-                        list.name,
-                        subtitle: list.memberCount > 0 ? "\(list.memberCount) 成员" : list.sourceUrl,
-                        sourceURL: list.sourceUrl,
-                        defaultTitle: "X List · \(list.name)"
-                    )
+                XListRows(account: account, subscribingURL: quickSubscribingURL, error: $error) { url, title in
+                    Task { await quickSubscribe(sourceURL: url, title: title) }
                 }
             }
-        } header: {
-            Text("X（Twitter）快捷订阅")
         }
         .listRowBackground(p.card)
-    }
-
-    @ViewBuilder
-    private func xSourceRow(_ label: String, subtitle: String, sourceURL: String, defaultTitle: String) -> some View {
-        let subscribed = state.isSubscribedToXSource(sourceURL)
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(label).font(.subheadline)
-                Text(subtitle).font(.caption).foregroundStyle(.secondary)
-            }
-            Spacer()
-            if subscribed {
-                Label("已订阅", systemImage: "checkmark.circle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.green)
-            } else {
-                Button {
-                    Task { await quickSubscribe(sourceURL: sourceURL, title: defaultTitle) }
-                } label: {
-                    if quickSubscribingURL == sourceURL {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Text("订阅")
-                    }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(quickSubscribingURL != nil || !state.canUseServer)
-            }
-        }
-    }
-
-    private func defaultTitle(for parsed: ParsedXSource) -> String {
-        switch parsed {
-        case .following: "X · Following"
-        case .forYou: "X · For You"
-        case .bookmarks: "X · Bookmarks"
-        case let .list(listId): "X List \(listId)"
-        case let .user(handle): "@\(handle)"
-        }
     }
 
     private func quickSubscribe(sourceURL: String, title: String?) async {

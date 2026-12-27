@@ -21,7 +21,6 @@ struct SettingsView: View {
     @State private var selectingEndpoint: URL?
     @State private var endpointError: String?
     @State private var showingXLogin = false
-    @State private var confirmingXDisconnect = false
     @State private var confirmingDictionaryRemove = false
     @State private var secretTapCount = 0
     @State private var lastSecretTapAt: Date = .distantPast
@@ -235,16 +234,6 @@ struct SettingsView: View {
                     resetSecretUnlockState()
                 }
             }
-            .confirmationDialog("断开 X 账号", isPresented: $confirmingXDisconnect, titleVisibility: .visible) {
-                Button("断开连接", role: .destructive) {
-                    Task {
-                        do { try await state.disconnectXSession() }
-                        catch { self.error = AppState.message(for: error) }
-                    }
-                }
-            } message: {
-                Text("断开后将停止同步新的 X 推文，已归档的本地推文会保留。")
-            }
             .confirmationDialog("移除离线词库", isPresented: $confirmingDictionaryRemove, titleVisibility: .visible) {
                 Button("移除英语离线词库", role: .destructive) {
                     Task {
@@ -404,10 +393,14 @@ struct SettingsView: View {
         Section {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(status?.userHandle.map { "@\($0)" } ?? (status?.connected == true ? "已登录 X 账号" : "未登录 X 账号"))
-                        .font(.body)
-                    if let name = status?.userName?.subscriptionField {
-                        Text(name).font(.caption).foregroundStyle(.secondary)
+                    if let primary = state.xAccounts.first(where: { $0.accountId == state.primaryXAccountId }) {
+                        Text(primary.displayHandle)
+                        if state.xAccounts.count > 1 {
+                            Text("主账号 · 共 \(state.xAccounts.count) 个账号")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text("未登录 X 账号")
                     }
                 }
                 Spacer()
@@ -422,24 +415,18 @@ struct SettingsView: View {
                         .background(connState.badgeColor.opacity(0.14), in: .capsule)
                 }
             }
-            if connState.needsReauth {
-                Text("X 登录态已失效或需验证，请重新登录。")
+            ForEach(state.xAccountsNeedingReauth) { account in
+                Text("\(account.displayHandle) \(account.state.displayLabel)，请重新登录。")
                     .font(.caption)
                     .foregroundStyle(.red)
             }
-            NavigationLink("管理 X 订阅源与 Lists") {
+            NavigationLink("管理 X 账号、订阅源与 Lists") {
                 XSourcesManagementView()
             }
-            Button(status?.connected == true ? "重新登录 X / 粘贴 Cookie" : "登录 X 账号", systemImage: "person.badge.key") {
+            Button("添加 X 账号", systemImage: "person.badge.plus") {
                 showingXLogin = true
             }
-            .disabled(!state.canUseServer)
-            if status?.connected == true {
-                Button("断开 X 账号", role: .destructive) {
-                    confirmingXDisconnect = true
-                }
-                .disabled(!state.canUseServer)
-            }
+            .disabled(!state.canAddXAccount)
         } header: {
             Text("X（Twitter）只读客户端")
         } footer: {

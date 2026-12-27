@@ -30,7 +30,7 @@ struct EntryReaderView: View {
     @State private var xRepliesLoading = false
     @State private var xRepliesCacheTask: Task<Void, Never>?
     @State private var xRepliesError: String?
-    @State private var showingXLogin = false
+    @State private var xLoginAccount: XAccountItem?
     @State private var copiedToast: String?
     @State private var copiedToastTask: Task<Void, Never>?
     @State private var language: TranslationLanguage?
@@ -136,6 +136,12 @@ struct EntryReaderView: View {
             return nil
         }
         return first
+    }
+
+    private var entryXAccount: XAccountItem? {
+        let feed = detail?.feedId.flatMap { state.feedsById[$0] }
+        let accountId = XSourceURL.parse(feed?.url)?.accountId ?? state.primaryXAccountId
+        return state.xAccounts.first { $0.accountId == accountId }
     }
 
     private var isXEntry: Bool {
@@ -435,7 +441,9 @@ struct EntryReaderView: View {
                 )
             }
         }
-        .sheet(isPresented: $showingXLogin) { XLoginSheet() }
+        .sheet(item: $xLoginAccount) { account in
+            XLoginSheet(targetAccountId: account.accountId, targetAccountHandle: account.userHandle)
+        }
         .sheet(item: $vocabLookupContext) { ctx in
             VocabLookupSheet(context: ctx)
         }
@@ -592,9 +600,9 @@ struct EntryReaderView: View {
                             scrollToXRepliesRequest = UUID()
                         }
                     }
-                    if state.xAccountStatus?.state.needsReauth == true {
-                        Button("重新登录 X 账号", systemImage: "person.badge.key") {
-                            showingXLogin = true
+                    if let account = entryXAccount, account.state.needsReauth {
+                        Button("重新登录 \(account.displayHandle)", systemImage: "person.badge.key") {
+                            xLoginAccount = account
                         }
                     }
                     Divider()

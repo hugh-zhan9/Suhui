@@ -9,10 +9,10 @@ public enum XSourceKind: String, Codable, Sendable, Equatable, CaseIterable {
 }
 
 public enum ParsedXSource: Sendable, Equatable {
-    case following
-    case forYou
-    case bookmarks
-    case list(listId: String)
+    case following(accountId: String? = nil)
+    case forYou(accountId: String? = nil)
+    case bookmarks(accountId: String? = nil)
+    case list(listId: String, accountId: String? = nil)
     case user(handle: String)
 
     public var kind: XSourceKind {
@@ -25,28 +25,41 @@ public enum ParsedXSource: Sendable, Equatable {
         }
     }
 
+    public var accountId: String? {
+        switch self {
+        case let .following(id), let .forYou(id), let .bookmarks(id), let .list(_, id): id
+        case .user: nil
+        }
+    }
+
     public var url: String {
+        unscopedURL + (accountId.map { "?account=\($0)" } ?? "")
+    }
+
+    public var unscopedURL: String {
         switch self {
         case .following: XSourceURL.timelineFollowing
         case .forYou: XSourceURL.timelineForYou
         case .bookmarks: XSourceURL.bookmarks
-        case let .list(listId): "x://list/\(listId)"
+        case let .list(listId, _): "x://list/\(listId)"
         case let .user(handle): "x://user/\(handle)"
         }
     }
 
     public var isManualOnly: Bool {
-        self == .forYou
+        kind == .forYou
     }
 }
 
 public enum XSourceURLError: Error, Sendable, Equatable, LocalizedError {
     case invalidHandle(String)
     case invalidListId(String)
+    case invalidAccountId(String)
 
     public var errorDescription: String? {
         switch self {
         case let .invalidHandle(raw): "Invalid X handle: \(raw)"
+        case let .invalidAccountId(raw): "Invalid X account ID: \(raw)"
         case let .invalidListId(raw): "Invalid X list ID: \(raw)"
         }
     }
@@ -113,19 +126,46 @@ public enum XSourceURL {
         return cleaned
     }
 
+    public static func normalizeAccountId(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              (1...64).contains(trimmed.utf8.count),
+              trimmed.utf8.allSatisfy({ byte in
+                  switch byte {
+                  case 65...90, 97...122, 48...57, 95, 46, 45: true // A-Z, a-z, 0-9, _, ., -
+                  default: false
+                  }
+              }) else { return nil }
+        return trimmed.lowercased()
+    }
+
+    private static func validatedAccountId(_ raw: String?) throws -> String? {
+        guard let raw else { return nil }
+        guard let id = normalizeAccountId(raw) else { throw XSourceURLError.invalidAccountId(raw) }
+        return id
+    }
+
     public static func buildTimelineURL(forYou: Bool) -> String {
         forYou ? timelineForYou : timelineFollowing
+    }
+
+    public static func buildTimelineURL(forYou: Bool, accountId: String?) throws -> String {
+        let id = try validatedAccountId(accountId)
+        return (forYou ? ParsedXSource.forYou(accountId: id) : .following(accountId: id)).url
     }
 
     public static func buildBookmarksURL() -> String {
         bookmarks
     }
 
-    public static func buildListURL(_ listId: String) throws -> String {
+    public static func buildBookmarksURL(accountId: String?) throws -> String {
+        try ParsedXSource.bookmarks(accountId: validatedAccountId(accountId)).url
+    }
+
+    public static func buildListURL(_ listId: String, accountId: String? = nil) throws -> String {
         guard let normalized = normalizeListId(listId) else {
             throw XSourceURLError.invalidListId(listId)
         }
-        return "x://list/\(normalized)"
+        return try ParsedXSource.list(listId: normalized, accountId: validatedAccountId(accountId)).url
     }
 
     public static func buildUserURL(_ handle: String) throws -> String {
@@ -141,23 +181,36 @@ public enum XSourceURL {
               raw.prefix(scheme.count).lowercased() == scheme else {
             return nil
         }
-        var rest = String(raw.dropFirst(scheme.count))
-        while rest.hasSuffix("/") { rest.removeLast() }
-        let segments = rest.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        let rest = raw.dropFirst(scheme.count)
+        let parts = rest.split(separator: "?", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count <= 2 else { return nil }
+        var path = parts[0]
+        while path.hasSuffix("/") { path.removeLast() }
+        let segments = path.split(separator: "/").map(String.init)
         guard let head = segments.first?.lowercased() else { return nil }
+
+        var accountId: String?
+        if parts.count == 2 {
+            let parameters = parts[1].split(separator: "&", omittingEmptySubsequences: false)
+            guard head != "user", parameters.count == 1, parameters[0].hasPrefix("account="),
+                  let id = normalizeAccountId(String(parameters[0].dropFirst("account=".count))) else {
+                return nil
+            }
+            accountId = id
+        }
 
         switch (head, segments.count) {
         case ("timeline", 2):
             switch segments[1].lowercased() {
-            case "following": return .following
-            case "for-you": return .forYou
+            case "following": return .following(accountId: accountId)
+            case "for-you": return .forYou(accountId: accountId)
             default: return nil
             }
         case ("bookmarks", 1):
-            return .bookmarks
+            return .bookmarks(accountId: accountId)
         case ("list", 2):
             guard let listId = normalizeListId(segments[1]) else { return nil }
-            return .list(listId: listId)
+            return .list(listId: listId, accountId: accountId)
         case ("user", 2):
             guard let handle = normalizeHandle(segments[1]) else { return nil }
             return .user(handle: handle)
@@ -200,7 +253,7 @@ public enum XSourceURL {
                 return .list(listId: listId)
             }
             if sub == "bookmarks", segments.count == 2 {
-                return .bookmarks
+                return .bookmarks()
             }
             return nil
         }
@@ -230,6 +283,9 @@ public enum XAccountConnectionState: String, Codable, Sendable, Equatable {
 }
 
 public struct XAccountStatus: Codable, Sendable, Equatable {
+    public let accountId: String?
+    public let isPrimary: Bool
+    public let userId: String?
     public let connected: Bool
     public let state: XAccountConnectionState
     public let userHandle: String?
@@ -242,6 +298,9 @@ public struct XAccountStatus: Codable, Sendable, Equatable {
     public init(
         connected: Bool,
         state: XAccountConnectionState,
+        accountId: String? = nil,
+        isPrimary: Bool = false,
+        userId: String? = nil,
         userHandle: String? = nil,
         userName: String? = nil,
         userAvatar: String? = nil,
@@ -249,6 +308,9 @@ public struct XAccountStatus: Codable, Sendable, Equatable {
         lastError: String? = nil,
         retryAfter: Int64? = nil
     ) {
+        self.accountId = accountId
+        self.isPrimary = isPrimary
+        self.userId = userId
         self.connected = connected
         self.state = state
         self.userHandle = userHandle
@@ -260,6 +322,7 @@ public struct XAccountStatus: Codable, Sendable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
+        case accountId, isPrimary, userId
         case connected, state, userHandle, userName, userAvatar, updatedAt, lastError, retryAfter
     }
 
@@ -270,6 +333,9 @@ public struct XAccountStatus: Codable, Sendable, Equatable {
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         let fallback = try decoder.container(keyedBy: FallbackKeys.self)
+        accountId = try values.decodeIfPresent(String.self, forKey: .accountId)
+        isPrimary = try values.decodeIfPresent(Bool.self, forKey: .isPrimary) ?? false
+        userId = try values.decodeIfPresent(String.self, forKey: .userId)
         connected = try values.decode(Bool.self, forKey: .connected)
         if let decodedState = try values.decodeIfPresent(XAccountConnectionState.self, forKey: .state) {
             state = decodedState
@@ -287,6 +353,9 @@ public struct XAccountStatus: Codable, Sendable, Equatable {
 
     public func encode(to encoder: Encoder) throws {
         var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encodeIfPresent(accountId, forKey: .accountId)
+        try values.encode(isPrimary, forKey: .isPrimary)
+        try values.encodeIfPresent(userId, forKey: .userId)
         try values.encode(connected, forKey: .connected)
         try values.encode(state, forKey: .state)
         try values.encode(userHandle, forKey: .userHandle)
@@ -298,9 +367,69 @@ public struct XAccountStatus: Codable, Sendable, Equatable {
     }
 }
 
+public struct XAccountItem: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { accountId }
+    public let accountId: String
+    public let isPrimary: Bool
+    public let connected: Bool
+    public let state: XAccountConnectionState
+    public let userId: String?
+    public let userHandle: String?
+    public let userName: String?
+    public let userAvatar: String?
+    public let updatedAt: Int64?
+    public let lastError: String?
+    public let retryAfter: Int64?
+
+    public var displayHandle: String {
+        if let userHandle, !userHandle.isEmpty { return "@\(userHandle)" }
+        return userName ?? accountId
+    }
+
+    public var asAccountStatus: XAccountStatus {
+        XAccountStatus(
+            connected: connected, state: state, accountId: accountId, isPrimary: isPrimary,
+            userId: userId, userHandle: userHandle, userName: userName, userAvatar: userAvatar,
+            updatedAt: updatedAt, lastError: lastError, retryAfter: retryAfter
+        )
+    }
+
+    public init(accountId: String, isPrimary: Bool, status: XAccountStatus) {
+        self.accountId = accountId
+        self.isPrimary = isPrimary
+        connected = status.connected
+        state = status.state
+        userId = status.userId
+        userHandle = status.userHandle
+        userName = status.userName
+        userAvatar = status.userAvatar
+        updatedAt = status.updatedAt
+        lastError = status.lastError
+        retryAfter = status.retryAfter
+    }
+
+    public init(from decoder: Decoder) throws {
+        let status = try XAccountStatus(from: decoder)
+        guard let accountId = status.accountId else {
+            throw DecodingError.keyNotFound(CodingKeys.accountId, .init(
+                codingPath: decoder.codingPath, debugDescription: "Missing X accountId"
+            ))
+        }
+        self.init(accountId: accountId, isPrimary: status.isPrimary, status: status)
+    }
+}
+
+public struct XAccountsListResponse: Codable, Sendable, Equatable {
+    public let accounts: [XAccountItem]
+    public let primaryAccountId: String?
+}
+
 public struct XSessionInput: Codable, Sendable, Equatable {
     public let authToken: String
     public let ct0: String
+    public let accountId: String?
+    public let userId: String?
+    public let setPrimary: Bool?
     public let userHandle: String?
     public let userName: String?
     public let userAvatar: String?
@@ -308,12 +437,18 @@ public struct XSessionInput: Codable, Sendable, Equatable {
     public init(
         authToken: String,
         ct0: String,
+        accountId: String? = nil,
+        userId: String? = nil,
         userHandle: String? = nil,
         userName: String? = nil,
-        userAvatar: String? = nil
+        userAvatar: String? = nil,
+        setPrimary: Bool? = nil
     ) {
         self.authToken = authToken
         self.ct0 = ct0
+        self.accountId = accountId
+        self.userId = userId
+        self.setPrimary = setPrimary
         self.userHandle = userHandle
         self.userName = userName
         self.userAvatar = userAvatar

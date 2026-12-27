@@ -243,15 +243,19 @@ final class VocabStorageAndSyncTests: XCTestCase {
                 XCTAssertEqual(body["targetLanguage"] as? String, "zh-CN")
                 return (200, #"{"data":{"term":"ship it","lang":"en","contextMeaning":"立即发布","slangOrNuance":"硅谷常用语","grammarNotes":null,"examples":["Let's ship it."],"rawMarkdown":"**Meaning**: 立即发布"}}"#)
             case ("GET", "/api/x/status"):
+                XCTAssertTrue(query.isEmpty)
                 return (200, #"{"data":{"connected":true,"state":"connected","userHandle":"suhui","userName":"Suhui","userAvatar":null,"updatedAt":10,"lastError":null,"retryAfter":null}}"#)
             case ("PUT", "/api/x/session"):
                 let body = try requestBody(request)
                 XCTAssertEqual(body["authToken"] as? String, "tok")
                 XCTAssertEqual(body["ct0"] as? String, "csrf")
+                XCTAssertEqual(Set(body.keys), ["authToken", "ct0"])
                 return (200, #"{"data":{"connected":true,"state":"connected","userHandle":"suhui","updatedAt":20}}"#)
             case ("DELETE", "/api/x/session"):
+                XCTAssertTrue(query.isEmpty)
                 return (200, #"{"ok":true}"#)
             case ("GET", "/api/x/lists"):
+                XCTAssertTrue(query.isEmpty)
                 return (200, #"{"data":[{"id":"99","name":"Tech","description":null,"memberCount":10,"subscriberCount":5,"isPrivate":false,"ownerHandle":"suhui","ownerName":"Suhui","sourceUrl":"x://list/99"}]}"#)
             case ("POST", "/api/x/entries/e-1/replies"):
                 let body = try requestBody(request)
@@ -291,6 +295,82 @@ final class VocabStorageAndSyncTests: XCTestCase {
         let cachedReplies = try await api.getXEntryReplies(entryId: "e-1", orderBy: "likes")
         XCTAssertEqual(cachedReplies.map(\.id), ["r1"])
         try await api.deleteXSession()
+    }
+
+    func testMultiAccountXRequestsAndResponses() async throws {
+        let http = mockHTTP { request in
+            let url = try XCTUnwrap(request.url)
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let scopedQuery = [URLQueryItem(name: "accountId", value: "work_2.x")]
+            switch (request.httpMethod, url.path) {
+            case ("GET", "/api/x/accounts"):
+                XCTAssertTrue(query.isEmpty)
+                return (200, """
+                {"data":{"primaryAccountId":"home","accounts":[
+                    {"accountId":"home","isPrimary":true,"connected":true,"state":"connected"},
+                    {"accountId":"work_2.x","isPrimary":false,"connected":false,"status":"expired","userHandle":"work"}
+                ]}}
+                """)
+            case ("GET", "/api/x/status"):
+                XCTAssertEqual(query, scopedQuery)
+                return (200, #"{"data":{"accountId":"work_2.x","isPrimary":false,"connected":false,"state":"expired"}}"#)
+            case ("PUT", "/api/x/session"):
+                XCTAssertTrue(query.isEmpty)
+                let body = try requestBody(request)
+                XCTAssertEqual(body["authToken"] as? String, "token")
+                XCTAssertEqual(body["ct0"] as? String, "csrf")
+                XCTAssertEqual(body["accountId"] as? String, "work_2.x")
+                XCTAssertEqual(body["userId"] as? String, "123456789")
+                XCTAssertEqual(body["setPrimary"] as? Bool, false)
+                return (200, #"{"data":{"accountId":"work_2.x","userId":"123456789","isPrimary":false,"connected":true,"state":"connected"}}"#)
+            case ("POST", "/api/x/accounts/primary"):
+                XCTAssertTrue(query.isEmpty)
+                XCTAssertEqual(try requestBody(request) as? [String: String], ["accountId": "work_2.x"])
+                return (200, """
+                {"data":{"primaryAccountId":"work_2.x","accounts":[
+                    {"accountId":"home","isPrimary":false,"connected":true,"state":"connected"},
+                    {"accountId":"work_2.x","isPrimary":true,"connected":true,"state":"connected"}
+                ]}}
+                """)
+            case ("GET", "/api/x/lists"):
+                XCTAssertEqual(query, scopedQuery)
+                return (200, """
+                {"data":[{"id":"99","name":"Tech","memberCount":10,"subscriberCount":5,
+                          "isPrivate":false,"sourceUrl":"x://list/99?account=work_2.x"}]}
+                """)
+            case ("DELETE", "/api/x/accounts/home"):
+                XCTAssertTrue(query.isEmpty)
+                return (200, #"{"data":{"primaryAccountId":"work_2.x","accounts":[{"accountId":"work_2.x","isPrimary":true,"connected":true,"state":"connected"}]}}"#)
+            case ("DELETE", "/api/x/session"):
+                XCTAssertEqual(query, scopedQuery)
+                return (200, #"{"ok":true}"#)
+            default:
+                throw UnexpectedRequest(request)
+            }
+        }
+        let api = http.client(token: "bearer-token")
+        let initial = try await api.listXAccounts()
+        XCTAssertEqual(initial.primaryAccountId, "home")
+        XCTAssertEqual(initial.accounts.map(\.accountId), ["home", "work_2.x"])
+        XCTAssertEqual(initial.accounts.last?.state, .expired)
+        let status = try await api.getXStatus(accountId: "work_2.x")
+        XCTAssertEqual(status.accountId, "work_2.x")
+        XCTAssertEqual(status.state, .expired)
+        let updated = try await api.setXSession(
+            authToken: "token", ct0: "csrf", accountId: "work_2.x", userId: "123456789", setPrimary: false
+        )
+        XCTAssertTrue(updated.connected)
+        XCTAssertFalse(updated.isPrimary)
+        XCTAssertEqual(updated.accountId, "work_2.x")
+        XCTAssertEqual(updated.userId, "123456789")
+        let switched = try await api.setPrimaryXAccount(accountId: "work_2.x")
+        XCTAssertEqual(switched.primaryAccountId, "work_2.x")
+        XCTAssertEqual(switched.accounts.filter(\.isPrimary).map(\.id), ["work_2.x"])
+        let lists = try await api.listXLists(accountId: "work_2.x")
+        XCTAssertEqual(lists.map(\.sourceUrl), ["x://list/99?account=work_2.x"])
+        let remaining = try await api.removeXAccount(accountId: "home")
+        XCTAssertEqual(remaining.accounts.map(\.id), ["work_2.x"])
+        try await api.deleteXSession(accountId: "work_2.x")
     }
 
     func testOfflineVocabOutboxDrainWithServerIDRemappingAndDeltaApply() async throws {

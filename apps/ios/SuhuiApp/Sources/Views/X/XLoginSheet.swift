@@ -2,6 +2,15 @@ import SuhuiCore
 import SwiftUI
 import WebKit
 
+private func xUserID(fromTwid value: String) -> String? {
+    guard let decoded = value.removingPercentEncoding else { return nil }
+    let cookie = decoded.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+    guard cookie.hasPrefix("u=") else { return nil }
+    let digits = cookie.dropFirst(2)
+    guard !digits.isEmpty, digits.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+    return String(digits)
+}
+
 @MainActor
 struct XLoginSheet: View {
     enum Mode: String, CaseIterable, Identifiable {
@@ -24,8 +33,17 @@ struct XLoginSheet: View {
     @State private var rawCookieHeader = ""
     @State private var authToken = ""
     @State private var ct0 = ""
+    @State private var userId: String?
 
+    var targetAccountId: String? = nil
+    var targetAccountHandle: String? = nil
     var onConnected: ((XAccountStatus) -> Void)?
+
+    private var title: String {
+        if let handle = targetAccountHandle?.subscriptionField { return "重新登录 @\(handle)" }
+        if targetAccountId != nil { return "重新登录 X 账号" }
+        return state.xAccounts.isEmpty ? "登录 X 账号" : "添加 X 账号"
+    }
 
     var body: some View {
         let p = state.preferences.palette
@@ -44,7 +62,7 @@ struct XLoginSheet: View {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "lock.shield")
                         .foregroundStyle(p.accent)
-                    Text("只读模式：请在下方 X 官方页面自行完成登录与验证。溯洄仅读取 auth_token 与 ct0 用于低频拉取时间线，绝不代发推文、点赞或回复。")
+                    Text("只读模式：请在下方 X 官方页面自行完成登录与验证。溯洄读取 auth_token 与 ct0 用于低频拉取时间线，并通过 twid 识别账号，绝不代发推文、点赞或回复。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -80,8 +98,8 @@ struct XLoginSheet: View {
                             checkTrigger: checkTrigger,
                             onLoadingChange: { isWebLoading = $0 },
                             onURLChange: { currentURLString = $0 },
-                            onCookiesDetected: { token, csrf in
-                                submitCredentials(authToken: token, ct0: csrf)
+                            onCookiesDetected: { token, csrf, userId in
+                                submitCredentials(authToken: token, ct0: csrf, userId: userId)
                             },
                             onManualCheckMissing: {
                                 error = "暂未检测到完整登录 Cookie，请先在页面中完成登录与验证，进入首页后再点击「完成检测」。"
@@ -99,7 +117,7 @@ struct XLoginSheet: View {
                     manualForm(palette: p)
                 }
             }
-            .navigationTitle("登录 X 账号")
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -115,7 +133,7 @@ struct XLoginSheet: View {
                         .disabled(submitting)
                     } else {
                         Button("保存") {
-                            submitCredentials(authToken: authToken, ct0: ct0)
+                            submitCredentials(authToken: authToken, ct0: ct0, userId: userId)
                         }
                         .disabled(submitting || authToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                   || ct0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -160,7 +178,7 @@ struct XLoginSheet: View {
             } header: {
                 Text("快捷粘贴")
             } footer: {
-                Text("可从浏览器开发者工具复制 x.com 请求头中的 Cookie 字段粘贴到上方，系统会自动提取 auth_token 与 ct0。")
+                Text("可从浏览器开发者工具复制 x.com 请求头中的 Cookie 字段粘贴到上方，系统会自动提取 auth_token、ct0 和可选的 twid 账号标识。")
             }
             .listRowBackground(p.card)
 
@@ -189,6 +207,9 @@ struct XLoginSheet: View {
     }
 
     private func parseCookieHeader(_ raw: String) {
+        authToken = ""
+        ct0 = ""
+        userId = nil
         let pairs = raw.split(separator: ";")
         for pair in pairs {
             let parts = pair.split(separator: "=", maxSplits: 1).map {
@@ -201,11 +222,13 @@ struct XLoginSheet: View {
                 authToken = value
             } else if key == "ct0", !value.isEmpty {
                 ct0 = value
+            } else if key == "twid" {
+                userId = xUserID(fromTwid: value)
             }
         }
     }
 
-    private func submitCredentials(authToken rawToken: String, ct0 rawCt0: String) {
+    private func submitCredentials(authToken rawToken: String, ct0 rawCt0: String, userId: String?) {
         guard !submitting else { return }
         let cleanToken = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanCt0 = rawCt0.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -218,7 +241,9 @@ struct XLoginSheet: View {
         Task {
             defer { submitting = false }
             do {
-                let status = try await state.connectXSession(authToken: cleanToken, ct0: cleanCt0)
+                let status = try await state.connectXSession(
+                    authToken: cleanToken, ct0: cleanCt0, accountId: targetAccountId, userId: userId
+                )
                 onConnected?(status)
                 dismiss()
             } catch {
@@ -234,7 +259,7 @@ private struct XLoginWebView: UIViewRepresentable {
     let checkTrigger: UUID
     let onLoadingChange: (Bool) -> Void
     let onURLChange: (String) -> Void
-    let onCookiesDetected: (String, String) -> Void
+    let onCookiesDetected: (String, String, String?) -> Void
     let onManualCheckMissing: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
@@ -324,7 +349,7 @@ private struct XLoginWebView: UIViewRepresentable {
                 let extracted = Self.extractXCookies(from: cookies)
                 Task { @MainActor in
                     guard let self, !self.didDeliverCookies else { return }
-                    guard let (token, ct0) = extracted else {
+                    guard let (token, ct0, userId) = extracted else {
                         if explicitUserCheck {
                             self.parent.onManualCheckMissing()
                         }
@@ -333,15 +358,16 @@ private struct XLoginWebView: UIViewRepresentable {
                     // Auto-capture only after leaving the login flow (or whenever user taps "完成检测").
                     if explicitUserCheck || Self.hasCompletedLoginFlow(url: currentURL) {
                         self.didDeliverCookies = true
-                        self.parent.onCookiesDetected(token, ct0)
+                        self.parent.onCookiesDetected(token, ct0, userId)
                     }
                 }
             }
         }
 
-        private nonisolated static func extractXCookies(from cookies: [HTTPCookie]) -> (String, String)? {
+        private nonisolated static func extractXCookies(from cookies: [HTTPCookie]) -> (String, String, String?)? {
             var authToken: String?
             var ct0: String?
+            var userId: String?
             for cookie in cookies {
                 let domain = cookie.domain.lowercased()
                 let isXDomain = domain == "x.com" || domain.hasSuffix(".x.com")
@@ -353,10 +379,12 @@ private struct XLoginWebView: UIViewRepresentable {
                     authToken = value
                 } else if cookie.name == "ct0" {
                     ct0 = value
+                } else if cookie.name == "twid" {
+                    userId = xUserID(fromTwid: value)
                 }
             }
             guard let authToken, let ct0 else { return nil }
-            return (authToken, ct0)
+            return (authToken, ct0, userId)
         }
 
         private nonisolated static func hasCompletedLoginFlow(url: URL?) -> Bool {

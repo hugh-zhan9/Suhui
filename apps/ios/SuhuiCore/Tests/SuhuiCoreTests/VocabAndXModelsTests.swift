@@ -188,6 +188,9 @@ final class VocabAndXModelsTests: XCTestCase {
         """
         let status = try JSONDecoder().decode(XAccountStatus.self, from: Data(canonicalStatusJSON.utf8))
         XCTAssertTrue(status.connected)
+        XCTAssertNil(status.accountId)
+        XCTAssertNil(status.userId)
+        XCTAssertFalse(status.isPrimary)
         XCTAssertEqual(status.state, .rateLimited)
         XCTAssertEqual(status.retryAfter, 1_800_000_900_000)
 
@@ -292,6 +295,98 @@ final class VocabAndXModelsTests: XCTestCase {
         XCTAssertEqual(newDelta.vocabContexts?.map(\.id), ["c1"])
     }
 
+    func testXAccountItemsShareStatusDecodingAndRoundTrip() throws {
+        let json = """
+        {"primaryAccountId":"work","accounts":[
+            {"accountId":"work","isPrimary":true,"userId":"123456789","userHandle":"alice",
+             "connected":true,"state":"rate_limited","retryAfter":1800000900000,
+             "userName":"Alice","userAvatar":"https://pbs.twimg.com/avatar.jpg",
+             "updatedAt":1800000000000,"lastError":"429 Too Many Requests"},
+            {"accountId":"home","isPrimary":false,"connected":false,"status":"verification_required",
+             "userName":"Bob","rateLimitResetAt":1800000900000}
+        ]}
+        """
+        let decoder = JSONDecoder()
+        let result = try decoder.decode(XAccountsListResponse.self, from: Data(json.utf8))
+        XCTAssertEqual(result.primaryAccountId, "work")
+        XCTAssertEqual(result.accounts.map(\.id), ["work", "home"])
+        let primary = try XCTUnwrap(result.accounts.first)
+        XCTAssertEqual(primary.displayHandle, "@alice")
+        XCTAssertEqual(primary.asAccountStatus, XAccountStatus(
+            connected: true, state: .rateLimited, accountId: "work", isPrimary: true,
+            userId: "123456789", userHandle: "alice", userName: "Alice",
+            userAvatar: "https://pbs.twimg.com/avatar.jpg", updatedAt: 1_800_000_000_000,
+            lastError: "429 Too Many Requests", retryAfter: 1_800_000_900_000
+        ))
+        let other = try XCTUnwrap(result.accounts.last)
+        XCTAssertEqual(other.displayHandle, "Bob")
+        XCTAssertEqual(other.state, .verificationRequired)
+        XCTAssertEqual(other.retryAfter, 1_800_000_900_000)
+        let encoded = try JSONEncoder().encode(result)
+        XCTAssertEqual(try decoder.decode(XAccountsListResponse.self, from: encoded), result)
+        XCTAssertThrowsError(try decoder.decode(XAccountItem.self, from: Data(
+            #"{"connected":true,"state":"connected"}"#.utf8
+        )))
+    }
+
+    func testAccountScopedXSourceURLs() throws {
+        let raw = " Work_1.A-B\n"
+        let id = "work_1.a-b"
+        XCTAssertEqual(XSourceURL.normalizeAccountId(raw), id)
+        XCTAssertEqual(XSourceURL.normalizeAccountId("A"), "a")
+        let maxID = String(repeating: "a", count: 64)
+        XCTAssertEqual(XSourceURL.normalizeAccountId(maxID), maxID)
+        XCTAssertNil(XSourceURL.normalizeAccountId(nil))
+        XCTAssertEqual(try XSourceURL.buildTimelineURL(forYou: false, accountId: nil), "x://timeline/following")
+        XCTAssertEqual(try XSourceURL.buildBookmarksURL(accountId: nil), "x://bookmarks")
+        let cases: [(String, String, ParsedXSource)] = [
+            (try XSourceURL.buildTimelineURL(forYou: false, accountId: raw), "x://timeline/following", .following(accountId: id)),
+            (try XSourceURL.buildTimelineURL(forYou: true, accountId: raw), "x://timeline/for-you", .forYou(accountId: id)),
+            (try XSourceURL.buildBookmarksURL(accountId: raw), "x://bookmarks", .bookmarks(accountId: id)),
+            (try XSourceURL.buildListURL(" 42 ", accountId: raw), "x://list/42", .list(listId: "42", accountId: id)),
+        ]
+        for (built, base, expected) in cases {
+            let canonical = base + "?account=work_1.a-b"
+            XCTAssertEqual(built, canonical)
+            let parsed = try XCTUnwrap(XSourceURL.parse(base + "/?account=Work_1.A-B"))
+            XCTAssertEqual(parsed, expected)
+            XCTAssertEqual(parsed.url, canonical)
+            XCTAssertEqual(parsed.accountId, id)
+            XCTAssertEqual(parsed.unscopedURL, base)
+            XCTAssertEqual(XSourceURL.normalizeInput(canonical), expected)
+            XCTAssertEqual(XSourceURL.isManualOnly(canonical), base == "x://timeline/for-you")
+        }
+        let user = try XCTUnwrap(XSourceURL.parse("x://user/Karpathy"))
+        XCTAssertNil(user.accountId)
+        XCTAssertEqual(user.unscopedURL, "x://user/karpathy")
+    }
+
+    func testMalformedXSourceQueriesNeverBecomeUnscoped() {
+        for raw in ["", " \n", "a b", "a/b", "a@b", "a+b", "１２", "账号", "a%20", String(repeating: "x", count: 65)] {
+            XCTAssertNil(XSourceURL.normalizeAccountId(raw))
+            XCTAssertNil(XSourceURL.parse("x://timeline/for-you?account=\(raw)"))
+            XCTAssertThrowsError(try XSourceURL.buildTimelineURL(forYou: true, accountId: raw)) {
+                XCTAssertEqual($0 as? XSourceURLError, .invalidAccountId(raw))
+            }
+            XCTAssertThrowsError(try XSourceURL.buildBookmarksURL(accountId: raw)) {
+                XCTAssertEqual($0 as? XSourceURLError, .invalidAccountId(raw))
+            }
+            XCTAssertThrowsError(try XSourceURL.buildListURL("42", accountId: raw)) {
+                XCTAssertEqual($0 as? XSourceURLError, .invalidAccountId(raw))
+            }
+        }
+        for invalid in [
+            "x://bookmarks?", "x://bookmarks?account", "x://bookmarks?account=", "x://bookmarks?foo=bar",
+            "x://user/karpathy?account=1", "x://list/42?account=1&account=2", "x://list/42?account=1&",
+            "x://timeline/following?&account=1", "x://timeline/for-you?account=1?account=2",
+            "x://timeline/following??account=1", "x://bookmarks?account=1/", "x://bookmarks?account=1&foo=bar",
+            "x://bookmarks?Account=1", "x://bookmarks?account=1=2", "x://bookmarks?account=1#fragment",
+        ] {
+            XCTAssertNil(XSourceURL.parse(invalid), invalid)
+            XCTAssertNil(XSourceURL.normalizeInput(invalid), invalid)
+        }
+    }
+
     func testXSourceURLParsingNormalizationAndManualOnlyFlags() throws {
         XCTAssertEqual(XSourceURL.buildTimelineURL(forYou: false), "x://timeline/following")
         XCTAssertEqual(XSourceURL.buildTimelineURL(forYou: true), "x://timeline/for-you")
@@ -309,9 +404,9 @@ final class VocabAndXModelsTests: XCTestCase {
             XCTAssertEqual(error as? XSourceURLError, .invalidHandle("too_long_handle_16"))
         }
 
-        XCTAssertEqual(XSourceURL.parse("X://Timeline/Following/"), .following)
-        XCTAssertEqual(XSourceURL.parse("x://timeline/for-you"), .forYou)
-        XCTAssertEqual(XSourceURL.parse("x://bookmarks/"), .bookmarks)
+        XCTAssertEqual(XSourceURL.parse("X://Timeline/Following/"), .following())
+        XCTAssertEqual(XSourceURL.parse("x://timeline/for-you"), .forYou())
+        XCTAssertEqual(XSourceURL.parse("x://bookmarks/"), .bookmarks())
         XCTAssertEqual(XSourceURL.parse("x://list/42"), .list(listId: "42"))
         XCTAssertEqual(XSourceURL.parse("x://user/OpenAI"), .user(handle: "openai"))
         XCTAssertTrue(XSourceURL.isXSourceURL("x://user/openai"))
@@ -325,8 +420,8 @@ final class VocabAndXModelsTests: XCTestCase {
         XCTAssertEqual(XSourceURL.normalizeInput("https://x.com/karpathy"), .user(handle: "karpathy"))
         XCTAssertEqual(XSourceURL.normalizeInput("https://twitter.com/OpenAI/"), .user(handle: "openai"))
         XCTAssertEqual(XSourceURL.normalizeInput("https://mobile.x.com/i/lists/123456"), .list(listId: "123456"))
-        XCTAssertEqual(XSourceURL.normalizeInput("https://www.twitter.com/i/bookmarks"), .bookmarks)
-        XCTAssertEqual(XSourceURL.normalizeInput("x://timeline/for-you"), .forYou)
+        XCTAssertEqual(XSourceURL.normalizeInput("https://www.twitter.com/i/bookmarks"), .bookmarks())
+        XCTAssertEqual(XSourceURL.normalizeInput("x://timeline/for-you"), .forYou())
 
         for invalid in [
             "", "   ", "@home", "@settings", "https://x.com/home", "https://x.com/i/flow/login",
@@ -337,7 +432,7 @@ final class VocabAndXModelsTests: XCTestCase {
         }
 
         XCTAssertTrue(XSourceURL.isManualOnly("x://timeline/for-you"))
-        XCTAssertTrue(XSourceURL.isManualOnly(ParsedXSource.forYou))
+        XCTAssertTrue(XSourceURL.isManualOnly(ParsedXSource.forYou()))
         XCTAssertFalse(XSourceURL.isManualOnly("x://timeline/following"))
         XCTAssertFalse(XSourceURL.isManualOnly("x://bookmarks"))
         XCTAssertFalse(XSourceURL.isManualOnly("x://list/123"))
