@@ -1,4 +1,5 @@
 import type { FeedViewType } from "@suhui/constants"
+import { parseXSourceUrl } from "@suhui/shared/x"
 import { and, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm"
 
 import { db } from "../db"
@@ -45,16 +46,55 @@ export const collectCleanupTargets = (results: SubscriptionDeleteResult[]) => {
   }
 }
 
-const normalizeFeedUrlForSubscriptionDedup = (value?: string | null) => {
-  if (!value) return null
+const SITE_SCRAPE_PROTOCOL = "sitescrape:"
+
+const parseSiteScrapeTarget = (value: string): string | null => {
+  if (!value.toLowerCase().startsWith(SITE_SCRAPE_PROTOCOL)) return null
+  const target = value.slice(SITE_SCRAPE_PROTOCOL.length)
   try {
-    const url = new URL(value)
-    url.hash = ""
-    url.search = ""
-    const pathname = url.pathname.replace(/\/+$/, "")
-    return `${url.protocol}//${url.host}${pathname}`
+    const parsed = new URL(target)
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null
+    return parsed.toString()
   } catch {
-    return value.trim().replace(/\/+$/, "")
+    return null
+  }
+}
+
+const normalizeFeedUrlForSubscriptionDedup = (value?: string | null): string | null => {
+  if (!value) return null
+  const trimmed = value.trim()
+  if (!trimmed) return null
+
+  const scrapeTarget = parseSiteScrapeTarget(trimmed)
+  if (scrapeTarget) {
+    const normalizedTarget = normalizeFeedUrlForSubscriptionDedup(scrapeTarget)
+    return normalizedTarget && `${SITE_SCRAPE_PROTOCOL}${normalizedTarget}`
+  }
+
+  if (/^x:\/\//i.test(trimmed)) {
+    const parsedX = parseXSourceUrl(trimmed)
+    if (parsedX) return parsedX.url
+    try {
+      const url = new URL(trimmed)
+      url.hash = ""
+      const pathname = url.pathname.replace(/\/+$/, "").toLowerCase()
+      return `x://${url.host.toLowerCase()}${pathname}${url.search}`
+    } catch {
+      return trimmed.replace(/\/+$/, "").toLowerCase()
+    }
+  }
+
+  try {
+    const url = new URL(trimmed)
+    url.hash = ""
+    const pathname = url.pathname.replace(/\/+$/, "")
+    if (url.protocol === "rsshub:") {
+      return `${url.protocol}//${url.host.toLowerCase()}${pathname}${url.search}`
+    }
+    url.search = ""
+    return `${url.protocol}//${url.host.toLowerCase()}${pathname}`
+  } catch {
+    return trimmed.replace(/\/+$/, "")
   }
 }
 
