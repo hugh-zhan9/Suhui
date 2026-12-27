@@ -44,7 +44,10 @@ export class XIpcService extends IpcService {
   }
 
   @IpcMethod()
-  listAccounts(): XAccountsListResult {
+  listAccounts(): XAccountsListResult | Promise<XAccountsListResult> {
+    if (typeof xApplicationService.listAccountsWithHandleBackfill === "function") {
+      return xApplicationService.listAccountsWithHandleBackfill()
+    }
     return xApplicationService.listAccounts()
   }
 

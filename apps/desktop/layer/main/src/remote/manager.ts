@@ -3363,7 +3363,7 @@ class RemoteServerManagerStatic {
       explainVocabInContext: (input, options) =>
         vocabApplicationService.explainInContext(input, options),
       exportVocab: (input) => vocabApplicationService.exportVocab(input),
-      listXAccounts: () => xApplicationService.listAccounts(),
+      listXAccounts: () => xApplicationService.listAccountsWithHandleBackfill(),
       setPrimaryXAccount: (id) => xApplicationService.setPrimaryAccount(id),
       removeXAccount: (id) => xApplicationService.removeAccount(id),
       getXStatus: (id) => xApplicationService.getAccountStatus(id),

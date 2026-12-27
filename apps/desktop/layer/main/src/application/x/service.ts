@@ -388,6 +388,7 @@ export class XApplicationService {
   private readonly minUnfollowIntervalMs: number
   private readonly lastUnfollowAt = new Map<string, number>()
   private readonly unfollowInFlight = new Set<string>()
+  private readonly handleBackfillAt = new Map<string, number>()
   private readonly feedService: XApplicationServiceDeps["feedService"]
   private readonly entryService: Pick<typeof EntryService, "getEntryMany" | "patch">
   private readonly replyService: Pick<
@@ -430,6 +431,32 @@ export class XApplicationService {
 
   listAccounts(): XAccountsListResult {
     return toAccountList(this.sessionStore.getAccountsSnapshot())
+  }
+
+  async listAccountsWithHandleBackfill(): Promise<XAccountsListResult> {
+    if (typeof this.client.fetchCurrentUserProfile === "function") {
+      const nowMs = this.now()
+      const missing = this.sessionStore
+        .listAccounts()
+        .filter(
+          (acct) =>
+            acct.status === "connected" &&
+            !acct.userHandle &&
+            nowMs - (this.handleBackfillAt.get(acct.accountId) ?? 0) >= 10 * 60 * 1000,
+        )
+      if (missing.length > 0) {
+        await Promise.allSettled(
+          missing.map(async (acct) => {
+            this.handleBackfillAt.set(acct.accountId, nowMs)
+            await this.client.fetchCurrentUserProfile({
+              accountId: acct.accountId,
+              timeoutMs: 6000,
+            })
+          }),
+        )
+      }
+    }
+    return this.listAccounts()
   }
 
   setPrimaryAccount(accountId: string): XAccountsListResult {

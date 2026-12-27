@@ -1543,5 +1543,31 @@ describe("XApplicationService", () => {
         { id: "222", handle: "bob" },
       ])
     })
+
+    it("preserves screen_name when UserByScreenName fails and lazily backfills missing handles", async () => {
+      const fetchMock = vi.fn<XFetch>(async (url) => {
+        if (url.endsWith("/account/settings.json")) return jsonResponse({ screen_name: "alice_x" })
+        return new Response("Not found", { status: 404 })
+      })
+
+      const { service, sessionStore } = setupService(fetchMock)
+      sessionStore.saveAccount({
+        authToken: "alice_tok",
+        ct0: "alice_ct0",
+        userId: "1450735505532989441",
+      })
+      expect(service.listAccounts().accounts[0]?.userHandle).toBeNull()
+
+      const hydrated = await service.listAccountsWithHandleBackfill()
+      expect(hydrated.accounts[0]).toMatchObject({
+        accountId: "1450735505532989441",
+        userHandle: "alice_x",
+        status: "connected",
+      })
+
+      const callsAfterFirst = fetchMock.mock.calls.length
+      await service.listAccountsWithHandleBackfill()
+      expect(fetchMock.mock.calls.length).toBe(callsAfterFirst)
+    })
   })
 })

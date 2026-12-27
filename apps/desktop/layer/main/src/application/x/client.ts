@@ -644,7 +644,7 @@ const XWEB_OPERATION_ROUTES: Readonly<Record<XReadOnlyOperationName, readonly st
   HomeLatestTimeline: ["/home"],
   HomeTimeline: ["/home"],
   Bookmarks: ["/i/history/", "/i/history", "/i/bookmarks/", "/i/bookmarks"],
-  UserByScreenName: [],
+  UserByScreenName: ["/$username/_profile/all", "/$username/_profile/", "/$username"],
   UserTweets: ["/$username/_profile/all", "/$username/_profile/"],
   ListLatestTweetsTimeline: ["/i/lists/$listId/", "/i/lists/$listId"],
   ListsManagementPageTimeline: ["/$username/lists/", "/i/lists"],
@@ -1863,21 +1863,49 @@ export class XClient {
       parsedBody && typeof parsedBody === "object"
         ? (parsedBody as { screen_name?: unknown }).screen_name
         : null
-    if (typeof screenName !== "string" || !screenName.trim()) {
+    const cleanedHandle = typeof screenName === "string" ? screenName.trim().replace(/^@+/, "") : ""
+    if (!cleanedHandle) {
       throw new XClientError("X_PARSE_ERROR", "无法读取当前 X 账号信息")
     }
 
-    const profile = await this.fetchUserByScreenName(screenName, {
-      ...options,
-      accountId: credentials.accountId,
+    const partialReconciled = this.sessionStore.reconcileAccountProfile(credentials.accountId, {
+      ...(credentials.userId ? { userId: credentials.userId } : {}),
+      userHandle: cleanedHandle,
     })
-    this.sessionStore.reconcileAccountProfile(credentials.accountId, {
-      userId: profile.id,
-      userHandle: profile.handle,
-      userName: profile.name,
-      userAvatar: profile.avatarUrl,
-    })
-    return profile
+    const effectiveAccountId = partialReconciled?.accountId ?? credentials.accountId
+
+    try {
+      const profile = await this.fetchUserByScreenName(cleanedHandle, {
+        ...options,
+        accountId: effectiveAccountId,
+      })
+      this.sessionStore.reconcileAccountProfile(effectiveAccountId, {
+        userId: profile.id,
+        userHandle: profile.handle,
+        userName: profile.name,
+        userAvatar: profile.avatarUrl,
+      })
+      return profile
+    } catch (error) {
+      if (
+        error instanceof XAuthExpiredError ||
+        error instanceof XVerificationRequiredError ||
+        error instanceof XRateLimitedError ||
+        !credentials.userId
+      ) {
+        throw error
+      }
+      return {
+        id: credentials.userId,
+        handle: cleanedHandle,
+        name: credentials.userName || cleanedHandle,
+        avatarUrl: credentials.userAvatar ?? null,
+        bio: null,
+        followersCount: null,
+        followingCount: null,
+        verified: false,
+      }
+    }
   }
 
   async fetchUserLists(options: XRequestOptions = {}): Promise<XListSummary[]> {
