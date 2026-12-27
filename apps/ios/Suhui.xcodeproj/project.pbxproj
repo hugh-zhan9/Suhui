@@ -54,7 +54,7 @@
 		28EC348A66A3BD10C00055B1 /* SafariView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SafariView.swift; sourceTree = "<group>"; };
 		3ABD026D4486FD317D444885 /* AddSubscriptionSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddSubscriptionSheet.swift; sourceTree = "<group>"; };
 		3F5E26D98A46E5084A1A752D /* VocabEchoPopoverSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VocabEchoPopoverSheet.swift; sourceTree = "<group>"; };
-		43B92E978B602989DE9C3A07 /* SuhuiCore */ = {isa = PBXFileReference; lastKnownFileType = folder; name = SuhuiCore; path = SuhuiCore; sourceTree = SOURCE_ROOT; };
+		43B92E978B602989DE9C3A07 /* SuhuiCore */ = {isa = PBXFileReference; lastKnownFileType = folder; path = SuhuiCore; sourceTree = SOURCE_ROOT; };
 		44F953006E680380CC391332 /* SearchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchView.swift; sourceTree = "<group>"; };
 		4A890FFE374CE180F5FA45EC /* SuhuiTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SuhuiTheme.swift; sourceTree = "<group>"; };
 		4C5C43DFCDD958CF893BEFFA /* QRScannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRScannerView.swift; sourceTree = "<group>"; };
@@ -74,7 +74,7 @@
 		A225C9CD0FFAC53E4C4AD17B /* ServerConnectView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerConnectView.swift; sourceTree = "<group>"; };
 		A6AB98DF5439AA81A1726B90 /* EntryListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EntryListView.swift; sourceTree = "<group>"; };
 		ADF3DA711B7E1ADED810C354 /* EntryNotesSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EntryNotesSheet.swift; sourceTree = "<group>"; };
-		B6E65AE8BCB9BBF73C307264 /* Suhui.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Suhui.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		B6E65AE8BCB9BBF73C307264 /* Suhui.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Suhui.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B94742D0672A4B07A13A25AE /* TranslationConfigView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranslationConfigView.swift; sourceTree = "<group>"; };
 		BB80AA640FF0699441D90D8C /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
 		C9C82C812A86997CBB97B46A /* VocabFormatting.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VocabFormatting.swift; sourceTree = "<group>"; };
@@ -516,6 +516,7 @@
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 32T5FBHY7D;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = SuhuiApp/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -539,6 +540,7 @@
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 32T5FBHY7D;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = SuhuiApp/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
