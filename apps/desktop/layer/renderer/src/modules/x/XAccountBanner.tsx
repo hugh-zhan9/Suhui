@@ -33,11 +33,7 @@ async function fetchEffectiveBannerStatus(
   }
   if (typeof runtimeClient.x.listAccounts === "function") {
     const { accounts } = await runtimeClient.x.listAccounts()
-    const primaryWarning = accounts.find((acct) => acct.isPrimary && isXAccountWarningState(acct))
-    if (primaryWarning) return primaryWarning
-    const anyWarning = accounts.find((acct) => isXAccountWarningState(acct))
-    if (anyWarning) return anyWarning
-    return accounts.find((acct) => acct.isPrimary) ?? accounts[0] ?? null
+    return accounts.find(isXAccountWarningState) ?? accounts[0] ?? null
   }
   return runtimeClient.x.getAccountStatus()
 }

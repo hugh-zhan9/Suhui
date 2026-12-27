@@ -654,10 +654,17 @@ export function createXSessionStore(deps: XSessionRuntimeDeps = {}): XSessionSto
   }
 }
 
+/** @internal Shared with the synchronous poll check in XApplicationService. */
+export const readCursorByStore = new WeakMap<XSessionStore, number>()
+
 export function resolveXReadAccountId(store: XSessionStore): string | undefined {
-  const primary = store.getAccount()
-  if (primary?.status === "connected") return primary.accountId
-  return store.listAccounts().find((a) => a.status === "connected")?.accountId
+  const connected = store.listAccounts().filter((a) => a.status === "connected")
+  if (connected.length === 0) return undefined
+
+  const cursor = readCursorByStore.get(store) ?? 0
+  const account = connected[cursor % connected.length]!
+  readCursorByStore.set(store, (cursor + 1) % connected.length)
+  return account.accountId
 }
 
 export const xSessionStore = createXSessionStore()

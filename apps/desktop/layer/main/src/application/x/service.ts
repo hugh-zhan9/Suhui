@@ -27,7 +27,12 @@ import {
   renderHydratedQuoteArticleInEntryHtml,
 } from "./parser"
 import type { XAccountRecordStatus, XAccountsSnapshot, XSessionStore } from "./session"
-import { parseXCookieInput, resolveXReadAccountId, xSessionStore } from "./session"
+import {
+  parseXCookieInput,
+  readCursorByStore,
+  resolveXReadAccountId,
+  xSessionStore,
+} from "./session"
 import type {
   XAccountStatus,
   XArticleData,
@@ -574,7 +579,13 @@ export class XApplicationService {
     sourceUrl: string,
     trigger: XPollTrigger = "background",
   ): { allowed: boolean; reason?: string; nextAllowedAt?: number; remainingMs?: number } {
-    return this.client.canPollSource(sourceUrl, trigger)
+    // The synchronous client check resolves a public account too. Only actual reads take a turn.
+    const cursor = readCursorByStore.get(this.sessionStore) ?? 0
+    try {
+      return this.client.canPollSource(sourceUrl, trigger)
+    } finally {
+      readCursorByStore.set(this.sessionStore, cursor)
+    }
   }
 
   async previewSource(
@@ -586,16 +597,18 @@ export class XApplicationService {
       throw new XClientError("X_INVALID_SOURCE", `不支持的 X 内容源地址：${input}`)
     }
 
+    const readAccountId =
+      descriptor.kind === "user" ? resolveXReadAccountId(this.sessionStore) : undefined
     let userProfile: XUserProfile | null = null
     if (descriptor.kind === "user" && typeof this.client.fetchUserByScreenName === "function") {
       // Warms xClient's handle->userId cache so `fetchSource` below does not repeat this lookup.
       userProfile =
         (await this.client.fetchUserByScreenName(descriptor.handle, {
-          accountId: resolveXReadAccountId(this.sessionStore),
+          accountId: readAccountId,
         })) ?? null
     }
 
-    return this.fetchDescriptorEntries(descriptor, options, userProfile)
+    return this.fetchDescriptorEntries(descriptor, options, userProfile, readAccountId)
   }
 
   async fetchSourceEntries(
@@ -606,7 +619,9 @@ export class XApplicationService {
     if (!descriptor) {
       throw new XClientError("X_INVALID_SOURCE", `不支持的 X 内容源地址：${canonicalUrl}`)
     }
-    return this.fetchDescriptorEntries(descriptor, options)
+    const readAccountId =
+      descriptor.kind === "user" ? resolveXReadAccountId(this.sessionStore) : undefined
+    return this.fetchDescriptorEntries(descriptor, options, undefined, readAccountId)
   }
 
   /** Alias for feed-refresh pipeline ergonomics. */
@@ -686,10 +701,10 @@ export class XApplicationService {
     descriptor: XSourceDescriptor,
     options: XFetchSourceEntriesOptions,
     userProfile?: XUserProfile | null,
+    resolvedReadAccountId?: string,
   ): Promise<XFetchSourceEntriesResult> {
     const trigger = options.trigger ?? "manual"
-    const accountId =
-      descriptor.kind === "user" ? resolveXReadAccountId(this.sessionStore) : descriptor.accountId
+    const accountId = descriptor.kind === "user" ? resolvedReadAccountId : descriptor.accountId
     const account = this.getAccountStatus(accountId)
     const page = await this.client.fetchSource(descriptor.canonicalUrl, {
       accountId,

@@ -373,6 +373,14 @@ describe("XApplicationService", () => {
       )
       expect(replies).toHaveBeenCalledWith("123", { accountId: "222" })
       raw.exec("UPDATE feeds SET url='x://user/alice' WHERE id='feed-1'")
+      await expect(service.fetchEntryReplies("entry-1", { forceRefresh: true })).rejects.toThrow(
+        "offline",
+      )
+      expect(replies).toHaveBeenLastCalledWith("123", { accountId: "111" })
+      await expect(service.fetchEntryArticle("entry-1")).rejects.toMatchObject({
+        code: "X_ARTICLE_NOT_FOUND",
+      })
+      expect(article).toHaveBeenLastCalledWith("123", { accountId: "222" })
       sessionStore.markStatus("rate_limited", {
         accountId: "111",
         rateLimitResetAt: nowMs + 60_000,
@@ -506,6 +514,78 @@ describe("XApplicationService", () => {
   })
 
   describe("feed preview & entry fetching", () => {
+    it("does not consume a public read turn when checking background poll eligibility", async () => {
+      const fetchMock = vi.fn<XFetch>(async () => jsonResponse(makeTimelinePayload([], "user")))
+      const { service, sessionStore } = setupService(fetchMock)
+      sessionStore.saveAccount({ userId: "111", authToken: "alice_token", ct0: "alice_csrf" })
+      sessionStore.saveAccount({ userId: "222", authToken: "bob_token", ct0: "bob_csrf" })
+
+      const url = "x://user/44196397"
+      expect(service.canPollSource(url).allowed).toBe(true)
+      await service.fetchFeedEntries(url, { trigger: "background" })
+      expect(service.canPollSource(url).allowed).toBe(false)
+      nowMs += X_MIN_BACKGROUND_POLL_INTERVAL_MS
+      expect(service.canPollSource(url).allowed).toBe(true)
+      await service.fetchFeedEntries(url, { trigger: "background" })
+      expect(
+        fetchMock.mock.calls.map(([, init]) => new Headers(init.headers).get("x-csrf-token")),
+      ).toEqual(["alice_csrf", "bob_csrf"])
+    })
+
+    it("rotates public reads once per preview or fetch and skips unavailable accounts", async () => {
+      const fetchMock = vi.fn<XFetch>(async (url) => {
+        if (url.includes("/UserByScreenName")) {
+          return jsonResponse({
+            data: {
+              user: {
+                result: {
+                  __typename: "User",
+                  rest_id: "44196397",
+                  legacy: { screen_name: "karpathy", name: "Andrej Karpathy" },
+                },
+              },
+            },
+          })
+        }
+        return jsonResponse(makeTimelinePayload([], "user"))
+      })
+      const { service, sessionStore } = setupService(fetchMock)
+      for (const userId of ["111", "222", "333"]) {
+        sessionStore.saveAccount({ userId, authToken: `token_${userId}`, ct0: `csrf_${userId}` })
+      }
+
+      await service.previewSource("@karpathy")
+      await service.previewSource("@karpathy")
+      const url = "x://user/karpathy"
+      await service.fetchSourceEntries(url)
+      await service.fetchSourceEntries(url)
+      sessionStore.markStatus("rate_limited", {
+        accountId: "222",
+        rateLimitResetAt: nowMs + 60_000,
+      })
+      await service.fetchSourceEntries(url)
+      await service.fetchSourceEntries(url)
+      sessionStore.markStatus("expired", { accountId: "111" })
+      await service.fetchSourceEntries(url)
+
+      expect(
+        fetchMock.mock.calls.map(([url, init]) => [
+          new URL(url).pathname.split("/").at(-1),
+          new Headers(init.headers).get("x-csrf-token"),
+        ]),
+      ).toEqual([
+        ["UserByScreenName", "csrf_111"],
+        ["UserTweets", "csrf_111"],
+        ["UserByScreenName", "csrf_222"],
+        ["UserTweets", "csrf_222"],
+        ["UserTweets", "csrf_333"],
+        ["UserTweets", "csrf_111"],
+        ["UserTweets", "csrf_333"],
+        ["UserTweets", "csrf_111"],
+        ["UserTweets", "csrf_333"],
+      ])
+    })
+
     it("previews @handle / x.com / x:// sources with SocialMedia default view and maps merged threads into EntrySchema", async () => {
       const calls: string[] = []
       const fetchMock = vi.fn<XFetch>(async (url) => {

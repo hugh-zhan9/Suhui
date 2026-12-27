@@ -10,6 +10,7 @@ import { __resetUnfollowedXHandlesForTest, dispatchXAccountUpdated } from "./uti
 import { __resetXAccountStatusCacheForTest, XUnfollowButton } from "./XUnfollowButton"
 
 const getAccountStatusSpy = vi.fn()
+let listAccounts: ReturnType<typeof vi.fn> | undefined
 const unfollowUserSpy = vi.fn()
 const toastSuccessSpy = vi.fn()
 const toastErrorSpy = vi.fn()
@@ -18,6 +19,9 @@ const toastInfoSpy = vi.fn()
 vi.mock("@suhui/store/runtime", () => ({
   runtimeClient: {
     x: {
+      get listAccounts() {
+        return listAccounts
+      },
       getAccountStatus: (...args: unknown[]) => getAccountStatusSpy(...args),
       unfollowUser: (...args: unknown[]) => unfollowUserSpy(...args),
     },
@@ -80,6 +84,7 @@ describe("XUnfollowButton", () => {
     ;(globalThis as any).window = originalWindow
     __resetUnfollowedXHandlesForTest()
     __resetXAccountStatusCacheForTest()
+    listAccounts = undefined
     vi.clearAllMocks()
   })
 
@@ -333,6 +338,159 @@ describe("XUnfollowButton", () => {
       root.render(<XUnfollowButton entryUrl="https://x.com/paulg/status/1800000003" />),
     )
     expect(container.querySelector('[data-testid="x-unfollow-button"]')).not.toBeNull()
+  })
+
+  it("lets public tweets unfollow as Bob then defaults to Alice until both are done", async () => {
+    const alice = {
+      ...connectedStatus,
+      accountId: "111",
+      userId: "111",
+      userHandle: "alice",
+      userName: "Alice",
+      isPrimary: false,
+    }
+    const bob = {
+      ...connectedStatus,
+      accountId: "222",
+      userId: "222",
+      userHandle: "bob",
+      userName: "Bob",
+      isPrimary: true,
+    }
+    listAccounts = vi.fn().mockResolvedValue({ accounts: [alice, bob], primaryAccountId: "222" })
+    const result = {
+      ok: true,
+      userId: "44196397",
+      screenName: "karpathy",
+      name: "Andrej Karpathy",
+      alreadyUnfollowed: false,
+    }
+    unfollowUserSpy
+      .mockResolvedValueOnce(result)
+      .mockResolvedValueOnce({ ...result, alreadyUnfollowed: true })
+    const button = (id: string) =>
+      document.querySelector<HTMLButtonElement>(`[data-testid="x-unfollow-${id}"]`)!
+
+    await act(async () =>
+      root.render(<XUnfollowButton entryUrl="https://x.com/karpathy/status/1800000001" />),
+    )
+    expect(getAccountStatusSpy).not.toHaveBeenCalled()
+    await act(async () => button("button").click())
+    const picker = document.querySelector(
+      '[data-testid="x-unfollow-confirm-dialog"] [data-testid="x-unfollow-account-picker"]',
+    )
+    expect(picker?.textContent).toContain("@alice")
+    expect(picker?.textContent).toContain("@bob")
+    expect(button("account-option-111").getAttribute("aria-pressed")).toBe("true")
+    await act(async () => button("account-option-222").click())
+    expect(button("account-option-222").getAttribute("aria-pressed")).toBe("true")
+    expect(unfollowUserSpy).not.toHaveBeenCalled()
+    await act(async () => button("confirm").click())
+    expect(unfollowUserSpy).toHaveBeenNthCalledWith(1, { screenName: "karpathy", accountId: "222" })
+    expect(toastSuccessSpy).toHaveBeenCalledWith("已在 X 账号 @bob 中取消关注 @karpathy")
+    expect(button("button").disabled).toBe(false)
+    expect(document.querySelector('[data-testid="x-unfollow-confirm-dialog"]')).toBeNull()
+
+    await act(async () => button("button").click())
+    expect(button("account-option-222").disabled).toBe(true)
+    expect(button("account-option-222").textContent).toContain("(已取关)")
+    expect(button("account-option-111").getAttribute("aria-pressed")).toBe("true")
+    await act(async () => button("confirm").click())
+    expect(unfollowUserSpy).toHaveBeenNthCalledWith(2, { screenName: "karpathy", accountId: "111" })
+    expect(toastInfoSpy).toHaveBeenCalledWith(expect.stringContaining("@alice"))
+    expect(button("button").disabled).toBe(true)
+    expect(button("button").textContent).toContain("已取消关注")
+  })
+
+  it("reuses the list on mount and refreshes eligibility without allowing a stale response to overwrite it", async () => {
+    const alice = {
+      ...connectedStatus,
+      accountId: "111",
+      userId: "111",
+      userHandle: "alice",
+      userName: "Alice",
+      isPrimary: true,
+    }
+    const self = {
+      ...connectedStatus,
+      accountId: "44196397",
+      userId: "44196397",
+      userHandle: "Karpathy",
+      userName: "Andrej Karpathy",
+      isPrimary: false,
+    }
+    const expired = { ...alice, connected: false, state: "expired", status: "expired" }
+    const snapshot = { accounts: [alice, self], primaryAccountId: "111" }
+    let resolvePending!: (value: typeof snapshot) => void
+    listAccounts = vi
+      .fn()
+      .mockResolvedValueOnce(snapshot)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolvePending = resolve
+          }),
+      )
+      .mockResolvedValueOnce({ accounts: [expired, self], primaryAccountId: "111" })
+      .mockResolvedValueOnce(snapshot)
+    await act(async () => root.render(<XUnfollowButton author="@sama" />))
+    await act(async () => root.render(null))
+    await act(async () => root.render(<XUnfollowButton author="@karpathy" />))
+    const button = () =>
+      container.querySelector<HTMLButtonElement>('[data-testid="x-unfollow-button"]')
+    expect(button()).not.toBeNull()
+    await act(async () => dispatchXAccountUpdated())
+    expect(button()).toBeNull()
+    await act(async () => resolvePending(snapshot))
+    expect(button()).toBeNull()
+    await act(async () => dispatchXAccountUpdated(alice))
+    await act(async () => button()!.click())
+    expect(document.querySelector('[data-testid="x-unfollow-account-picker"]')).toBeNull()
+    unfollowUserSpy.mockResolvedValueOnce({
+      ok: true,
+      userId: "44196397",
+      screenName: "karpathy",
+      name: "Andrej Karpathy",
+      alreadyUnfollowed: false,
+    })
+    await act(async () =>
+      document.querySelector<HTMLButtonElement>('[data-testid="x-unfollow-confirm"]')!.click(),
+    )
+    expect(unfollowUserSpy).toHaveBeenCalledWith({ screenName: "karpathy", accountId: "111" })
+    expect(button()?.disabled).toBe(true)
+  })
+
+  it("uses the bound or controlled account directly even when listAccounts is available", async () => {
+    listAccounts = vi.fn()
+    const bob = {
+      ...connectedStatus,
+      accountId: "222",
+      userId: "222",
+      userHandle: "bob",
+      userName: "Bob",
+      isPrimary: false,
+    }
+    getAccountStatusSpy.mockResolvedValueOnce(bob)
+    await act(async () => root.render(<XUnfollowButton accountId="222" author="@sama" />))
+    expect(getAccountStatusSpy).toHaveBeenCalledWith({ accountId: "222" })
+    await act(async () => root.render(<XUnfollowButton accountStatus={bob} author="@karpathy" />))
+    expect(getAccountStatusSpy).toHaveBeenCalledTimes(1)
+    expect(listAccounts).not.toHaveBeenCalled()
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('[data-testid="x-unfollow-button"]')!.click(),
+    )
+    expect(document.querySelector('[data-testid="x-unfollow-account-picker"]')).toBeNull()
+    unfollowUserSpy.mockResolvedValueOnce({
+      ok: true,
+      userId: "44196397",
+      screenName: "karpathy",
+      name: "Andrej Karpathy",
+      alreadyUnfollowed: false,
+    })
+    await act(async () =>
+      document.querySelector<HTMLButtonElement>('[data-testid="x-unfollow-confirm"]')!.click(),
+    )
+    expect(unfollowUserSpy).toHaveBeenCalledWith({ screenName: "karpathy", accountId: "222" })
   })
 
   it("isolates unfollow calls and unfollowed state per bound accountId", async () => {

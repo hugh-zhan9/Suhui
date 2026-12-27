@@ -12,6 +12,7 @@ import {
   createXSessionStore,
   parseXCookieInput,
   redactXSecrets,
+  resolveXReadAccountId,
   X_ACCOUNTS_STORE_KEY,
   X_SESSION_STORE_KEY,
 } from "./session"
@@ -168,6 +169,31 @@ describe("X encrypted session store", () => {
     reopened.clearSession("111")
     expect(config()).not.toHaveProperty(X_SESSION_STORE_KEY)
     expect(config()).not.toHaveProperty(X_ACCOUNTS_STORE_KEY)
+  })
+
+  it("rotates public reads per store and skips unhealthy accounts regardless of primary", () => {
+    const runtime = createNodeRuntime({ dataDir })
+    const store = createXSessionStore({ getRuntime: () => runtime, now: () => nowMs })
+    const other = createXSessionStore({ getRuntime: () => runtime, now: () => nowMs })
+    for (const userId of ["111", "222", "333"]) {
+      store.saveAccount({ userId, authToken: `token_${userId}`, ct0: `csrf_${userId}` })
+    }
+    store.setPrimaryAccount("333")
+    expect(resolveXReadAccountId(store)).toBe("111")
+    expect(resolveXReadAccountId(other)).toBe("111")
+    expect(resolveXReadAccountId(store)).toBe("222")
+    expect(resolveXReadAccountId(store)).toBe("333")
+
+    store.markStatus("rate_limited", { accountId: "222", rateLimitResetAt: nowMs + 60_000 })
+    expect(resolveXReadAccountId(store)).toBe("111")
+    expect(resolveXReadAccountId(store)).toBe("333")
+    expect(resolveXReadAccountId(store)).toBe("111")
+    store.markStatus("expired", { accountId: "111" })
+    expect(resolveXReadAccountId(store)).toBe("333")
+    store.markStatus("verification_required", { accountId: "333" })
+    expect(resolveXReadAccountId(store)).toBeUndefined()
+    nowMs += 60_000
+    expect(resolveXReadAccountId(store)).toBe("222")
   })
 
   it("upgrades a provisional primary and merges fresh login credentials into an existing secondary", () => {

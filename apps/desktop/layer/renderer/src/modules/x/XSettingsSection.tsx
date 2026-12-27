@@ -300,14 +300,8 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
       preferSelectId?: string | null,
     ) => {
       setAccounts(nextAccounts)
-      const resolvedPrimary =
-        nextAccounts.find((acct) => acct.accountId === nextPrimaryId) ??
-        nextAccounts.find((acct) => acct.isPrimary) ??
-        nextAccounts[0] ??
-        null
-      const effectivePrimaryId = resolvedPrimary?.accountId || null
-      setPrimaryAccountId(effectivePrimaryId)
-      setStatus(resolvedPrimary)
+      setPrimaryAccountId(nextPrimaryId)
+      setStatus(nextAccounts[0] ?? null)
       setSelectedAccountId((prev) => {
         if (preferSelectId && nextAccounts.some((acct) => acct.accountId === preferSelectId)) {
           return preferSelectId
@@ -315,7 +309,7 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
         if (prev !== null && nextAccounts.some((acct) => acct.accountId === prev)) {
           return prev
         }
-        return resolvedPrimary?.accountId ?? nextAccounts[0]?.accountId ?? null
+        return nextAccounts[0]?.accountId ?? null
       })
     },
     [],
@@ -390,22 +384,12 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
   }, [applySingleStatus, loadAccountStatus, supportsMultiAccountApi])
 
   const selectedAccount = useMemo(
-    () =>
-      accounts.find((acct) => acct.accountId === selectedAccountId) ??
-      accounts.find((acct) => acct.accountId === primaryAccountId) ??
-      accounts[0] ??
-      null,
-    [accounts, primaryAccountId, selectedAccountId],
+    () => accounts.find((acct) => acct.accountId === selectedAccountId) ?? accounts[0] ?? null,
+    [accounts, selectedAccountId],
   )
 
-  const primaryAccount = useMemo(
-    () => accounts.find((acct) => acct.isPrimary) ?? accounts[0] ?? null,
-    [accounts],
-  )
-
-  const effectivePrimaryStatus = primaryAccount ?? status
-  const primaryState = getXConnectionState(effectivePrimaryStatus)
-  const hasAnySession = accounts.length > 0 || primaryState !== "disconnected"
+  const accountState = getXConnectionState(status)
+  const hasAnySession = accounts.length > 0 || accountState !== "disconnected"
   const hasAnyConnectedAccount = accounts.some(
     (acct) => Boolean(acct.connected) && getXConnectionState(acct) === "connected",
   )
@@ -513,32 +497,6 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
       }
     },
     [authToken, cookieHeader, cookieTargetAccountId, ct0, refreshAfterMutation],
-  )
-
-  const handleSetPrimaryAccount = useCallback(
-    async (account: RuntimeXAccountItem) => {
-      if (!account.accountId || typeof runtimeClient.x.setPrimaryAccount !== "function") return
-      setAccountActionBusyKey(`primary:${account.accountId}`)
-      try {
-        const snapshot = await runtimeClient.x.setPrimaryAccount(account.accountId)
-        applyAccountsList(
-          snapshot.accounts ?? [],
-          snapshot.primaryAccountId ?? null,
-          account.accountId,
-        )
-        const nextPrimary =
-          snapshot.accounts.find((item) => item.accountId === snapshot.primaryAccountId) ?? account
-        notifyExternalAccountListeners(nextPrimary)
-        toast.success(`已将 ${formatAccountDisplayLabel(account)} 设为主账号`)
-      } catch (error) {
-        toast.error("切换主账号失败", {
-          description: getErrorMessage(error),
-        })
-      } finally {
-        setAccountActionBusyKey(null)
-      }
-    },
-    [applyAccountsList, notifyExternalAccountListeners],
   )
 
   const handleRemoveOrClearAccount = useCallback(
@@ -672,26 +630,19 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
     [handleInput, subscribeToXSource],
   )
 
-  const isSourceAlreadySubscribed = useCallback(
-    (scopedUrl: string, unscopedUrl: string, isPrimarySelected: boolean) => {
-      if (subscribedCanonicalUrls.has(scopedUrl.toLowerCase())) return true
-      if (isPrimarySelected && subscribedCanonicalUrls.has(unscopedUrl.toLowerCase())) return true
-      return false
-    },
-    [subscribedCanonicalUrls],
-  )
-
   if (!matchesXSearch(searchQuery)) return null
 
   const singleAccount = accounts.length === 1 ? accounts[0]! : null
-  const singleRateLimitResetText = singleAccount
-    ? formatXRateLimitReset(singleAccount.rateLimitResetAt ?? singleAccount.retryAfter)
-    : formatXRateLimitReset(
-        effectivePrimaryStatus?.rateLimitResetAt ?? effectivePrimaryStatus?.retryAfter,
-      )
-
+  const singleRateLimitResetText = formatXRateLimitReset(
+    status?.rateLimitResetAt ?? status?.retryAfter,
+  )
   const selectedScopedAccountId = selectedAccount?.accountId || null
-  const isSelectedPrimary = Boolean(selectedAccount?.isPrimary ?? accounts.length <= 1)
+  const legacyOwnerId = primaryAccountId ?? accounts[0]?.accountId ?? null
+  const isSourceAlreadySubscribed = (scopedUrl: string, unscopedUrl: string) =>
+    subscribedCanonicalUrls.has(scopedUrl.toLowerCase()) ||
+    (selectedAccount?.accountId === legacyOwnerId &&
+      subscribedCanonicalUrls.has(unscopedUrl.toLowerCase()))
+
   const isSelectedAccountConnected = Boolean(
     selectedAccount &&
     selectedAccount.connected &&
@@ -708,7 +659,7 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
             <span>检查状态中…</span>
           </span>
         ) : (
-          renderTopHeaderBadge(accounts, effectivePrimaryStatus)
+          renderTopHeaderBadge(accounts, status)
         )}
       </div>
 
@@ -716,14 +667,10 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
         {/* Account header */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex min-w-0 items-center gap-3">
-            {accounts.length <= 1 && effectivePrimaryStatus?.userAvatar ? (
+            {accounts.length <= 1 && status?.userAvatar ? (
               <img
-                src={effectivePrimaryStatus.userAvatar}
-                alt={
-                  effectivePrimaryStatus.userHandle
-                    ? `@${effectivePrimaryStatus.userHandle}`
-                    : "X avatar"
-                }
+                src={status.userAvatar}
+                alt={status.userHandle ? `@${status.userHandle}` : "X avatar"}
                 className="size-10 shrink-0 rounded-full border border-border object-cover"
               />
             ) : (
@@ -738,20 +685,11 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
                 ) : (
                   <>
                     <span>
-                      {effectivePrimaryStatus?.userName ||
-                        (effectivePrimaryStatus?.userHandle
-                          ? `@${effectivePrimaryStatus.userHandle}`
-                          : "X（Twitter）")}
+                      {status?.userName ||
+                        (status?.userHandle ? `@${status.userHandle}` : "X（Twitter）")}
                     </span>
-                    {effectivePrimaryStatus?.userHandle && effectivePrimaryStatus?.userName && (
-                      <span className="font-normal text-text-secondary">
-                        @{effectivePrimaryStatus.userHandle}
-                      </span>
-                    )}
-                    {singleAccount?.accountId && (
-                      <span className="rounded-full bg-accent/10 px-2 py-0.5 text-[11px] font-medium text-accent">
-                        主账号
-                      </span>
+                    {status?.userHandle && status?.userName && (
+                      <span className="font-normal text-text-secondary">@{status.userHandle}</span>
                     )}
                   </>
                 )}
@@ -838,7 +776,6 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
             {accounts.map((acct) => {
               const acctState = getXConnectionState(acct)
               const acctResetText = formatXRateLimitReset(acct.rateLimitResetAt ?? acct.retryAfter)
-              const isPrimaryBusy = accountActionBusyKey === `primary:${acct.accountId}`
               const isRemoveBusy = accountActionBusyKey === `remove:${acct.accountId}`
               const isReloginBusy = loginBusyKey === acct.accountId
 
@@ -870,11 +807,6 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
                           {acct.userHandle && acct.userName && (
                             <span className="text-xs text-text-secondary">@{acct.userHandle}</span>
                           )}
-                          {acct.isPrimary && (
-                            <span className="rounded-full bg-accent/10 px-2 py-0.5 text-[10px] font-semibold text-accent">
-                              主账号
-                            </span>
-                          )}
                         </div>
                         <div className="text-[11px] text-text-tertiary">ID: {acct.accountId}</div>
                       </div>
@@ -882,19 +814,6 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
 
                     <div className="flex flex-wrap items-center gap-1.5">
                       {renderStatusBadge(acctState, acct, { includeHandle: false })}
-
-                      {!acct.isPrimary && (
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          type="button"
-                          isLoading={isPrimaryBusy}
-                          disabled={accountActionBusyKey !== null}
-                          onClick={() => void handleSetPrimaryAccount(acct)}
-                        >
-                          设为主账号
-                        </Button>
-                      )}
 
                       <Button
                         size="sm"
@@ -945,7 +864,7 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
           <i className="i-mgc-safety-certificate-cute-re mt-0.5 size-4 shrink-0 text-text-secondary" />
           <p className="leading-relaxed">
             <span className="font-medium text-text">只读不写安全原则：</span>
-            溯洄仅执行低频只读拉取，绝不代发推文、回复、点赞、转发或私信；凭据仅使用应用本地密钥加密保存。未指定账号的旧订阅自动使用主账号。
+            溯洄仅执行低频只读拉取，绝不代发推文、回复、点赞、转发或私信；凭据仅使用应用本地密钥加密保存。各账号订阅源相互独立；公开博主与未绑定账号的推文读取由可用账号平等分担。
           </p>
         </div>
 
@@ -953,13 +872,13 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
         {accounts.length <= 1 && (
           <>
             <XAccountBanner
-              status={effectivePrimaryStatus}
+              status={status}
               onAccountUpdated={(next) => {
                 void refreshAfterMutation(next)
               }}
             />
 
-            {primaryState === "rate_limited" && (
+            {accountState === "rate_limited" && (
               <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs text-text-secondary">
                 <i className="i-mgc-time-cute-re mt-0.5 size-4 shrink-0 text-amber-500" />
                 <div className="select-text space-y-0.5">
@@ -968,9 +887,7 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
                       ? `X 接口触发速率限制（${singleRateLimitResetText}）`
                       : "X 接口触发速率限制"}
                   </div>
-                  {effectivePrimaryStatus?.lastError && (
-                    <p className="break-words">{effectivePrimaryStatus.lastError}</p>
-                  )}
+                  {status?.lastError && <p className="break-words">{status.lastError}</p>}
                 </div>
               </div>
             )}
@@ -1127,7 +1044,6 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
                         )}
                       />
                       <span>{formatAccountDisplayLabel(acct)}</span>
-                      {acct.isPrimary && <span className="text-[10px] opacity-75">(主)</span>}
                     </button>
                   )
                 })}
@@ -1156,11 +1072,7 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
                     const targetUrl = buildQuickSourceUrl(source.kind, selectedScopedAccountId)
                     const targetTitle = buildAccountScopedTitle(source.baseTitle, selectedAccount)
                     const key = targetUrl.toLowerCase()
-                    const isSubscribed = isSourceAlreadySubscribed(
-                      targetUrl,
-                      source.unscopedUrl,
-                      isSelectedPrimary,
-                    )
+                    const isSubscribed = isSourceAlreadySubscribed(targetUrl, source.unscopedUrl)
                     const isSubscribing = Boolean(subscribingUrls[key])
 
                     return (
@@ -1261,7 +1173,6 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
                         const isSubscribed = isSourceAlreadySubscribed(
                           targetListUrl,
                           unscopedListUrl,
-                          isSelectedPrimary,
                         )
                         const isSubscribing = Boolean(subscribingUrls[key])
 

@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { XAccountBanner } from "./XAccountBanner"
 
 const getAccountStatusSpy = vi.fn()
+let listAccounts: ReturnType<typeof vi.fn> | undefined
 const openLoginWindowSpy = vi.fn()
 const toastSuccessSpy = vi.fn()
 const toastErrorSpy = vi.fn()
@@ -19,6 +20,9 @@ vi.mock("@suhui/shared/constants", () => ({ IN_ELECTRON: true }))
 vi.mock("@suhui/store/runtime", () => ({
   runtimeClient: {
     x: {
+      get listAccounts() {
+        return listAccounts
+      },
       getAccountStatus: (...args: unknown[]) => getAccountStatusSpy(...args),
       openLoginWindow: (...args: unknown[]) => openLoginWindowSpy(...args),
     },
@@ -68,6 +72,7 @@ describe("XAccountBanner", () => {
     await act(async () => root.unmount())
     document.body.innerHTML = ""
     ;(globalThis as any).window = originalWindow
+    listAccounts = undefined
     vi.clearAllMocks()
   })
 
@@ -140,6 +145,36 @@ describe("XAccountBanner", () => {
     expect(banner).not.toBeNull()
     expect(banner?.textContent).toContain("需要人工安全验证")
     expect(banner?.textContent).toContain("Arkose challenge required")
+  })
+
+  it("reports the first warning in account order even when a later account is primary", async () => {
+    listAccounts = vi.fn().mockResolvedValue({
+      primaryAccountId: "222",
+      accounts: [
+        makeStatus({
+          accountId: "111",
+          userId: "111",
+          userHandle: "alice",
+          userName: "Alice",
+          isPrimary: false,
+          state: "expired",
+          status: "expired",
+        }),
+        makeStatus({
+          accountId: "222",
+          userId: "222",
+          userHandle: "bob",
+          userName: "Bob",
+          isPrimary: true,
+          state: "verification_required",
+          status: "verification_required",
+        }),
+      ],
+    })
+    await act(async () => root.render(<XAccountBanner />))
+    expect(container.querySelector('[data-testid="x-account-banner"]')?.textContent).toContain(
+      "@alice",
+    )
   })
 
   it("scopes status check and re-login window to a bound accountId when provided", async () => {

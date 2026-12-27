@@ -17,7 +17,6 @@ vi.hoisted(() => {
 
 const getAccountStatusSpy = vi.fn()
 const listAccountsSpy = vi.fn()
-const setPrimaryAccountSpy = vi.fn()
 const removeAccountSpy = vi.fn()
 const openLoginWindowSpy = vi.fn()
 const saveSessionSpy = vi.fn()
@@ -49,7 +48,6 @@ vi.mock("@suhui/store/runtime", () => ({
       return {
         ...base,
         listAccounts: (...args: unknown[]) => listAccountsSpy(...args),
-        setPrimaryAccount: (...args: unknown[]) => setPrimaryAccountSpy(...args),
         removeAccount: (...args: unknown[]) => removeAccountSpy(...args),
       }
     },
@@ -433,7 +431,7 @@ describe("XSettingsSection", () => {
     })
   })
 
-  it("manages multiple X accounts side-by-side with account-scoped quick subscriptions, lists, primary switching, and removal", async () => {
+  it("manages multiple X accounts side-by-side with account-scoped quick subscriptions, lists, and removal", async () => {
     multiAccountEnabled = true
     mockFeeds = {
       legacy_following: { id: "legacy_following", url: "x://timeline/following" },
@@ -468,7 +466,7 @@ describe("XSettingsSection", () => {
     }
 
     listAccountsSpy.mockResolvedValue({
-      accounts: [alice, bob],
+      accounts: [bob, alice],
       primaryAccountId: "111",
     })
 
@@ -479,8 +477,17 @@ describe("XSettingsSection", () => {
     )
     expect(container.querySelectorAll('[data-testid="x-account-card"]')).toHaveLength(2)
 
-    // Primary account Alice recognizes legacy unscoped x://timeline/following as already subscribed.
+    expect(container.textContent).not.toMatch(/主账号|设为主账号|\(主\)/)
+    expect(container.textContent).toContain(
+      "各账号订阅源相互独立；公开博主与未绑定账号的推文读取由可用账号平等分担。",
+    )
+
+    // Only Alice owns the legacy unscoped Following subscription.
     const quickPanel = container.querySelector('[data-testid="x-quick-subscribe"]') as HTMLElement
+    expect(quickPanel.textContent).toContain("x://timeline/following?account=222")
+    await act(async () =>
+      quickPanel.querySelector<HTMLButtonElement>('[data-testid="x-select-account-111"]')!.click(),
+    )
     expect(quickPanel.textContent).toContain("x://timeline/following?account=111")
     const aliceButtons = Array.from(quickPanel.querySelectorAll("button")).filter((btn) =>
       btn.textContent?.includes("已订阅"),
@@ -547,19 +554,6 @@ describe("XSettingsSection", () => {
       }),
     )
 
-    // Promote Bob to primary account
-    setPrimaryAccountSpy.mockResolvedValueOnce({
-      accounts: [
-        { ...alice, isPrimary: false },
-        { ...bob, isPrimary: true },
-      ],
-      primaryAccountId: "222",
-    })
-    await act(async () => {
-      findButton("设为主账号")!.click()
-    })
-    expect(setPrimaryAccountSpy).toHaveBeenCalledWith("222")
-
     // Remove Alice leaves Bob connected
     removeAccountSpy.mockResolvedValueOnce({
       accounts: [{ ...bob, isPrimary: true }],
@@ -575,6 +569,7 @@ describe("XSettingsSection", () => {
       removeAliceBtn.click()
     })
     expect(removeAccountSpy).toHaveBeenCalledWith("111")
+    expect(container.textContent).not.toContain("主账号")
     expect(container.querySelector('[data-testid="x-status-badge"]')?.textContent).toContain(
       "已连接 @bob",
     )
