@@ -34,10 +34,11 @@ import { entryTranslationApplicationService as translator } from "../translation
 import { vocabApplicationService as vocab } from "../vocab/service"
 import { settingsApplicationService as settings } from "../settings/service"
 import { computeTranslationSourceHash } from "../translation/source-hash"
+import { FailoverElector } from "./failover-elector"
 import { compareHlc, HlcClock } from "./replica-config"
-import { ReplicaCoordinator } from "./replica-coordinator"
+import { hubCandidates, ReplicaCoordinator } from "./replica-coordinator"
 import { ReplicaPushApplier } from "./replica-push-applier"
-import { configureSyncWrites, type ReplicaPushOp } from "./sync-bridge"
+import { configureSyncWrites, type ReplicaPushOp, syncTransaction } from "./sync-bridge"
 import { rowKey, type SyncRow } from "./sync-entities"
 import { runWithoutSyncRecording, syncJournal } from "./sync-journal"
 
@@ -48,6 +49,17 @@ vi.mock("@suhui/database/db", async () => {
       return getMainDB()
     },
   }
+})
+
+it("normalizes ordered candidate URLs and rejects embedded credentials", () => {
+  expect(
+    hubCandidates([
+      " https://A.example.org:443/ ",
+      "http://b.example.org/",
+      "https://a.example.org",
+    ]),
+  ).toEqual(["https://a.example.org", "http://b.example.org"])
+  expect(() => hubCandidates(["https://user:password@example.org"])).toThrow("主机地址无效")
 })
 
 describe("HlcClock", () => {
@@ -183,6 +195,105 @@ describe("replica storage", () => {
     await coordinator.pushPendingOutbox()
     expect(post).toHaveBeenCalledOnce()
     expect(await db.select().from(replicaOutboxTable)).toEqual([])
+  })
+
+  it("prefers the latest epoch over sequence and uses rank only to break ties", async () => {
+    const urls = ["https://p1.example.org", "https://p2.example.org", "https://p3.example.org"]
+    const coordinator = new ReplicaCoordinator()
+    const nodeId = settings.getNodeId()
+    store.set("replicaSyncConfig", { role: "replica", clusterServerId, nodeId, hubUrl: urls[0] })
+    configureSyncWrites()
+    vi.stubEnv("SUHUI_AUTH_TOKEN", randomUUID())
+    const statuses = urls.map((_, rank) => ({
+      clusterServerId,
+      nodeId: rank === 1 ? nodeId : randomUUID(),
+      role: "replica",
+      hubEpoch: rank === 0 ? 5 : 4,
+      seq: 10 + rank,
+      hubUrl: urls[rank === 0 ? 1 : 0],
+      failoverEnabled: true,
+      minAvailableSeq: 0,
+      epochForks: [{ epoch: 4, forkSeq: 9 }],
+    }))
+    const offline = new Set<string>()
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        const base = new URL(url).origin
+        if (offline.has(base)) throw new TypeError("offline")
+        return Response.json({ data: statuses[urls.indexOf(base)] })
+      }),
+    )
+    const promote = vi.spyOn(coordinator, "promote").mockResolvedValue(undefined)
+    const elector = new FailoverElector(coordinator, urls, 400, 100)
+    vi.useFakeTimers()
+    try {
+      elector.schedule()
+      await vi.advanceTimersByTimeAsync(500)
+      offline.add(urls[0]!)
+      await vi.advanceTimersByTimeAsync(500)
+      expect(promote).not.toHaveBeenCalled()
+      offline.clear()
+      statuses[1]!.seq = statuses[2]!.seq
+      await vi.advanceTimersByTimeAsync(500)
+      expect(promote).not.toHaveBeenCalled()
+      offline.add(urls[0]!)
+      await vi.advanceTimersByTimeAsync(100)
+      expect(promote).toHaveBeenCalledExactlyOnceWith(6)
+    } finally {
+      await elector.stop()
+      vi.useRealTimers()
+    }
+  })
+
+  it("compares the handover cursor after a concurrent hub write commits", async () => {
+    const coordinator = new ReplicaCoordinator()
+    const { hubEpoch, currentSeq } = await syncJournal.ensureHubState()
+    const write = syncTransaction(async () => {
+      await EntryService.patch({ id: entry.id, title: "During handover" })
+    })
+    const transfer = coordinator.demote("https://candidate.example.org", {
+      expectedEpoch: hubEpoch,
+      lastAppliedSeq: currentSeq,
+    })
+    await write
+    expect(await transfer).toEqual({ error: "NOT_CAUGHT_UP", currentSeq: currentSeq + 1 })
+    expect(await coordinator.getStatus()).toMatchObject({ role: "hub", hubEpoch })
+    expect(
+      (await syncJournal.readChangesAfter({ afterSeq: currentSeq })).changes[0]?.row,
+    ).toMatchObject({ title: "During handover" })
+  })
+
+  it("commits promotion, outbox acknowledgements and replay together without double reviewing", async () => {
+    const db = DBManager.getDB()
+    const nodeId = settings.getNodeId()
+    store.set("replicaSyncConfig", { role: "replica", clusterServerId, nodeId })
+    configureSyncWrites()
+    await db
+      .insert(syncPeerStateTable)
+      .values({ key: "replica", clusterServerId, nodeId, updatedAt: Date.now() })
+    const { item } = await vocab.saveWord({ lang: "en", term: "serendipity" })
+    await vocab.review(item.id, "good")
+    const pending = await db.select().from(replicaOutboxTable)
+    expect(pending.map((row) => row.opType).sort()).toEqual(["vocab.review", "vocab.upsert"])
+    const coordinator = new ReplicaCoordinator()
+    const broadcast = vi.spyOn(syncJournal, "broadcast")
+    vi.spyOn(syncJournal, "recordChanges").mockRejectedValueOnce(new Error("journal unavailable"))
+    await expect(coordinator.promote(2)).rejects.toThrow("journal unavailable")
+    expect(await db.select().from(replicaOutboxTable)).toEqual(pending)
+    expect(await db.select().from(appliedSyncOpsTable)).toEqual([])
+    expect(await db.select().from(syncPeerStateTable)).toMatchObject([
+      { key: "replica", hubEpoch: 1 },
+    ])
+    expect(broadcast).not.toHaveBeenCalled()
+    await coordinator.promote(2)
+    expect(await coordinator.getStatus()).toMatchObject({ role: "hub", currentSeq: 2, hubEpoch: 2 })
+    expect(await db.select().from(replicaOutboxTable)).toEqual([])
+    expect(await db.select().from(appliedSyncOpsTable)).toHaveLength(2)
+    expect(await db.query.vocabItemsTable.findMany()).toMatchObject([
+      { id: item.id, reviewCount: 1 },
+    ])
+    expect(broadcast).toHaveBeenCalledExactlyOnceWith({ hubEpoch: 2, seq: 2, originNodeId: nodeId })
   })
 
   it("does not journal unchanged anchors or let a stale relocation revive a deletion", async () => {
@@ -500,6 +611,87 @@ describe("replica storage", () => {
     expect((await db.select().from(entriesTable))[0]?.readabilityContent).toBe("New")
   })
 
+  it("recovers on the same URL only once a retained fork allows the ahead cursor to rewind", async () => {
+    const hubUrl = "https://p1.example.org"
+    const nodeId = settings.getNodeId()
+    vi.stubEnv("SUHUI_AUTH_TOKEN", randomUUID())
+    store.set("replicaSyncConfig", {
+      role: "replica",
+      clusterServerId,
+      nodeId,
+      hubUrl,
+      failoverEnabled: true,
+      hubCandidates: [hubUrl],
+    })
+    const db = DBManager.getDB()
+    await db.insert(syncPeerStateTable).values({
+      key: "replica",
+      clusterServerId,
+      nodeId,
+      hubEpoch: 1,
+      lastAppliedSeq: 100,
+      updatedAt: Date.now(),
+    })
+    const hub = {
+      clusterServerId,
+      nodeId: originNodeId,
+      hubEpoch: 2,
+      minAvailableSeq: 98,
+      currentSeq: 98,
+      epochForks: [] as { epoch: number; forkSeq: number }[],
+    }
+    const cursors: number[] = []
+    vi.stubGlobal("fetch", async (url: string) => {
+      const { pathname, searchParams } = new URL(url)
+      switch (pathname) {
+        case "/api/cluster/status":
+          return Response.json({
+            data: { ...hub, role: "hub", seq: hub.currentSeq, hubUrl: null, failoverEnabled: true },
+          })
+        case "/api/replica/handshake":
+          return Response.json({ data: hub })
+        case "/api/auth/sse-ticket":
+          return Response.json({ data: { ticket: randomUUID() } })
+        case "/events":
+          return new Response("", { headers: { "Content-Type": "text/event-stream" } })
+        case "/api/replica/changes":
+          cursors.push(Number(searchParams.get("afterSeq")))
+          return Response.json({
+            data: { hubEpoch: hub.hubEpoch, fromSeq: 98, toSeq: 98, hasMore: false, changes: [] },
+          })
+        default:
+          throw new Error("Unexpected request: " + pathname)
+      }
+    })
+    const coordinator = new ReplicaCoordinator()
+    try {
+      coordinator.start(50)
+      await vi.waitFor(async () =>
+        expect(await coordinator.getStatus()).toMatchObject({
+          lastError: "RESYNC_REQUIRED",
+          hubEpoch: 1,
+          lastAppliedSeq: 100,
+        }),
+      )
+      expect(cursors).toEqual([])
+      hub.hubEpoch = 3
+      hub.epochForks = [
+        { epoch: 2, forkSeq: 98 },
+        { epoch: 3, forkSeq: 98 },
+      ]
+      await vi.waitFor(async () =>
+        expect(await coordinator.getStatus()).toMatchObject({
+          lastError: null,
+          hubEpoch: 3,
+          lastAppliedSeq: 98,
+        }),
+      )
+      expect(cursors).toEqual([98])
+    } finally {
+      await coordinator.stop()
+    }
+  })
+
   it("ReplicaCoordinator protects pending edits, commits the cursor with the whole page and rejects an expired baseline", async () => {
     const db = DBManager.getDB()
     const hubUrl = "http://127.0.0.1:41595"
@@ -515,9 +707,15 @@ describe("replica storage", () => {
       readabilityUpdatedAt: Date.now(),
     })
     const coordinator = new ReplicaCoordinator()
-    const hub = { clusterServerId, hubEpoch: 1, minAvailableSeq: 0, currentSeq: 2 }
+    const hub = {
+      clusterServerId,
+      hubEpoch: 2,
+      minAvailableSeq: 0,
+      currentSeq: 2,
+      epochForks: [{ epoch: 2, forkSeq: 0 }],
+    }
     const page = {
-      hubEpoch: 1,
+      hubEpoch: 2,
       fromSeq: 0,
       toSeq: 2,
       hasMore: false,
@@ -525,12 +723,20 @@ describe("replica storage", () => {
         {
           entity: "entries",
           entityKey: "article",
+          seq: 2,
+          originNodeId,
+          action: "upsert",
+          createdAt: Date.now(),
           row: { ...entry, read: false, title: "Changed" },
           hlc: clock.tick(),
         },
         {
           entity: "feeds",
           entityKey: "feed",
+          seq: 1,
+          originNodeId,
+          action: "upsert",
+          createdAt: Date.now(),
           row: { id: "feed", url: "https://example.org/rss" },
           hlc: clock.tick(),
         },
@@ -547,7 +753,8 @@ describe("replica storage", () => {
       )
       await expect(coordinator.pullChanges()).rejects.toThrow()
       expect(await db.select().from(feedsTable)).toHaveLength(0)
-      expect((await coordinator.getStatus()).lastAppliedSeq).toBe(0)
+      expect(await db.select().from(syncChangeLogTable)).toHaveLength(0)
+      expect(await coordinator.getStatus()).toMatchObject({ lastAppliedSeq: 0, hubEpoch: 1 })
       raw.exec("DROP TRIGGER interrupt_page")
       await coordinator.pullChanges()
       expect((await db.select().from(entriesTable))[0]).toMatchObject({
@@ -556,7 +763,18 @@ describe("replica storage", () => {
         readabilityContent: "Local",
       })
       expect(await db.select().from(replicaOutboxTable)).toHaveLength(2)
-      expect((await coordinator.getStatus()).lastAppliedSeq).toBe(2)
+      expect(await coordinator.getStatus()).toMatchObject({ lastAppliedSeq: 2, hubEpoch: 2 })
+      expect(
+        await db.select().from(syncChangeLogTable).orderBy(asc(syncChangeLogTable.seq)),
+      ).toEqual(page.changes.map(({ row, ...pointer }) => pointer).reverse())
+      hub.hubEpoch = page.hubEpoch = 3
+      hub.epochForks.push({ epoch: 3, forkSeq: 2 })
+      hub.minAvailableSeq = page.fromSeq = 2
+      page.changes = []
+      await coordinator.pullChanges()
+      expect(await coordinator.getStatus()).toMatchObject({ lastAppliedSeq: 2, hubEpoch: 3 })
+      hub.hubEpoch = 4
+      hub.epochForks.push({ epoch: 4, forkSeq: 2 })
       hub.minAvailableSeq = 3
       hub.currentSeq = 4
       await expect(coordinator.pullChanges()).rejects.toThrow("RESYNC_REQUIRED")

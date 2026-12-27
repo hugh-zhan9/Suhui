@@ -62,7 +62,7 @@ import {
   RemoteSyncError,
   remoteSyncApplicationService,
 } from "~/application/sync/remote-sync-service"
-import { replicaCoordinator } from "~/application/sync/replica-coordinator"
+import { hubAddress, replicaCoordinator } from "~/application/sync/replica-coordinator"
 import { activeRole } from "~/application/sync/replica-config"
 import {
   replicaPushApplier,
@@ -1352,6 +1352,13 @@ ${renderQrSvg(pairUri)}
       return
     }
 
+    if (method === "GET" && url.pathname === "/api/cluster/status") {
+      json(response, 200, {
+        data: await DBManager.runTrackedOperation(() => replicaCoordinator.clusterStatus()),
+      })
+      return
+    }
+
     if (url.pathname.startsWith("/api/replica/")) {
       if (activeRole !== "hub") {
         json(response, 404, { error: "NOT_A_HUB" })
@@ -1359,6 +1366,40 @@ ${renderQrSvg(pairUri)}
       }
       if (!canUseTranslation(request)) {
         requireRemoteAuth(response)
+        return
+      }
+      if (method === "POST" && url.pathname === "/api/replica/handover") {
+        // Changing the upstream also directs the shared token to that address.
+        if (!authResult.ok || authResult.kind !== "static") {
+          requireRemoteAuth(response)
+          return
+        }
+        const input = await readJsonBody<{
+          candidateNodeId: string
+          candidateUrl: string
+          expectedEpoch: number
+          lastAppliedSeq: number
+        }>(request)
+        if (
+          typeof input?.candidateNodeId !== "string" ||
+          !input.candidateNodeId.trim() ||
+          input.candidateNodeId === settingsApplicationService.getNodeId() ||
+          typeof input.candidateUrl !== "string" ||
+          !Number.isSafeInteger(input.expectedEpoch) ||
+          input.expectedEpoch < 1 ||
+          !Number.isSafeInteger(input.lastAppliedSeq) ||
+          input.lastAppliedSeq < 0
+        )
+          throw new ReplicaRequestError()
+        let candidateUrl: string
+        try {
+          candidateUrl = hubAddress(input.candidateUrl)
+        } catch {
+          throw new ReplicaRequestError()
+        }
+        const result = await replicaCoordinator.demote(candidateUrl, input)
+        if (result && "error" in result) json(response, 409, result)
+        else json(response, 200, { data: result })
         return
       }
       if (method === "GET" && url.pathname === "/api/replica/handshake") {

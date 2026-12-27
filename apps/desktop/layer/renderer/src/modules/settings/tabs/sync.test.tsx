@@ -43,6 +43,8 @@ describe("SettingSync", () => {
     const html = renderWithStatus({
       role: "standalone",
       enabled: false,
+      failoverEnabled: false,
+      hubCandidates: [],
       hasAuthToken: false,
       tokenSource: "none",
       clusterServerId: "cluster-1",
@@ -56,12 +58,15 @@ describe("SettingSync", () => {
     expect(html).toContain("单机模式（未启用双机同步）")
     expect(html).toContain("主机 (Hub)")
     expect(html).toContain("副本 (Replica)")
+    expect(html).not.toContain("自动选主容灾")
   })
 
   it("renders hub status with sequence and advertised endpoints", () => {
     const html = renderWithStatus({
       role: "hub",
       enabled: true,
+      failoverEnabled: true,
+      hubCandidates: ["http://192.168.1.10:3000", "http://192.168.1.11:3000"],
       hasAuthToken: true,
       tokenSource: "store",
       clusterServerId: "cluster-hub",
@@ -79,12 +84,17 @@ describe("SettingSync", () => {
     expect(html).toContain("http://192.168.1.10:3000")
     expect(html).toContain("http://100.64.0.2:3000")
     expect(html).toContain("导出同步基准备份")
+    expect(html).toContain("自动选主容灾")
+    expect(html).toContain("候选主机优先级列表")
+    expect(html).toContain("http://192.168.1.10:3000\nhttp://192.168.1.11:3000")
   })
 
   it("renders replica RESYNC_REQUIRED alert cleanly", () => {
     const html = renderWithStatus({
       role: "replica",
       enabled: true,
+      failoverEnabled: false,
+      hubCandidates: [],
       hubUrl: "http://100.64.0.2:3000",
       hasAuthToken: true,
       tokenSource: "store",
@@ -99,6 +109,7 @@ describe("SettingSync", () => {
     })
     expect(html).toContain("需要重新对齐基线")
     expect(html).toContain("待推送：3 条")
+    expect(html).toContain("自动选主容灾")
     expect(html).toContain("立即同步")
     expect(html).toContain("http://100.64.0.2:3000")
   })

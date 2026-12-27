@@ -5,7 +5,12 @@ import { IpcMethod, IpcService } from "electron-ipc-decorator"
 
 import { backupApplicationService } from "~/application/backup/service"
 import { settingsApplicationService } from "~/application/settings/service"
-import { hubAddress, replicaCoordinator } from "~/application/sync/replica-coordinator"
+import {
+  hubAddress,
+  hubCandidates,
+  replicaCoordinator,
+} from "~/application/sync/replica-coordinator"
+import { changeSyncRole } from "~/application/sync/sync-bridge"
 import { syncJournal } from "~/application/sync/sync-journal"
 import { store } from "~/lib/store"
 import { DBManager } from "~/manager/db"
@@ -41,6 +46,9 @@ export class SyncService extends IpcService {
       hubUrl?: string | null
       authToken?: string | null
       clusterServerId?: string | null
+      failoverEnabled?: boolean
+      hubCandidates?: string[]
+      failoverTimeoutMs?: number
     },
   ) {
     await DBManager.waitUntilUsable()
@@ -49,6 +57,13 @@ export class SyncService extends IpcService {
     const config = store.get("replicaSyncConfig")
     const runtime = getMainRuntime()
     const next = { ...config, role: input.role, nodeId }
+    if (input.failoverEnabled !== undefined) next.failoverEnabled = input.failoverEnabled
+    if (input.hubCandidates !== undefined) next.hubCandidates = hubCandidates(input.hubCandidates)
+    if (input.failoverTimeoutMs !== undefined) {
+      if (!Number.isSafeInteger(input.failoverTimeoutMs) || input.failoverTimeoutMs <= 0)
+        throw new Error("自动选主超时时间无效")
+      next.failoverTimeoutMs = input.failoverTimeoutMs
+    }
     if (input.hubUrl !== undefined)
       next.hubUrl = input.hubUrl?.trim() ? hubAddress(input.hubUrl.trim()) : null
     if (input.clusterServerId !== undefined)
@@ -60,12 +75,15 @@ export class SyncService extends IpcService {
       next.encryptedHubToken = token ? runtime.encryptSecret(token) : null
     }
     await replicaCoordinator.stop()
-    store.set("replicaSyncConfig", next)
-    if (input.role === "hub") {
-      if (config?.role !== "hub") await syncJournal.bumpHubEpoch()
-      else await syncJournal.ensureHubState()
-    }
-    replicaCoordinator.start()
+    await changeSyncRole(async () => {
+      const previous = store.get("replicaSyncConfig")?.role
+      store.set("replicaSyncConfig", next)
+      if (input.role === "hub") {
+        if (previous !== "hub") await syncJournal.bumpHubEpoch()
+        else await syncJournal.ensureHubState()
+      }
+      replicaCoordinator.start()
+    })
     return this.getStatus(_ctx)
   }
 

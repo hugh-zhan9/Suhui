@@ -25,6 +25,7 @@ export interface SuhuiServerOptions {
   host?: string
   port?: number
   refreshIntervalMs?: number
+  checkIntervalMs?: number
   startupRefreshDelayMs?: number
   staticWebDir?: string
   secretKey?: string
@@ -190,7 +191,6 @@ export async function startSuhuiServer(
   try {
     await DBManager.init()
     await backupApplicationService.recoverPendingMainSettings()
-    replicaCoordinator.start()
     const webRoot = staticWebDir ? path.resolve(staticWebDir) : undefined
     const remoteHtml = webRoot && path.join(webRoot, "remote.html")
     const useStaticWeb = webRoot && remoteHtml && existsSync(remoteHtml)
@@ -208,6 +208,7 @@ export async function startSuhuiServer(
         }
       },
     })
+    replicaCoordinator.start(options.checkIntervalMs)
     if (refreshIntervalMs > 0) {
       const refresh = (source: "startup-auto" | "interval-auto") => {
         void runRefresh(source).catch((error) =>

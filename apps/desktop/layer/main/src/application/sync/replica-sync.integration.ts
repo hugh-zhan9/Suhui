@@ -47,16 +47,12 @@ vi.mock("@suhui/database/db", async () => {
   }
 })
 
-export async function exerciseReplica(pgUrl?: string) {
-  const main = fileURLToPath(new URL("../../../", import.meta.url))
-  const dir = await mkdtemp(join(main, ".replica-"))
-  const outfile = join(dir, "hub.mjs")
-  const token = randomUUID()
-  const server = resolve(main, "../../../server")
+const main = fileURLToPath(new URL("../../../", import.meta.url))
+export async function bundleReplicaFixture(entry: string, outfile: string) {
   await build({
-    entryPoints: [join(main, "src/application/sync/replica-hub.fixture.ts")],
+    entryPoints: [entry],
     outfile,
-    tsconfig: join(server, "tsconfig.json"),
+    tsconfig: resolve(main, "../../../server/tsconfig.json"),
     bundle: true,
     platform: "node",
     target: "node22",
@@ -68,6 +64,13 @@ export async function exerciseReplica(pgUrl?: string) {
       js: 'import {createRequire as makeRequire} from "node:module";const require=makeRequire(import.meta.url);',
     },
   })
+}
+
+export async function exerciseReplica(pgUrl?: string) {
+  const dir = await mkdtemp(join(main, ".replica-"))
+  const outfile = join(dir, "hub.mjs")
+  const token = randomUUID()
+  await bundleReplicaFixture(join(main, "src/application/sync/replica-hub.fixture.ts"), outfile)
   const hub = fork(outfile, [join(dir, "hub"), token], {
     execArgv: [],
     env: {

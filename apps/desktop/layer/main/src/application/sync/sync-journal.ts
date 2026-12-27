@@ -5,10 +5,10 @@ import {
   syncChangeLogTable as log,
   syncPeerStateTable as peers,
 } from "@suhui/database/schemas/index"
-import { asc, eq, gt, sql } from "drizzle-orm"
+import { and, asc, eq, gt, like, lte, sql } from "drizzle-orm"
 
 import { settingsApplicationService as settings } from "../settings/service"
-import { nodeClock } from "./replica-config"
+import { isReplica, nodeClock } from "./replica-config"
 import {
   type Change,
   entityOrder,
@@ -24,6 +24,7 @@ export const runWithoutSyncRecording = <T>(fn: () => T) => suppressed.run(true, 
 export const recordingSuppressed = () => suppressed.getStore() === true
 
 type JournalEvent = { seq: number; hubEpoch: number; originNodeId: string }
+type EpochFork = { epoch: number; forkSeq: number }
 
 export class SyncJournalService {
   broadcast?: (event: JournalEvent) => void
@@ -76,7 +77,7 @@ export class SyncJournalService {
       )
     }
     if (Math.floor(currentSeq / 10000) !== Math.floor((currentSeq - changes.length) / 10000))
-      await this.compactJournal({}, db)
+      await this.compactJournal({ watermark: currentSeq }, db)
     return { seq: currentSeq, hubEpoch, originNodeId: changes.at(-1)!.originNodeId ?? clock.nodeId }
   }
 
@@ -121,26 +122,129 @@ export class SyncJournalService {
     return { hubEpoch, fromSeq: afterSeq, toSeq, hasMore: toSeq < currentSeq, changes }
   }
 
-  async compactJournal({ retainCount = 50000 } = {}, db = getMainDB()) {
-    await db.delete(log)
-      .where(sql`${log.seq} <= (SELECT current_seq FROM sync_peer_state WHERE key='hub') - ${retainCount}
+  async mirrorPage(
+    { changes, fromSeq, toSeq }: { changes: Change[]; fromSeq: number; toSeq: number },
+    db: MainDb,
+  ) {
+    if (!changes.length) return
+    await db
+      .insert(log)
+      .values(
+        changes.map(({ seq, entity, entityKey, action, createdAt, originNodeId, hlc }) => ({
+          seq,
+          entity,
+          entityKey,
+          action,
+          createdAt,
+          originNodeId,
+          hlc,
+        })),
+      )
+      .onConflictDoUpdate({
+        target: log.seq,
+        set: {
+          entity: sql`excluded.entity`,
+          entityKey: sql`excluded.entity_key`,
+          action: sql`excluded.action`,
+          createdAt: sql`excluded.created_at`,
+          originNodeId: sql`excluded.origin_node_id`,
+          hlc: sql`excluded.hlc`,
+        },
+      })
+    if (Math.floor(toSeq / 10000) !== Math.floor(fromSeq / 10000))
+      await this.compactJournal({ watermark: toSeq }, db)
+  }
+
+  async compactJournal(
+    { retainCount = 50000, watermark }: { retainCount?: number; watermark?: number } = {},
+    db = getMainDB(),
+  ) {
+    const cutoff =
+      watermark !== undefined
+        ? watermark - retainCount
+        : isReplica()
+          ? sql`(SELECT last_applied_seq FROM sync_peer_state WHERE key='replica') - ${retainCount}`
+          : sql`(SELECT current_seq FROM sync_peer_state WHERE key='hub') - ${retainCount}`
+    await db.delete(log).where(sql`${log.seq} <= ${cutoff}
       AND EXISTS (SELECT 1 FROM sync_change_log newer WHERE newer.entity = ${log.entity}
       AND newer.entity_key = ${log.entityKey} AND newer.seq > ${log.seq})`)
   }
 
+  async saveForks(db: MainDb, forks: EpochFork[]) {
+    const clusterServerId = settings.getServerId()
+    const nodeId = settings.getNodeId()
+    const updatedAt = Date.now()
+    await db
+      .insert(peers)
+      .values(
+        forks.map(({ epoch, forkSeq }) => ({
+          key: "epoch:" + epoch,
+          clusterServerId,
+          nodeId,
+          updatedAt,
+          hubEpoch: epoch,
+          currentSeq: forkSeq,
+        })),
+      )
+      .onConflictDoUpdate({
+        target: peers.key,
+        set: { clusterServerId, nodeId, updatedAt, currentSeq: sql`excluded.current_seq` },
+      })
+    const cutoff = forks.at(-1)!.epoch - 64
+    if (cutoff > 0)
+      await db.delete(peers).where(and(like(peers.key, "epoch:%"), lte(peers.hubEpoch, cutoff)))
+  }
+
+  async clearHistory(db: MainDb) {
+    await db.delete(log)
+    await db.delete(peers).where(like(peers.key, "epoch:%"))
+  }
+
+  async history(currentSeq: number, hubEpoch: number) {
+    const db = getMainDB()
+    const [first] = await db.select({ seq: log.seq }).from(log).orderBy(asc(log.seq)).limit(1)
+    const epochForks = await db
+      .select({ epoch: peers.hubEpoch, forkSeq: peers.currentSeq })
+      .from(peers)
+      .where(
+        and(
+          like(peers.key, "epoch:%"),
+          eq(peers.clusterServerId, settings.getServerId()),
+          lte(peers.hubEpoch, hubEpoch),
+        ),
+      )
+      .orderBy(asc(peers.hubEpoch))
+    return { minAvailableSeq: first ? first.seq - 1 : currentSeq, epochForks }
+  }
+
+  resumeSeq(
+    oldEpoch: number,
+    seq: number,
+    hub: {
+      hubEpoch: number
+      seq: number
+      minAvailableSeq: number
+      epochForks: EpochFork[]
+    },
+  ) {
+    if (hub.hubEpoch < oldEpoch) return null
+    if (hub.hubEpoch > oldEpoch) {
+      const forks = hub.epochForks.filter(({ epoch }) => epoch > oldEpoch && epoch <= hub.hubEpoch)
+      if (!forks.length) return null
+      const safeForkSeq = Math.min(...forks.map(({ forkSeq }) => forkSeq))
+      seq = Math.min(seq, safeForkSeq)
+    }
+    return seq >= hub.minAvailableSeq && seq <= hub.seq ? seq : null
+  }
+
   async getHandshakeInfo() {
     const { clusterServerId, nodeId, hubEpoch, currentSeq } = await this.ensureHubState()
-    const [first] = await getMainDB()
-      .select({ seq: log.seq })
-      .from(log)
-      .orderBy(asc(log.seq))
-      .limit(1)
     return {
       clusterServerId,
       nodeId,
       hubEpoch,
       currentSeq,
-      minAvailableSeq: first ? first.seq - 1 : currentSeq,
+      ...(await this.history(currentSeq, hubEpoch)),
       serverTime: Date.now(),
     }
   }
@@ -156,7 +260,7 @@ export class SyncJournalService {
         currentSeq: 0,
       })
       .where(eq(peers.key, "hub"))
-    await db.delete(log)
+    await this.clearHistory(db)
   }
 }
 

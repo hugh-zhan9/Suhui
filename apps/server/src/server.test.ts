@@ -62,6 +62,9 @@ it("serves the reader API, rejects a locked directory, and preserves SQLite afte
   expect(await getJson(baseUrl, "/api/capabilities")).toMatchObject({
     data: { desktopHosted: false, pdfExport: false },
   })
+  expect(await getJson(baseUrl, "/api/cluster/status")).toMatchObject({
+    data: { role: "standalone", hubEpoch: 0, seq: 0, failoverEnabled: false },
+  })
   expect(await getJson(baseUrl, "/api/bootstrap")).toMatchObject({
     data: { subscriptions: [], feeds: [], unread: [], collections: [] },
   })

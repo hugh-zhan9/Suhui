@@ -52,6 +52,7 @@ export type Change = Pointer & {
   hlc: string
   originNodeId: string
   seq: number
+  createdAt: number
   row: SyncRow | null
 }
 export const entityOrder: SyncEntity[] = [...(Object.keys(tables) as TableEntity[]), "settings"]

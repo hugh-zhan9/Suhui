@@ -80,6 +80,25 @@ export function opEntity(type: string): SyncEntity {
 type Write = Pointer & { opType?: string; payload?: SyncRow; baseUpdatedAt?: number }
 const scope = new AsyncLocalStorage<{ tx: MainDb; changes: Write[] }>()
 let schedulePush: (() => void) | undefined
+const writes = new Set<Promise<unknown>>()
+let switching: Promise<void> | undefined
+
+// Drain admitted transactions before comparing the handover cursor. New writes
+// must select their recorder under the new role, including on PostgreSQL.
+export async function changeSyncRole<T>(change: () => Promise<T>): Promise<T> {
+  while (switching) await switching
+  let release!: () => void
+  switching = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  try {
+    await Promise.allSettled(writes)
+    return await change()
+  } finally {
+    switching = undefined
+    release()
+  }
+}
 
 export function configureSyncWrites(flush?: () => void) {
   schedulePush = flush
@@ -99,6 +118,7 @@ export function configureSyncWrites(flush?: () => void) {
         return []
       }
       return syncTransaction(async (tx, changes) => {
+        const role = activeRole
         const query = build(tx)
         const { deletedAt } = getTableColumns(table)
         const fields = keyColumns(entity)
@@ -260,13 +280,13 @@ export function configureSyncWrites(flush?: () => void) {
 export async function syncTransaction<T>(
   fn: (tx: MainDb, changes: Write[]) => Promise<T>,
 ): Promise<T> {
-  if (activeRole === "standalone") return runInMainTransaction((tx) => fn(tx, []))
   const current = scope.getStore()
   if (current) return fn(current.tx, current.changes)
+  while (switching) await switching
   const role = activeRole
   const changes: Write[] = []
   let event: Awaited<ReturnType<typeof syncJournal.recordChanges>>
-  const result = await DBManager.runTrackedOperation(() =>
+  const write = DBManager.runTrackedOperation(() =>
     runInMainTransaction(async (tx) => {
       const value = await scope.run({ tx, changes }, () => fn(tx, changes))
       if (!changes.length || recordingSuppressed()) return value
@@ -308,9 +328,15 @@ export async function syncTransaction<T>(
       return value
     }),
   )
-  if (event) syncJournal.broadcast?.(event)
-  if (role === "replica" && changes.length && !recordingSuppressed()) schedulePush?.()
-  return result
+  writes.add(write)
+  try {
+    const result = await write
+    if (event) syncJournal.broadcast?.(event)
+    if (role === "replica" && changes.length && !recordingSuppressed()) schedulePush?.()
+    return result
+  } finally {
+    writes.delete(write)
+  }
 }
 
 export async function recordSettings(payload: {

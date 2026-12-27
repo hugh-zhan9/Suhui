@@ -23,6 +23,9 @@ export type StoredTranslationProviderConfig = {
 export type ReplicaSyncRole = "standalone" | "hub" | "replica"
 export type StoredReplicaSyncConfig = {
   role: ReplicaSyncRole
+  failoverEnabled?: boolean
+  hubCandidates?: string[]
+  failoverTimeoutMs?: number
   hubUrl?: string | null
   encryptedHubToken?: string | null
   clusterServerId?: string | null

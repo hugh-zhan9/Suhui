@@ -15,7 +15,7 @@ import { store } from "~/lib/store"
 import { mergeFeedReadability, settingsApplicationService } from "../settings/service"
 import { computeTranslationSourceHash } from "../translation/source-hash"
 import { vocabApplicationService } from "../vocab/service"
-import { compareHlc, nodeClock } from "./replica-config"
+import { activeRole, compareHlc, nodeClock } from "./replica-config"
 import { opEntity, type ReplicaPushOp, syncTransaction } from "./sync-bridge"
 import {
   applySettings,
@@ -78,7 +78,7 @@ async function resolveWord(db: MainDb, id: string, payload: SyncRow) {
 }
 
 export class ReplicaPushApplier {
-  async apply(input: PushBatch) {
+  async apply(input: PushBatch, local?: { db: MainDb; changes: Pointer[] }) {
     if (
       !input?.originNodeId ||
       typeof input.originNodeId !== "string" ||
@@ -86,53 +86,72 @@ export class ReplicaPushApplier {
       input.ops.length > 200
     )
       throw new ReplicaRequestError()
-    const changes: Pointer[] = []
+    const changes: Pointer[] = local?.changes ?? []
     const settings: SyncSettings = {}
     const results: PushResult[] = []
+    const applyBatch = async (db: MainDb) => {
+      if (!local && activeRole !== "hub") throw new ReplicaRequestError(404, "NOT_A_HUB")
+      const state = await syncJournal.ensureHubState(db)
+      if (state.clusterServerId !== input.clusterServerId || state.hubEpoch !== input.hubEpoch)
+        throw new ReplicaRequestError(409, "RESYNC_REQUIRED")
+      const clock = nodeClock()
+      for (const op of input.ops) {
+        if (
+          typeof op?.opType !== "string" ||
+          !op?.opId ||
+          typeof op.opId !== "string" ||
+          !op.entityKey ||
+          typeof op.entityKey !== "string" ||
+          !op.payload ||
+          typeof op.payload !== "object" ||
+          Array.isArray(op.payload) ||
+          !/^\d{13}-\d{4}-.+$/.test(op.hlc)
+        )
+          throw new ReplicaRequestError()
+        const [inserted] = await db
+          .insert(appliedSyncOpsTable)
+          .values({ opId: op.opId, appliedAt: Date.now() })
+          .onConflictDoNothing()
+          .returning()
+        const result: PushResult = {
+          opId: op.opId,
+          status: inserted ? "applied" : "duplicate",
+          latestSeq: state.currentSeq,
+        }
+        results.push(result)
+        if (!inserted) {
+          if (op.opType.startsWith("vocab."))
+            result.canonicalId = (await resolveWord(db, op.entityKey, op.payload))?.id
+          continue
+        }
+        clock.receive(op.hlc)
+        const start = changes.length
+        if (local) {
+          // The outbox and its mutation committed together. Publish the live
+          // row without applying a review or creating a conflict copy twice.
+          changes.push({
+            entity: opEntity(op.opType),
+            entityKey: op.entityKey,
+            action:
+              op.opType.endsWith(".delete") || op.payload.deletedAt != null || op.payload.removed
+                ? "delete"
+                : "upsert",
+          })
+        } else await this.applyOp(db, op, result, changes, settings)
+        for (const change of changes.slice(start)) {
+          change.originNodeId = input.originNodeId
+          change.hlc ??= op.hlc
+        }
+        result.latestSeq += changes.length
+      }
+    }
+    if (local) {
+      await applyBatch(local.db)
+      return { results }
+    }
     const event = await runWithoutSyncRecording(() =>
       syncTransaction(async (db) => {
-        const state = await syncJournal.ensureHubState(db)
-        if (state.clusterServerId !== input.clusterServerId || state.hubEpoch !== input.hubEpoch)
-          throw new ReplicaRequestError(409, "RESYNC_REQUIRED")
-        const clock = nodeClock()
-        for (const op of input.ops) {
-          if (
-            typeof op?.opType !== "string" ||
-            !op?.opId ||
-            typeof op.opId !== "string" ||
-            !op.entityKey ||
-            typeof op.entityKey !== "string" ||
-            !op.payload ||
-            typeof op.payload !== "object" ||
-            Array.isArray(op.payload) ||
-            !/^\d{13}-\d{4}-.+$/.test(op.hlc)
-          )
-            throw new ReplicaRequestError()
-          const [inserted] = await db
-            .insert(appliedSyncOpsTable)
-            .values({ opId: op.opId, appliedAt: Date.now() })
-            .onConflictDoNothing()
-            .returning()
-          const result: PushResult = {
-            opId: op.opId,
-            status: inserted ? "applied" : "duplicate",
-            latestSeq: state.currentSeq,
-          }
-          results.push(result)
-          if (!inserted) {
-            if (op.opType.startsWith("vocab."))
-              result.canonicalId = (await resolveWord(db, op.entityKey, op.payload))?.id
-            continue
-          }
-          clock.receive(op.hlc)
-          const start = changes.length
-          await this.applyOp(db, op, result, changes, settings)
-          for (const change of changes.slice(start)) {
-            change.originNodeId = input.originNodeId
-            change.hlc ??= op.hlc
-          }
-          result.latestSeq += changes.length
-        }
+        await applyBatch(db)
         return syncJournal.recordChanges(changes, db)
       }),
     )

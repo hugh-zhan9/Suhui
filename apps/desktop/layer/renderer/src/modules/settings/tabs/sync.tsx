@@ -1,15 +1,16 @@
 import { Button } from "@suhui/components/ui/button/index.js"
 import { Input } from "@suhui/components/ui/input/Input.js"
+import { TextArea } from "@suhui/components/ui/input/TextArea.js"
 import { Label } from "@suhui/components/ui/label/index.jsx"
 import { SegmentGroup, SegmentItem } from "@suhui/components/ui/segment/index.jsx"
 import { cn } from "@suhui/utils/utils"
 import { useQuery } from "@tanstack/react-query"
-import { useEffect, useState } from "react"
+import { useState } from "react"
 
 import { ipcServices } from "~/lib/client"
 import { toast } from "~/lib/toast"
 
-import { SettingDescription } from "../control"
+import { SettingDescription, SettingSwitch } from "../control"
 import { SettingItemGroup } from "../section"
 
 export type ReplicaSyncRole = "standalone" | "hub" | "replica"
@@ -17,6 +18,8 @@ export type ReplicaSyncRole = "standalone" | "hub" | "replica"
 export type ReplicaSyncStatus = {
   role: ReplicaSyncRole
   enabled: boolean
+  failoverEnabled: boolean
+  hubCandidates: string[]
   hubUrl?: string | null
   hasAuthToken: boolean
   tokenSource?: "env" | "store" | "none"
@@ -37,6 +40,8 @@ type SyncIpc = {
   getStatus: () => Promise<ReplicaSyncStatus>
   updateConfig: (input: {
     role: ReplicaSyncRole
+    failoverEnabled?: boolean
+    hubCandidates?: string[]
     hubUrl?: string | null
     authToken?: string | null
     clusterServerId?: string | null
@@ -126,25 +131,23 @@ export const SettingSync = () => {
     },
   })
 
-  const [role, setRole] = useState<ReplicaSyncRole>(() => status?.role ?? "standalone")
-  const [hubUrl, setHubUrl] = useState(() => status?.hubUrl ?? "")
+  const [roleDraft, setRole] = useState<ReplicaSyncRole>()
+  const [urlDraft, setHubUrl] = useState<string>()
+  const [failoverDraft, setFailoverEnabled] = useState<boolean>()
+  const [candidatesDraft, setCandidates] = useState<string>()
+  const role = roleDraft ?? status?.role ?? "standalone"
+  const hubUrl = urlDraft ?? status?.hubUrl ?? ""
+  const failoverEnabled = failoverDraft ?? status?.failoverEnabled ?? false
+  const candidates = candidatesDraft ?? status?.hubCandidates.join("\n") ?? ""
   const [authToken, setAuthToken] = useState("")
-  const [clusterServerId, setClusterServerId] = useState(() => status?.clusterServerId ?? "")
+  const [clusterDraft, setClusterServerId] = useState<string>()
+  const clusterServerId = clusterDraft ?? status?.clusterServerId ?? ""
   const [showAdvancedClusterId, setShowAdvancedClusterId] = useState(false)
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
   const [syncing, setSyncing] = useState(false)
   const [exporting, setExporting] = useState(false)
   const [probeSummary, setProbeSummary] = useState<string | null>(null)
-  const [initialized, setInitialized] = useState(() => Boolean(status))
-
-  useEffect(() => {
-    if (!status || initialized) return
-    setRole(status.role)
-    setHubUrl(status.hubUrl ?? "")
-    setClusterServerId(status.clusterServerId ?? "")
-    setInitialized(true)
-  }, [status, initialized])
 
   const tokenPlaceholder =
     status?.tokenSource === "env"
@@ -179,6 +182,13 @@ export const SettingSync = () => {
     setSaving(true)
     try {
       const payload: Parameters<SyncIpc["updateConfig"]>[0] = { role }
+      if (role !== "standalone") {
+        payload.failoverEnabled = failoverEnabled
+        payload.hubCandidates = candidates
+          .split("\n")
+          .map((url) => url.trim())
+          .filter(Boolean)
+      }
       if (role === "replica") {
         payload.hubUrl = trimmedHubUrl
       } else if (role === "standalone") {
@@ -193,12 +203,14 @@ export const SettingSync = () => {
 
       const next = await syncIpc.updateConfig(payload)
       setAuthToken("")
-      setRole(next.role)
-      setHubUrl(next.hubUrl ?? "")
-      setClusterServerId(next.clusterServerId ?? "")
       setProbeSummary(null)
       toast.success(`已保存并切换到${ROLE_LABELS[next.role]}`)
       await refetch()
+      setRole(undefined)
+      setHubUrl(undefined)
+      setClusterServerId(undefined)
+      setFailoverEnabled(undefined)
+      setCandidates(undefined)
     } catch (error) {
       toast.error("保存同步配置失败", {
         description: error instanceof Error ? error.message : String(error),
@@ -402,6 +414,33 @@ export const SettingSync = () => {
           Tailscale，进入任一局域网即可自动无缝切换。
         </SettingDescription>
       </SettingItemGroup>
+
+      {role !== "standalone" && (
+        <SettingItemGroup>
+          <SettingSwitch
+            label="自动选主容灾（Auto-Failover）"
+            checked={failoverEnabled}
+            onCheckedChange={setFailoverEnabled}
+          />
+          {failoverEnabled && (
+            <div className="space-y-1.5">
+              <Label htmlFor="sync-hub-candidates">候选主机优先级列表</Label>
+              <TextArea
+                id="sync-hub-candidates"
+                rows={3}
+                className="resize-y font-mono text-xs"
+                placeholder={"http://192.168.1.10:41595\nhttp://192.168.1.11:41595"}
+                value={candidates}
+                onChange={(event) => setCandidates(event.target.value)}
+              />
+              <SettingDescription>
+                每行一个 URL，按优先级从高到低排列。各节点使用相同的列表和共享静态令牌。
+                候选主机需开启远程访问，未列入的副本只跟随当前主机。
+              </SettingDescription>
+            </div>
+          )}
+        </SettingItemGroup>
+      )}
 
       {role === "standalone" && (
         <SettingItemGroup>

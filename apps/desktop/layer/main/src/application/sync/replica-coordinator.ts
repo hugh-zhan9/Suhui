@@ -1,13 +1,14 @@
 import { setTimeout as delay } from "node:timers/promises"
 
-import { getMainDB, runInMainTransaction } from "@suhui/database/db.main"
+import { getMainDB, type MainDb, runInMainTransaction } from "@suhui/database/db.main"
 import {
   replicaOutboxTable as outbox,
+  syncChangeLogTable as log,
   syncPeerStateTable as peers,
   vocabContextsTable as contexts,
   vocabItemsTable as words,
 } from "@suhui/database/schemas/index"
-import { and, asc, eq, inArray, sql } from "drizzle-orm"
+import { and, asc, eq, gt, inArray, sql } from "drizzle-orm"
 
 import { store } from "~/lib/store"
 import { DBManager } from "~/manager/db"
@@ -15,13 +16,15 @@ import { getStaticToken } from "~/remote/auth"
 import { getMainRuntime } from "~/runtime/registry"
 
 import { settingsApplicationService } from "../settings/service"
-import { isReplica, nodeClock } from "./replica-config"
-import type { PushResult } from "./replica-push-applier"
-import { configureSyncWrites, opEntity } from "./sync-bridge"
+import { FailoverElector } from "./failover-elector"
+import { activeRole, isReplica, nodeClock } from "./replica-config"
+import { replicaPushApplier, ReplicaRequestError, type PushResult } from "./replica-push-applier"
+import { changeSyncRole, configureSyncWrites, opEntity } from "./sync-bridge"
 import {
   applySettings,
   entityOrder,
   keyCondition,
+  type Pointer,
   putRow,
   type SyncSettings,
   syncTable,
@@ -35,7 +38,30 @@ const offline = "主机 A 当前离线，暂无法拉取新内容，已缓存内
 const pollInterval = 30_000
 const retryDelay = (n: number) => Math.min(60_000, 2000 * 2 ** n)
 const replica = () => eq(peers.key, "replica")
-const peer = async () => (await getMainDB().select().from(peers).where(replica()))[0]
+const replicaAt = (clusterServerId: string, epoch: number, seq: number) =>
+  and(
+    replica(),
+    eq(peers.clusterServerId, clusterServerId),
+    eq(peers.hubEpoch, epoch),
+    eq(peers.lastAppliedSeq, seq),
+  )
+const peer = async (db = getMainDB()) => (await db.select().from(peers).where(replica()))[0]
+const pendingBatch = (db: MainDb) =>
+  db
+    .select()
+    .from(outbox)
+    .where(eq(outbox.status, "pending"))
+    .orderBy(asc(outbox.createdAt), asc(outbox.hlc))
+    .limit(100)
+const pushOps = (batch: (typeof outbox.$inferSelect)[]) =>
+  batch.map(({ opId, opType, entityKey, payloadJson, hlc, baseUpdatedAt }) => ({
+    opId,
+    opType,
+    entityKey,
+    payload: JSON.parse(payloadJson),
+    hlc,
+    baseUpdatedAt,
+  }))
 
 export class HubOfflineError extends Error {
   constructor(cause?: unknown) {
@@ -55,6 +81,10 @@ export function hubAddress(url?: string | null) {
   )
     throw new Error("主机地址无效")
   return parsed.href.replace(/\/$/, "")
+}
+
+export function hubCandidates(urls: string[]) {
+  return [...new Set(urls.map((url) => hubAddress(url.trim())))]
 }
 
 async function request<T>(
@@ -91,6 +121,8 @@ async function request<T>(
 }
 
 export class ReplicaCoordinator {
+  private elector?: FailoverElector
+  private resume?: NodeJS.Immediate
   private controller?: AbortController
   private poll?: NodeJS.Timeout
   private flush?: NodeJS.Timeout
@@ -120,21 +152,42 @@ export class ReplicaCoordinator {
     return lastSyncedAt == null ? null : Math.max(0, Date.now() - lastSyncedAt)
   }
 
-  start() {
+  start(checkIntervalMs?: number) {
+    const config = store.get("replicaSyncConfig")
+    if (
+      config?.role !== "standalone" &&
+      config?.failoverEnabled &&
+      config.hubCandidates?.length &&
+      !this.elector
+    ) {
+      this.elector = new FailoverElector(
+        this,
+        hubCandidates(config.hubCandidates),
+        config.failoverTimeoutMs,
+        checkIntervalMs,
+      )
+      this.elector.schedule()
+    }
+    if (config?.role === "hub" || config?.role === "replica") {
+      DBManager.registerCutoverParticipant("replica", {
+        quiesce: () => this.pause(),
+        resume: () => {
+          this.resume = setImmediate(() => this.start(checkIntervalMs))
+        },
+      })
+    }
+    this.activateRole()
+  }
+
+  private activateRole() {
     this.lastError = null
     configureSyncWrites(() => this.scheduleFlush())
-    if (!isReplica() || this.controller) return
     this.paused = false
+    if (!isReplica() || this.controller) return
     this.resync = false
     this.pullQueued = false
     this.lastPullAt = null
     if (!store.get("replicaSyncConfig")?.hubUrl) return
-    DBManager.registerCutoverParticipant("replica", {
-      quiesce: () => this.pause(),
-      resume: () => {
-        setImmediate(() => this.start())
-      },
-    })
     this.controller = new AbortController()
     this.poll = setInterval(() => this.background(), pollInterval)
     this.poll.unref()
@@ -143,6 +196,13 @@ export class ReplicaCoordinator {
   }
 
   private async pause() {
+    clearImmediate(this.resume)
+    await this.elector?.stop()
+    this.elector = undefined
+    await changeSyncRole(() => this.stopReplica())
+  }
+
+  private async stopReplica() {
     this.paused = true
     clearInterval(this.poll)
     clearTimeout(this.flush)
@@ -154,6 +214,166 @@ export class ReplicaCoordinator {
   async stop() {
     DBManager.unregisterCutoverParticipant("replica")
     await this.pause()
+  }
+
+  get hubUrl() {
+    return store.get("replicaSyncConfig")?.hubUrl ?? null
+  }
+
+  get requiresResync() {
+    return this.resync
+  }
+
+  private follow(hubUrl: string | null) {
+    store.set("replicaSyncConfig", { ...store.get("replicaSyncConfig"), role: "replica", hubUrl })
+    this.activateRole()
+  }
+
+  async redirect(url: string) {
+    await changeSyncRole(async () => {
+      if (!isReplica()) return
+      await this.stopReplica()
+      this.follow(url)
+    })
+  }
+
+  async demote(
+    url: string | null,
+    target:
+      | { expectedEpoch: number; lastAppliedSeq: number }
+      | { hubEpoch: number; higherPriority: boolean },
+  ) {
+    return changeSyncRole(async () => {
+      const result = await DBManager.runTrackedOperation(() =>
+        runInMainTransaction(async (tx) => {
+          if (activeRole !== "hub" || this.paused) throw new ReplicaRequestError(404, "NOT_A_HUB")
+          const { hubEpoch, currentSeq, clusterServerId, nodeId } =
+            await syncJournal.ensureHubState(tx)
+          // Fencing stops hub writes immediately. Keep the old cursor until
+          // pull validates the new hub's forks, even if no hub is online yet.
+          let newEpoch = hubEpoch
+          if ("expectedEpoch" in target) {
+            if (hubEpoch !== target.expectedEpoch)
+              throw new ReplicaRequestError(409, "EPOCH_MISMATCH")
+            if (currentSeq !== target.lastAppliedSeq) return { error: "NOT_CAUGHT_UP", currentSeq }
+            newEpoch = hubEpoch + 1
+            await syncJournal.saveForks(tx, [{ epoch: newEpoch, forkSeq: currentSeq }])
+          } else {
+            if (
+              target.hubEpoch < hubEpoch ||
+              (target.hubEpoch === hubEpoch && !target.higherPriority)
+            )
+              return
+          }
+          const now = Date.now()
+          const state = {
+            clusterServerId,
+            nodeId,
+            hubEpoch: newEpoch,
+            lastAppliedSeq: currentSeq,
+            lastSyncedAt: now,
+            lastError: null,
+            updatedAt: now,
+          }
+          await tx
+            .insert(peers)
+            .values({ key: "replica", ...state })
+            .onConflictDoUpdate({ target: peers.key, set: state })
+          return { newEpoch, finalSeq: currentSeq, clusterServerId }
+        }),
+      )
+      if (result && "newEpoch" in result) this.follow(url)
+      return result
+    })
+  }
+
+  async promote(newEpoch: number, handover?: { seq: number; request: () => Promise<boolean> }) {
+    await changeSyncRole(async () => {
+      if (!isReplica() || this.resync) return
+      const nodeId = settingsApplicationService.getNodeId()
+      const clusterServerId = settingsApplicationService.getServerId()
+      if (handover) {
+        if (!this.connected || this.pendingPulls) return
+        const status = await this.getStatus()
+        if (
+          status.pendingCount ||
+          status.lastAppliedSeq !== handover.seq ||
+          status.hubEpoch !== newEpoch - 1 ||
+          !(await handover.request())
+        )
+          return
+      }
+      await this.stopReplica()
+      try {
+        const event = await DBManager.runTrackedOperation(() =>
+          runInMainTransaction(async (tx) => {
+            const state = await peer(tx)
+            if (!state || state.clusterServerId !== clusterServerId)
+              throw new Error("RESYNC_REQUIRED")
+            const hubEpoch = Math.max(state.hubEpoch + 1, newEpoch)
+            const currentSeq = handover?.seq ?? state.lastAppliedSeq
+            await syncJournal.saveForks(tx, [{ epoch: hubEpoch, forkSeq: currentSeq }])
+            const hub = { clusterServerId, nodeId, hubEpoch, currentSeq, updatedAt: Date.now() }
+            await tx
+              .insert(peers)
+              .values({ key: "hub", ...hub })
+              .onConflictDoUpdate({ target: peers.key, set: hub })
+            const changes: Pointer[] = []
+            while (!handover) {
+              const batch = await pendingBatch(tx)
+              if (!batch.length) break
+              await replicaPushApplier.apply(
+                { originNodeId: nodeId, clusterServerId, hubEpoch, ops: pushOps(batch) },
+                { db: tx, changes },
+              )
+              await tx.delete(outbox).where(
+                inArray(
+                  outbox.opId,
+                  batch.map((row) => row.opId),
+                ),
+              )
+            }
+            return changes.length
+              ? (await syncJournal.recordChanges(changes, tx))!
+              : { seq: currentSeq, hubEpoch, originNodeId: nodeId }
+          }),
+        )
+        store.set("replicaSyncConfig", {
+          ...store.get("replicaSyncConfig"),
+          role: "hub",
+          hubUrl: null,
+        })
+        this.activateRole()
+        syncJournal.broadcast?.(event)
+      } finally {
+        if (isReplica()) this.activateRole()
+      }
+    })
+  }
+
+  async clusterStatus() {
+    const role = activeRole
+    const clusterServerId = settingsApplicationService.getServerId()
+    const nodeId = settingsApplicationService.getNodeId()
+    const hub = role === "hub" ? await syncJournal.getHandshakeInfo() : undefined
+    const state = role === "replica" ? await peer() : undefined
+    const seq = hub?.currentSeq ?? state?.lastAppliedSeq ?? 0
+    const history =
+      hub ??
+      (state
+        ? await syncJournal.history(seq, state.hubEpoch)
+        : { minAvailableSeq: 0, epochForks: [] })
+    return {
+      clusterServerId,
+      nodeId,
+      role,
+      hubEpoch: hub?.hubEpoch ?? state?.hubEpoch ?? 0,
+      seq,
+      minAvailableSeq: history.minAvailableSeq,
+      epochForks: history.epochForks,
+      hubUrl: this.hubUrl,
+      failoverEnabled: store.get("replicaSyncConfig")?.failoverEnabled ?? false,
+    }
   }
 
   async getStatus() {
@@ -173,6 +393,8 @@ export class ReplicaCoordinator {
       role: config?.role ?? "standalone",
       enabled: config?.role === "hub" || isReplica(),
       hubUrl: config?.hubUrl,
+      failoverEnabled: config?.failoverEnabled ?? false,
+      hubCandidates: hubCandidates(config?.hubCandidates ?? []),
       hasAuthToken: !!getStaticToken(),
       clusterServerId: settingsApplicationService.getServerId(),
       nodeId: settingsApplicationService.getNodeId(),
@@ -225,6 +447,7 @@ export class ReplicaCoordinator {
         const lastError = error instanceof Error ? error.message : String(error)
         this.lastError = lastError
         this.resync = lastError === "RESYNC_REQUIRED"
+        if (error instanceof HubOfflineError) this.elector?.schedule()
         if (this.resync) this.controller?.abort()
         await getMainDB().update(peers).set({ lastError, updatedAt: Date.now() }).where(replica())
         throw error
@@ -243,8 +466,8 @@ export class ReplicaCoordinator {
 
   syncNow() {
     return this.enqueue(async () => {
-      await this.push()
       await this.pull()
+      await this.push()
     }, true)
   }
   pushPendingOutbox() {
@@ -260,12 +483,7 @@ export class ReplicaCoordinator {
   private async push() {
     const db = getMainDB()
     while (!this.paused) {
-      const batch = await db
-        .select()
-        .from(outbox)
-        .where(eq(outbox.status, "pending"))
-        .orderBy(asc(outbox.createdAt), asc(outbox.hlc))
-        .limit(100)
+      const batch = await pendingBatch(db)
       if (!batch.length) return
       const wait = batch[0]!.nextRetryAt - Date.now()
       if (wait > 0) {
@@ -275,14 +493,7 @@ export class ReplicaCoordinator {
       const state = await peer()
       if (!state || state.clusterServerId !== settingsApplicationService.getServerId())
         throw new Error("RESYNC_REQUIRED")
-      const ops = batch.map(({ opId, opType, entityKey, payloadJson, hlc, baseUpdatedAt }) => ({
-        opId,
-        opType,
-        entityKey,
-        payload: JSON.parse(payloadJson),
-        hlc,
-        baseUpdatedAt,
-      }))
+      const ops = pushOps(batch)
       let results: PushResult[]
       try {
         const data = await request<{ results: PushResult[] }>(
@@ -358,15 +569,30 @@ export class ReplicaCoordinator {
       undefined,
       this.controller?.signal,
     )
+    const { clusterServerId, epochForks } = hub
     if (
-      hub.clusterServerId !== settingsApplicationService.getServerId() ||
-      hub.clusterServerId !== state.clusterServerId ||
-      hub.hubEpoch !== state.hubEpoch ||
-      state.lastAppliedSeq < hub.minAvailableSeq ||
-      state.lastAppliedSeq > hub.currentSeq
+      clusterServerId !== settingsApplicationService.getServerId() ||
+      clusterServerId !== state.clusterServerId
     )
       throw new Error("RESYNC_REQUIRED")
-    let after = state.lastAppliedSeq
+    if (hub.hubEpoch < state.hubEpoch) throw new Error("STALE_HUB_EPOCH")
+    const cursor = syncJournal.resumeSeq(state.hubEpoch, state.lastAppliedSeq, {
+      ...hub,
+      seq: hub.currentSeq,
+    })
+    if (cursor === null) throw new Error("RESYNC_REQUIRED")
+    if (cursor < state.lastAppliedSeq) {
+      await runInMainTransaction(async (tx) => {
+        const changed = await tx
+          .update(peers)
+          .set({ lastAppliedSeq: cursor, updatedAt: Date.now() })
+          .where(replicaAt(clusterServerId, state.hubEpoch, state.lastAppliedSeq))
+          .returning({ key: peers.key })
+        if (!changed.length) throw new Error("RESYNC_REQUIRED")
+        await tx.delete(log).where(gt(log.seq, cursor))
+      })
+    }
+    let after = cursor
     while (!this.paused) {
       const page = await request<Page>(
         "/api/replica/changes?afterSeq=" + after + "&limit=300",
@@ -374,14 +600,15 @@ export class ReplicaCoordinator {
         this.controller?.signal,
       )
       if (
-        page.hubEpoch !== state.hubEpoch ||
+        page.hubEpoch !== hub.hubEpoch ||
         page.fromSeq !== after ||
         !Number.isSafeInteger(page.toSeq) ||
         page.toSeq < after ||
         (page.hasMore && page.toSeq === after)
       )
         throw new Error("RESYNC_REQUIRED")
-      await this.applyPage(page)
+      await this.applyPage(page, state.hubEpoch, clusterServerId, epochForks)
+      state.hubEpoch = hub.hubEpoch
       if (!page.hasMore) {
         this.lastPullAt = Date.now()
         return
@@ -390,7 +617,12 @@ export class ReplicaCoordinator {
     }
   }
 
-  private async applyPage(page: Page) {
+  private async applyPage(
+    page: Page,
+    previousEpoch: number,
+    clusterServerId: string,
+    epochForks: Handshake["epochForks"],
+  ) {
     const settings: SyncSettings = {}
     const clock = nodeClock()
     const sorted = page.changes.sort(
@@ -456,16 +688,18 @@ export class ReplicaCoordinator {
           }
           await putRow(tx, entity, row, protectedRow)
         }
+        await syncJournal.mirrorPage(page, tx)
+        if (previousEpoch < page.hubEpoch) await syncJournal.saveForks(tx, epochForks)
         const changed = await tx
           .update(peers)
-          .set({ lastAppliedSeq: page.toSeq, lastSyncedAt: now, lastError: null, updatedAt: now })
-          .where(
-            and(
-              replica(),
-              eq(peers.hubEpoch, page.hubEpoch),
-              eq(peers.lastAppliedSeq, page.fromSeq),
-            ),
-          )
+          .set({
+            hubEpoch: page.hubEpoch,
+            lastAppliedSeq: page.toSeq,
+            lastSyncedAt: now,
+            lastError: null,
+            updatedAt: now,
+          })
+          .where(replicaAt(clusterServerId, previousEpoch, page.fromSeq))
           .returning({ key: peers.key })
         if (!changed.length) throw new Error("RESYNC_REQUIRED")
       }),
@@ -478,7 +712,10 @@ export class ReplicaCoordinator {
     if (this.resync) throw new Error("RESYNC_REQUIRED")
     if (this.paused) throw new Error("数据库维护中，请稍后重试")
     return DBManager.runTrackedOperation(async () => {
-      const data = await request<T>(path, body, this.controller?.signal)
+      const data = await request<T>(path, body, this.controller?.signal).catch((error) => {
+        if (error instanceof HubOfflineError) this.elector?.schedule()
+        throw error
+      })
       await this.pullChanges()
       return data
     })
@@ -519,6 +756,7 @@ export class ReplicaCoordinator {
         this.connected = false
       }
       if (!signal.aborted) {
+        this.elector?.schedule()
         try {
           await delay(retryDelay(failures++), undefined, { signal })
         } catch (error) {

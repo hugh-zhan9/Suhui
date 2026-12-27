@@ -262,6 +262,8 @@ export class BackupApplicationService {
               baselineSeq < 0
             )
               throw new Error("Invalid replica baseline")
+            // A replacement baseline has no history from the previous replica.
+            await syncJournal.clearHistory(transaction.db!)
             await transaction.db!.insert(syncPeerStateTable).values({
               key: "replica",
               clusterServerId,

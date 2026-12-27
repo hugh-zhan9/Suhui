@@ -132,7 +132,7 @@ export class BootstrapManager {
     })
 
     logger.info("[Startup] DBManager.init:start")
-    DBManager.init({ background: true })
+    const databaseReady = DBManager.init({ background: true })
       .then(async () => {
         logger.info("[Startup] DBManager.init:done")
         const effective = DBManager.getEffectiveConfig()
@@ -147,22 +147,26 @@ export class BootstrapManager {
           // must not turn an otherwise usable database into a startup failure.
           logger.error("[Startup] pending restored settings could not be applied", error)
         }
-        replicaCoordinator.start()
+        return true
       })
       .catch((error) => {
         const message = error instanceof Error ? error.message : String(error)
         appendBootLog(bootLogPath, "manager:db-failed", { error: message })
         logger.error("[Startup] DBManager.init:failed", message)
+        return false
       })
 
     AppManager.init()
     logger.info("[Startup] AppManager.init:done")
     appendBootLog(bootLogPath, "manager:app-init")
 
-    this.registerAppEvents(dataDirLock.release)
+    this.registerAppEvents(dataDirLock.release, databaseReady)
   }
 
-  private static registerAppEvents(releaseDataDirLock: () => void) {
+  private static registerAppEvents(
+    releaseDataDirLock: () => void,
+    databaseReady: Promise<boolean>,
+  ) {
     let quitting = false
     let quitComplete = false
     let remoteStarting: Promise<void> | undefined
@@ -241,6 +245,12 @@ export class BootstrapManager {
       remoteStarting = initializeRemoteAccess()
       await remoteStarting
       if (quitting) return
+      // Self rank is discovered through the node's own HTTP endpoint.
+      void databaseReady
+        .then((ready) => {
+          if (ready && !quitting) replicaCoordinator.start()
+        })
+        .catch((error) => logger.error("[Startup] sync failed", error))
 
       app.on("open-url", (_, url) => {
         const activeWindow = WindowManager.getMainWindowOrCreate()
