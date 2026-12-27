@@ -2,6 +2,7 @@ import type { EntryChangeEventV1 } from "@suhui/shared/entry-change"
 import { queryClient } from "@suhui/store/context"
 import { useEffect, useRef } from "react"
 
+import { NetworkStatus, setNetworkStatus } from "~/atoms/network"
 import { hydrateFeedReadability } from "~/atoms/readability"
 import { syncLocalFeedRefreshCompleted } from "~/lib/local-feed-refresh-sync"
 import { dispatchVocabUpdated } from "~/lib/vocab-echo"
@@ -18,6 +19,10 @@ export const LocalFeedRefreshSyncProvider = () => {
     const dispose = ipc.on(
       "local-feed-refresh-completed",
       (_event, payload: EntryChangeEventV1) => {
+        if (payload?.reason === "refresh" && (payload.refreshed ?? 0) > 0) {
+          setNetworkStatus(NetworkStatus.ONLINE)
+        }
+
         syncQueueRef.current = syncQueueRef.current
           .catch(() => {})
           .then(async () => {

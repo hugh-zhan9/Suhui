@@ -3,7 +3,6 @@ import { DividerVertical } from "@suhui/components/ui/divider/index.js"
 import { RotatingRefreshIcon } from "@suhui/components/ui/loading/index.jsx"
 import { EllipsisHorizontalTextWithTooltip } from "@suhui/components/ui/typography/index.js"
 import { FeedViewType, getView } from "@suhui/constants"
-import { useIsOnline } from "@suhui/hooks"
 import { getFeedById } from "@suhui/store/feed/getter"
 import { useFeedById } from "@suhui/store/feed/hooks"
 import { useIsLoggedIn, useWhoami } from "@suhui/store/user/hooks"
@@ -15,6 +14,7 @@ import { useCallback, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { useNavigate } from "react-router"
 
+import { NetworkStatus, useNetworkStatus } from "~/atoms/network"
 import { previewBackPath } from "~/atoms/preview"
 import { useGeneralSettingKey } from "~/atoms/settings/general"
 import { useSubscriptionColumnShow } from "~/atoms/sidebar"
@@ -78,7 +78,7 @@ export const EntryListHeader: FC<{
   const [isLocalRefreshing, setIsLocalRefreshing] = useState(false)
 
   const user = useWhoami()
-  const isOnline = useIsOnline()
+  const isOnline = useNetworkStatus() === NetworkStatus.ONLINE
 
   const feed = useFeedById(feedId)
 

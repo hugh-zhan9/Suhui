@@ -1,10 +1,12 @@
 import { Tooltip, TooltipContent, TooltipTrigger } from "@suhui/components/ui/tooltip/index.jsx"
 import { cn } from "@suhui/utils/utils"
+import { useTranslation } from "react-i18next"
 
 import { NetworkStatus, useNetworkStatus } from "~/atoms/network"
 
 export const NetworkStatusIndicator = () => {
   const networkStatus = useNetworkStatus()
+  const { t } = useTranslation()
 
   if (networkStatus === NetworkStatus.ONLINE) {
     return null
@@ -25,19 +27,13 @@ export const NetworkStatusIndicator = () => {
         >
           <i className="i-mgc-wifi-off-cute-re size-4 shrink-0 transition-all duration-200" />
 
-          <span className="shrink-0 text-xs font-medium text-orange transition-colors duration-200">
-            Local Mode
+          <span className="shrink-0 text-xs font-medium transition-colors duration-200">
+            {t("sync_indicator.offline")}
           </span>
         </div>
       </TooltipTrigger>
       <TooltipContent className="max-w-[40ch] text-sm" align="start" side="top" sideOffset={8}>
-        <div className="space-y-1">
-          <div className="font-medium">🔄 Local Mode Active</div>
-          <div className="text-xs leading-relaxed text-text-secondary">
-            Operating in local data mode due to network connection failure. Some features may be
-            limited.
-          </div>
-        </div>
+        Reconnect to refresh feeds.
       </TooltipContent>
     </Tooltip>
   )

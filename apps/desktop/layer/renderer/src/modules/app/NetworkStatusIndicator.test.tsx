@@ -1,3 +1,4 @@
+import en from "@locales/app/en.json"
 import React from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { beforeEach, describe, expect, it, vi } from "vitest"
@@ -5,6 +6,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 const status = vi.hoisted(() => ({
   api: 0,
   network: 0,
+}))
+
+vi.mock("react-i18next", () => ({
+  useTranslation: () => ({ t: (key: keyof typeof en) => en[key] }),
 }))
 
 vi.mock("~/atoms/network", () => ({
@@ -43,6 +48,8 @@ describe("NetworkStatusIndicator", () => {
 
     const html = renderToStaticMarkup(<NetworkStatusIndicator />)
 
-    expect(html).toContain("Local Mode")
+    expect(html).toContain("Offline")
+    expect(html).toContain("Reconnect to refresh feeds.")
+    expect(html).not.toContain("Local Mode")
   })
 })
