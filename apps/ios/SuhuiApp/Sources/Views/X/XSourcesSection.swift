@@ -29,9 +29,30 @@ extension XAccountConnectionState {
 /// Full X account + quick-subscribe management screen (pushed from Settings).
 @MainActor
 struct XSourcesManagementView: View {
+    private enum LoginPresentation: Identifiable {
+        case addAccount
+        case reauthenticate(XAccountItem)
+
+        var id: String {
+            switch self {
+            case .addAccount: "__add__"
+            case let .reauthenticate(account): "reauth:\(account.accountId)"
+            }
+        }
+
+        var targetAccountId: String? {
+            if case let .reauthenticate(account) = self { return account.accountId }
+            return nil
+        }
+
+        var targetAccountHandle: String? {
+            if case let .reauthenticate(account) = self { return account.userHandle }
+            return nil
+        }
+    }
+
     @Environment(AppState.self) private var state
-    @State private var showingLogin = false
-    @State private var loginAccount: XAccountItem?
+    @State private var loginPresentation: LoginPresentation?
     @State private var removalAccount: XAccountItem?
     @State private var confirmingRemoval = false
     @State private var updatingAccount = false
@@ -89,8 +110,8 @@ struct XSourcesManagementView: View {
         .background(p.canvas)
         .navigationTitle("X（Twitter）阅读源")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $showingLogin) {
-            XLoginSheet(targetAccountId: loginAccount?.accountId, targetAccountHandle: loginAccount?.userHandle) { status in
+        .sheet(item: $loginPresentation) { item in
+            XLoginSheet(targetAccountId: item.targetAccountId, targetAccountHandle: item.targetAccountHandle) { status in
                 selectedAccountId = status.accountId ?? state.primaryXAccountId
             }
         }
@@ -150,8 +171,7 @@ struct XSourcesManagementView: View {
                 }
             }
             Button("添加 X 账号", systemImage: "person.badge.plus") {
-                loginAccount = nil
-                showingLogin = true
+                loginPresentation = .addAccount
             }
             .disabled(!state.canAddXAccount || updatingAccount)
             if state.usesLegacyXSession && !state.xAccounts.isEmpty {
@@ -188,8 +208,7 @@ struct XSourcesManagementView: View {
                 }
             }
             Button("重新登录 / 更新 Cookie", systemImage: "person.badge.key") {
-                loginAccount = account
-                showingLogin = true
+                loginPresentation = .reauthenticate(account)
             }
             Button("移除此账号", systemImage: "trash", role: .destructive) {
                 removalAccount = account

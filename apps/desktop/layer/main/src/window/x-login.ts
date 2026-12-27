@@ -22,6 +22,7 @@ export type XLoginWindowResult =
   | {
       status: "authenticated"
       account: XAccountStatus & { accountId?: string; isPrimary?: boolean }
+      provisionalCreated?: boolean
     }
   | { status: "cancelled" }
 
@@ -29,7 +30,8 @@ export type OpenXLoginWindowOptions = {
   parent?: BrowserWindow | null
   clearExistingCookies?: boolean
   accountId?: string | null
-  sessionStore?: Pick<XSessionStore, "saveSession"> & Partial<Pick<XSessionStore, "saveAccount">>
+  sessionStore?: Pick<XSessionStore, "saveSession"> &
+    Partial<Pick<XSessionStore, "saveAccount" | "listAccounts">>
   electron?: Pick<typeof electronModule, "BrowserWindow" | "session">
 }
 
@@ -234,10 +236,30 @@ export async function openXLoginWindow(
           const { authToken, ct0, userId } = await readXAuthCookies(loginSession)
           if (settled) return
           if (authToken && ct0) {
+            const existingIds = store.listAccounts
+              ? new Set(store.listAccounts().map((a) => a.accountId))
+              : null
             const account = store.saveAccount
-              ? store.saveAccount({ authToken, ct0, userId, accountId: options.accountId })
-              : store.saveSession({ authToken, ct0, userId })
-            finishResolve({ status: "authenticated", account })
+              ? store.saveAccount({
+                  authToken,
+                  ct0,
+                  ...(userId ? { userId } : {}),
+                  accountId: options.accountId,
+                  stageUnverifiedReauth: Boolean(options.accountId && !userId),
+                })
+              : store.saveSession({
+                  authToken,
+                  ct0,
+                  ...(userId ? { userId } : {}),
+                })
+            const provisionalCreated = Boolean(
+              existingIds && account.accountId && !existingIds.has(account.accountId),
+            )
+            finishResolve({
+              status: "authenticated",
+              account,
+              ...(provisionalCreated ? { provisionalCreated: true } : {}),
+            })
             return
           }
         } catch (error) {

@@ -129,7 +129,9 @@ function parseCanonicalXProtocol(raw: string): XSourceDescriptor | null {
     return null
   }
   if (parsed.protocol !== X_SOURCE_PROTOCOL || raw.includes("#")) return null
-  const account = parseXAccountQuery(parsed.searchParams)
+  const trimmedRaw = raw.trim()
+  const queryStart = trimmedRaw.indexOf("?")
+  const account = parseXAccountQuery(queryStart === -1 ? "" : trimmedRaw.slice(queryStart))
   if (!account) return null
 
   const host = parsed.hostname.toLowerCase()

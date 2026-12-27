@@ -180,7 +180,7 @@ describe("X encrypted session store", () => {
     expect(
       store.reconcileAccountProfile(tmp.accountId, { userId: "111", userHandle: "alice" }),
     ).toMatchObject({ accountId: "111", isPrimary: true })
-    expect(store.getAccount(tmp.accountId)).toBeNull()
+    expect(store.getAccount(tmp.accountId)).toMatchObject({ accountId: "111", isPrimary: true })
     store.saveAccount({
       authToken: "old_auth_token",
       ct0: "old_csrf_token",
@@ -348,5 +348,57 @@ describe("X encrypted session store", () => {
       userName: null,
       userAvatar: null,
     })
+  })
+
+  it("keeps distinct offline unnamed cookies separate, reuses same auth_token, and preserves provisional ID aliases after upgrade", () => {
+    const runtime = createNodeRuntime({ dataDir })
+    const store = createXSessionStore({ getRuntime: () => runtime, now: () => nowMs })
+
+    // Offline save 1 (no userId / handle) -> provisional acct_...
+    const acct1 = store.saveAccount({ authToken: "tok_offline_alice", ct0: "ct0_1" })
+    expect(acct1.accountId).toMatch(/^acct_/)
+    expect(acct1.isPrimary).toBe(true)
+
+    // Re-saving exact same auth_token updates acct1 in place without creating duplicates.
+    const acct1Updated = store.saveAccount({ authToken: "tok_offline_alice", ct0: "ct0_1_new" })
+    expect(acct1Updated.accountId).toBe(acct1.accountId)
+    expect(store.listAccounts()).toHaveLength(1)
+
+    // Offline save 2 with a DIFFERENT auth_token must NOT overwrite acct1.
+    const acct2 = store.saveAccount({ authToken: "tok_offline_carol", ct0: "ct0_2" })
+    expect(acct2.accountId).not.toBe(acct1.accountId)
+    expect(store.listAccounts()).toHaveLength(2)
+
+    // When acct1 later reconciles its verified X profile ("111"), feeds subscribed under
+    // provisional `acct1.accountId` keep resolving to account "111" via stored alias!
+    const reconciled = store.reconcileAccountProfile(acct1.accountId, {
+      userId: "111",
+      userHandle: "alice",
+      userName: "Alice",
+    })
+    expect(reconciled).toMatchObject({
+      accountId: "111",
+      isPrimary: true,
+      userId: "111",
+      userHandle: "alice",
+    })
+    expect(store.getAccount(acct1.accountId)).toMatchObject({
+      accountId: "111",
+      userHandle: "alice",
+    })
+    expect(store.getSession(acct1.accountId)).toMatchObject({
+      accountId: "111",
+      authToken: "tok_offline_alice",
+      ct0: "ct0_1_new",
+    })
+
+    // Survives disk reload across runtime restart
+    const runtimeReloaded = createNodeRuntime({ dataDir })
+    const storeReloaded = createXSessionStore({
+      getRuntime: () => runtimeReloaded,
+      now: () => nowMs,
+    })
+    expect(storeReloaded.getAccount(acct1.accountId)?.accountId).toBe("111")
+    expect(storeReloaded.listAccounts().map((a) => a.accountId)).toEqual(["111", acct2.accountId])
   })
 })

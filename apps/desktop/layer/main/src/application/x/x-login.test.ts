@@ -284,4 +284,76 @@ describe("Electron visible X login window helper", () => {
     expect(harness.cookieEmitter.listenerCount("changed")).toBe(0)
     expect(sessionStore.getSession()).toBeNull()
   })
+
+  it("stages unverified re-login (missing twid) safely so signing into another user never overwrites or deletes the target account", async () => {
+    const runtime = createNodeRuntime({ dataDir })
+    const sessionStore = createXSessionStore({ getRuntime: () => runtime })
+    sessionStore.saveAccount({
+      authToken: "alice_existing_tok",
+      ct0: "alice_existing_ct0",
+      userId: "111",
+      userHandle: "alice",
+      userName: "Alice",
+    })
+
+    const harness = createMockElectronLoginHarness()
+    const loginPromise = openXLoginWindow({
+      electron: harness.electron,
+      sessionStore,
+      accountId: "111",
+    })
+
+    await vi.waitFor(() => {
+      expect(harness.getLastWindow()).not.toBeNull()
+    })
+
+    // Push auth_token + ct0 WITHOUT twid (userId is null at cookie-capture time).
+    harness.pushCookie({
+      name: "ct0",
+      value: "bob_ct0_without_twid",
+      domain: ".x.com",
+      path: "/",
+      secure: true,
+      sameSite: "lax",
+    })
+    harness.pushCookie({
+      name: "auth_token",
+      value: "bob_auth_without_twid",
+      domain: ".x.com",
+      path: "/",
+      secure: true,
+      sameSite: "no_restriction",
+    })
+
+    const result = await loginPromise
+    expect(result.status).toBe("authenticated")
+    if (result.status !== "authenticated") throw new Error("expected authenticated")
+    expect(result.provisionalCreated).toBe(true)
+    expect(result.account.accountId).not.toBe("111")
+
+    // Alice ("111") is completely untouched before and after profile reconciliation to Bob ("222").
+    expect(sessionStore.getSession("111")).toMatchObject({
+      accountId: "111",
+      authToken: "alice_existing_tok",
+      userId: "111",
+      userHandle: "alice",
+    })
+
+    const reconciledBob = sessionStore.reconcileAccountProfile(result.account.accountId!, {
+      userId: "222",
+      userHandle: "bob",
+      userName: "Bob",
+    })
+    expect(reconciledBob).toMatchObject({
+      accountId: "222",
+      isPrimary: false,
+      userHandle: "bob",
+    })
+    expect(
+      sessionStore.listAccounts().map((a) => ({ id: a.accountId, primary: a.isPrimary })),
+    ).toEqual([
+      { id: "111", primary: true },
+      { id: "222", primary: false },
+    ])
+  })
 })

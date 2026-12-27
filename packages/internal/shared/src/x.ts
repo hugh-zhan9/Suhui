@@ -127,10 +127,20 @@ export function xAccountQuery(accountId?: string | null): "" | `?account=${strin
   return `?account=${id}`
 }
 
-export function parseXAccountQuery(params: URLSearchParams): { accountId?: string } | null {
-  if (params.size === 0) return {}
-  const accountId = normalizeXAccountId(params.get("account"))
-  return params.size === 1 && accountId ? { accountId } : null
+export function parseXAccountQuery(rawQuery: string): { accountId?: string } | null {
+  if (!rawQuery) return {}
+  if (!rawQuery.startsWith("?")) return null
+  const body = rawQuery.slice(1)
+  if (!body || body.includes("?") || body.includes("&")) return null
+  if (!body.startsWith("account=")) return null
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(body.slice("account=".length))
+  } catch {
+    return null
+  }
+  const accountId = normalizeXAccountId(decoded)
+  return accountId ? { accountId } : null
 }
 
 export function buildXTimelineUrl<K extends "following" | "for-you">(
@@ -167,9 +177,7 @@ export function parseXSourceUrl(url: string | null | undefined): ParsedXSource |
 
   if (trimmed.includes("#")) return null
   const queryStart = trimmed.indexOf("?")
-  const account = parseXAccountQuery(
-    new URLSearchParams(queryStart === -1 ? "" : trimmed.slice(queryStart)),
-  )
+  const account = parseXAccountQuery(queryStart === -1 ? "" : trimmed.slice(queryStart))
   if (!account) return null
   const rest = trimmed
     .slice(X_URL_SCHEME.length, queryStart === -1 ? undefined : queryStart)

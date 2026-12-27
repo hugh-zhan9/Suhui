@@ -3,11 +3,11 @@ import SwiftUI
 import WebKit
 
 private func xUserID(fromTwid value: String) -> String? {
-    guard let decoded = value.removingPercentEncoding else { return nil }
+    let decoded = value.removingPercentEncoding ?? value
     let cookie = decoded.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-    guard cookie.hasPrefix("u=") else { return nil }
-    let digits = cookie.dropFirst(2)
-    guard !digits.isEmpty, digits.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+    guard let range = cookie.range(of: "u=") else { return nil }
+    let digits = cookie[range.upperBound...].prefix { $0.asciiValue.map { (48...57).contains($0) } == true }
+    guard !digits.isEmpty else { return nil }
     return String(digits)
 }
 

@@ -94,11 +94,17 @@ describe("X URL parsing and normalization", () => {
     expect(buildXBookmarksSourceUrl("22")).toBe("x://bookmarks?account=22")
     expect(buildXListSourceUrl("42", "22")).toBe("x://list/42?account=22")
     for (const query of [
+      "",
       "account",
       "account=",
       "account=%20",
+      "account=a%20b",
       "account=aa/b",
       "account=a&account=b",
+      "account=a&",
+      "&account=a",
+      "account=a?account=b",
+      "Account=a",
       "foo=2",
       "account=a&foo=2",
     ]) {

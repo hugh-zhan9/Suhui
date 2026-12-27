@@ -1,3 +1,4 @@
+import { db } from "@suhui/database/db"
 import type { EntrySchema, MediaModel } from "@suhui/database/schemas/types"
 import { EntryService } from "@suhui/database/services/entry"
 import type { XReplyOrderBy } from "@suhui/database/services/x-reply"
@@ -405,7 +406,7 @@ export class XApplicationService {
     )
     this.feedService = deps.feedService ?? {
       getFeedById: async (id) =>
-        DBManager.getDB().query.feedsTable.findFirst({
+        db.query.feedsTable.findFirst({
           where: (feeds) => eq(feeds.id, id),
           columns: { url: true },
         }),
@@ -463,7 +464,12 @@ export class XApplicationService {
 
   async verifySavedAccount(
     accountId: string,
-    secretsToRedact?: { authToken?: string; ct0?: string },
+    options?: {
+      authToken?: string
+      ct0?: string
+      targetAccountId?: string | null
+      provisionalCreated?: boolean
+    },
   ): Promise<XServiceAccountItem> {
     let resolvedId = accountId
     try {
@@ -472,10 +478,38 @@ export class XApplicationService {
       resolvedId = profile.id
     } catch (error) {
       // Offline / transient network errors leave the newly saved session connected.
-      this.markAccountError(accountId, error, secretsToRedact)
+      this.markAccountError(accountId, error, options)
     }
+
     const record = this.sessionStore.getAccount(resolvedId)
     if (!record) throw new XNotConnectedError("未找到指定的 X 账号")
+
+    const targetExisting =
+      options?.targetAccountId != null
+        ? this.sessionStore.getAccount(options.targetAccountId)
+        : null
+    if (
+      options?.provisionalCreated &&
+      targetExisting &&
+      targetExisting.accountId !== record.accountId &&
+      record.accountId === accountId &&
+      !record.userId &&
+      !record.connected
+    ) {
+      // Newly staged provisional re-auth failed fatally (401/403/326) without resolving a profile:
+      // remove ONLY the slot created by this call and reflect the error on the target account.
+      this.sessionStore.removeAccount(accountId)
+      if (record.status !== "disconnected") {
+        this.sessionStore.markStatus(record.status, {
+          accountId: targetExisting.accountId,
+          lastError: record.lastError,
+          rateLimitResetAt: record.rateLimitResetAt,
+        })
+      }
+      const fallbackRecord = this.sessionStore.getAccount(targetExisting.accountId)
+      if (fallbackRecord) return toSafeAccountStatus(fallbackRecord)
+    }
+
     return toSafeAccountStatus(record)
   }
 
@@ -490,15 +524,23 @@ export class XApplicationService {
           ? parseXCookieInput(cookieHeader)
           : null
     if (!credentials) throw new Error("请提供 authToken 和 ct0，或粘贴包含二者的 X Cookie")
+
+    const resolvedUserId = input.userId ?? credentials.userId ?? undefined
+    const existingIds = new Set(this.sessionStore.listAccounts().map((a) => a.accountId))
     const saved = this.sessionStore.saveAccount({
       ...input,
       ...credentials,
-      userId: input.userId ?? credentials.userId ?? undefined,
+      userId: resolvedUserId,
+      stageUnverifiedReauth: Boolean(input.verify !== false && input.accountId && !resolvedUserId),
     })
     if (input.verify === false) return toSafeAccountStatus(saved)
+
+    const provisionalCreated = !existingIds.has(saved.accountId)
     return this.verifySavedAccount(saved.accountId, {
       authToken: credentials.authToken,
       ct0: credentials.ct0,
+      targetAccountId: input.accountId,
+      provisionalCreated,
     })
   }
 
@@ -521,7 +563,7 @@ export class XApplicationService {
 
   private async entryReadOptions(feedId?: string | null) {
     if (feedId) {
-      const feed = await this.feedService?.getFeedById?.(feedId).catch(() => null)
+      const feed = await this.feedService?.getFeedById?.(feedId)
       const accountId = parseXSourceUrl(feed?.url)?.accountId
       if (accountId) return { accountId }
     }

@@ -1410,5 +1410,58 @@ describe("XApplicationService", () => {
       // Missing entry throws Entry not found
       await expect(service.fetchEntryArticle("missing-entry")).rejects.toThrow(/Entry not found/)
     })
+
+    it("does not overwrite an existing account when re-login without twid verifies as a different X user", async () => {
+      const fetchMock = vi.fn<XFetch>(async (url) => {
+        if (url.endsWith("/account/settings.json")) return jsonResponse({ screen_name: "bob" })
+        if (url.includes("/UserByScreenName")) {
+          return jsonResponse({
+            data: {
+              user: {
+                result: {
+                  __typename: "User",
+                  rest_id: "222",
+                  legacy: {
+                    screen_name: "bob",
+                    name: "Bob",
+                    profile_image_url_https: "https://pbs.twimg.com/bob.jpg",
+                  },
+                },
+              },
+            },
+          })
+        }
+        return new Response("Not found", { status: 404 })
+      })
+
+      const { service, sessionStore } = setupService(fetchMock)
+      sessionStore.saveAccount({
+        authToken: "alice_tok",
+        ct0: "alice_ct0",
+        userId: "111",
+        userHandle: "alice",
+        userName: "Alice",
+      })
+
+      // User targeted accountId "111" for re-login without twid, but pasted Bob's cookie.
+      const savedBob = await service.saveSession({
+        accountId: "111",
+        authToken: "bob_tok",
+        ct0: "bob_ct0",
+      })
+
+      expect(savedBob).toMatchObject({
+        accountId: "222",
+        isPrimary: false,
+        userId: "222",
+        userHandle: "bob",
+      })
+      const snapshot = service.listAccounts()
+      expect(snapshot.primaryAccountId).toBe("111")
+      expect(snapshot.accounts.map((a) => ({ id: a.accountId, handle: a.userHandle }))).toEqual([
+        { id: "111", handle: "alice" },
+        { id: "222", handle: "bob" },
+      ])
+    })
   })
 })

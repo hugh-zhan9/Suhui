@@ -75,9 +75,17 @@ export class XIpcService extends IpcService {
     }
 
     if (result.account.accountId) {
+      const verifyOptions = result.provisionalCreated
+        ? {
+            ...(options?.accountId ? { targetAccountId: options.accountId } : {}),
+            provisionalCreated: true,
+          }
+        : undefined
       return {
         status: "authenticated",
-        account: await xApplicationService.verifySavedAccount(result.account.accountId),
+        account: verifyOptions
+          ? await xApplicationService.verifySavedAccount(result.account.accountId, verifyOptions)
+          : await xApplicationService.verifySavedAccount(result.account.accountId),
       }
     }
 

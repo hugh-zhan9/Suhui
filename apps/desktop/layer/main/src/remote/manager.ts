@@ -2867,7 +2867,7 @@ ${renderQrSvg(pairUri)}
           json(response, 200, { data: await deps.setPrimaryXAccount(id) })
           return
         }
-        if (method === "DELETE" && url.pathname.startsWith("/api/x/accounts/")) {
+        if (method === "DELETE" && /^\/api\/x\/accounts\/[^/]+$/.test(url.pathname)) {
           const id = normalizeXAccountId(
             safeDecodePathSegment(url.pathname.slice("/api/x/accounts/".length)),
           )

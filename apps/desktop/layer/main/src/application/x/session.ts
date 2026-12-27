@@ -135,7 +135,10 @@ function isStoredXSessionRecord(value: unknown): value is StoredXSessionRecord {
   )
 }
 
-type StoredXAccountRecord = StoredXSessionRecord & { accountId: string }
+type StoredXAccountRecord = StoredXSessionRecord & {
+  accountId: string
+  aliases?: string[]
+}
 type StoredXAccounts = {
   version: 1
   primaryAccountId: string | null
@@ -152,6 +155,7 @@ type SaveAccountInput = XSessionCredentials &
   XSessionProfile & {
     accountId?: string | null
     setPrimary?: boolean
+    stageUnverifiedReauth?: boolean
   }
 
 function resolveStoredAccount(state: StoredXAccounts, raw: string | null) {
@@ -159,6 +163,7 @@ function resolveStoredAccount(state: StoredXAccounts, raw: string | null) {
   if (!id) return null
   return (
     state.accounts.find((a) => a.accountId === id) ??
+    state.accounts.find((a) => a.aliases?.includes(id)) ??
     state.accounts.find(
       (a) => normalizeXAccountId(a.userId) === id || normalizeXAccountId(a.userHandle) === id,
     ) ??
@@ -167,13 +172,11 @@ function resolveStoredAccount(state: StoredXAccounts, raw: string | null) {
 }
 
 function mergeProfile(profile: XSessionProfile, previous?: XSessionProfile): XSessionProfile {
+  const nextUserId = cleanOptionalText(profile.userId)
+  const nextUserHandle = cleanOptionalText(profile.userHandle)?.replace(/^@+/, "") || null
   return {
-    userId:
-      profile.userId === undefined ? (previous?.userId ?? null) : cleanOptionalText(profile.userId),
-    userHandle:
-      profile.userHandle === undefined
-        ? (previous?.userHandle ?? null)
-        : cleanOptionalText(profile.userHandle)?.replace(/^@+/, "") || null,
+    userId: nextUserId ?? previous?.userId ?? null,
+    userHandle: nextUserHandle ?? previous?.userHandle ?? null,
     userName:
       profile.userName === undefined
         ? (previous?.userName ?? null)
@@ -235,7 +238,7 @@ export function createXSessionStore(deps: XSessionRuntimeDeps = {}): XSessionSto
       store.delete(X_ACCOUNTS_STORE_KEY)
       return
     }
-    const { accountId, ...legacy } = state.accounts.find(
+    const { accountId, aliases, ...legacy } = state.accounts.find(
       (a) => a.accountId === state.primaryAccountId,
     )!
     store.set(X_ACCOUNTS_STORE_KEY, state)
@@ -250,7 +253,12 @@ export function createXSessionStore(deps: XSessionRuntimeDeps = {}): XSessionSto
         raw?.version !== 1 ||
         !Array.isArray(raw.accounts) ||
         !raw.accounts.every(
-          (a) => isStoredXSessionRecord(a) && normalizeXAccountId(a.accountId) === a.accountId,
+          (a) =>
+            isStoredXSessionRecord(a) &&
+            normalizeXAccountId(a.accountId) === a.accountId &&
+            (a.aliases === undefined ||
+              (Array.isArray(a.aliases) &&
+                a.aliases.every((al) => normalizeXAccountId(al) === al))),
         ) ||
         !raw.accounts.some((a) => a.accountId === raw.primaryAccountId)
       ) {
@@ -348,29 +356,77 @@ export function createXSessionStore(deps: XSessionRuntimeDeps = {}): XSessionSto
     accounts: state.accounts.map((a) => accountStatus(state, a)),
   })
 
+  const samePlainAuthToken = (record: StoredXAccountRecord, plainAuthToken: string): boolean => {
+    try {
+      return decrypt(record.encryptedAuthToken) === plainAuthToken
+    } catch {
+      return false
+    }
+  }
+
   const reconcile = (accountId: string | null | undefined, profile: XSessionProfile) => {
     const state = readStored()
     const target = resolveStoredAccount(state, accountId ?? state.primaryAccountId)
     if (!target) return null
     const id = normalizeXAccountId(profile.userId)
+    const targetUserId = normalizeXAccountId(target.userId)
+    if (targetUserId && id && targetUserId !== id) {
+      // Never overwrite an account that already has a different verified userId;
+      // route the profile + credentials to `id`'s own account record instead.
+      const existingForId =
+        state.accounts.find((a) => a.accountId === id || normalizeXAccountId(a.userId) === id) ??
+        null
+      const forked: StoredXAccountRecord = {
+        ...(existingForId ?? {}),
+        encryptedAuthToken: target.encryptedAuthToken,
+        encryptedCt0: target.encryptedCt0,
+        ...mergeProfile(profile, existingForId ?? undefined),
+        accountId: existingForId?.accountId ?? id,
+        ...(existingForId?.aliases?.length ? { aliases: existingForId.aliases } : {}),
+        status: "connected",
+        lastError: null,
+        rateLimitResetAt: null,
+        updatedAt: now(),
+      }
+      if (existingForId) state.accounts[state.accounts.indexOf(existingForId)] = forked
+      else state.accounts.push(forked)
+      writeStored(state)
+      return accountStatus(state, forked)
+    }
     const other =
       id &&
       state.accounts.find(
         (a) => a !== target && (a.accountId === id || normalizeXAccountId(a.userId) === id),
       )
     const destination = other || target
+    const nextAccountId =
+      !other &&
+      id &&
+      (!targetUserId || target.accountId.startsWith("acct_") || target.accountId === "primary")
+        ? id
+        : destination.accountId
+    const siblingIds = new Set(
+      state.accounts.filter((a) => a !== target && a !== destination).map((a) => a.accountId),
+    )
+    const aliasSet = new Set<string>([...(destination.aliases ?? []), ...(target.aliases ?? [])])
+    if (!other && target.accountId !== nextAccountId) {
+      aliasSet.add(target.accountId)
+    }
+    aliasSet.delete(nextAccountId)
+    for (const sibId of siblingIds) aliasSet.delete(sibId)
+    const aliases = aliasSet.size > 0 ? [...aliasSet] : undefined
+
     const next: StoredXAccountRecord = {
       ...target,
       ...mergeProfile(profile, destination),
-      accountId:
-        !other && id && (!target.userId || target.accountId.startsWith("acct_"))
-          ? id
-          : destination.accountId,
+      accountId: nextAccountId,
+      ...(aliases ? { aliases } : {}),
       status: "connected",
       lastError: null,
       rateLimitResetAt: null,
       updatedAt: now(),
     }
+    if (!aliases) delete next.aliases
     state.accounts[state.accounts.indexOf(destination)] = next
     if (other) state.accounts.splice(state.accounts.indexOf(target), 1)
     if (state.primaryAccountId === target.accountId) state.primaryAccountId = next.accountId
@@ -403,6 +459,16 @@ export function createXSessionStore(deps: XSessionRuntimeDeps = {}): XSessionSto
       if (existing?.userId && profile.userId && normalizeXAccountId(existing.userId) !== id) {
         existing = null
       }
+      if (
+        input.stageUnverifiedReauth &&
+        existing &&
+        (existing.userId || existing.userHandle) &&
+        !id &&
+        !handle &&
+        !samePlainAuthToken(existing, authToken)
+      ) {
+        existing = null
+      }
       if (!existing && id) {
         existing =
           accounts.find((a) => a.accountId === id || normalizeXAccountId(a.userId) === id) ?? null
@@ -416,15 +482,22 @@ export function createXSessionStore(deps: XSessionRuntimeDeps = {}): XSessionSto
           ) ?? null
       }
       if (!existing && !profile.userId && !profile.userHandle) {
-        existing = accounts.find((a) => !a.userId && !a.userHandle) ?? null
+        existing =
+          accounts.find((a) => !a.userId && !a.userHandle && samePlainAuthToken(a, authToken)) ??
+          null
       }
 
       let accountId = existing?.accountId ?? id ?? handle
-      while (!accountId || (!existing && accounts.some((a) => a.accountId === accountId))) {
+      while (
+        !accountId ||
+        (!existing &&
+          accounts.some((a) => a.accountId === accountId || a.aliases?.includes(accountId!)))
+      ) {
         accountId = `acct_${now().toString(36)}_${counter++}`
       }
       const record: StoredXAccountRecord = {
         accountId,
+        ...(existing?.aliases?.length ? { aliases: existing.aliases } : {}),
         ...mergeProfile(input, existing ?? undefined),
         encryptedAuthToken: encrypt(authToken),
         encryptedCt0: encrypt(ct0),
