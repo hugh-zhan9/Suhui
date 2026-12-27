@@ -1,7 +1,7 @@
 # AI-CONTEXT.md
 
 > 单一事实源（Single Source of Truth）
-> 最后更新时间：2026-12-26（双机 Hub/Replica 跨方言异步同步引擎、桌面「多设备同步」设置页、`.suhui-backup` 纳入 `x_entry_replies` 与基线元数据，以及 iOS 按物理节点游标与防旧副本回退的局域网无感切换；已移除旧版 Git 同步原型）
+> 最后更新时间：2026-12-27（X 只读客户端多账号并存与按账号独立订阅 `?account=<accountId>`、双机 Hub/Replica 跨方言异步同步引擎、桌面「多设备同步」设置页、`.suhui-backup` 纳入 `x_entry_replies` 与基线元数据，以及 iOS 按物理节点游标与防旧副本回退的局域网无感切换；已移除旧版 Git 同步原型）
 
 ## 上下文委派策略
 
@@ -429,6 +429,12 @@
 - 文章搜索提供「标题与内容 / 仅标题」范围选择并记住选择，切换立即重搜当前关键词。命中的标题及正文/摘要/笔记/高亮/标签上下文以纯文本高亮展示，正文先去除 HTML 标记和脚本样式内容；Worker 只返回命中附近约 160 字符的片段与位置，不返回全文。标题不再追加 Fuse 模糊结果，避免搜索 `cursor` 时把 Chrome、focus 等无关标题纳入并高亮零散字母；内部文章 ID 不参与关键词匹配。底部两个选择器使用内容宽度并横向排列。
 - 输入防抖 200ms，过期请求不再发布结果，关闭窗口终止 worker 并释放索引。每类最多返回 100 个轻量结果（ID、标题、feedId），达到上限提示细化关键词。
 - 本轮代码尚未替换本机应用；没有数据库迁移或持久化搜索索引。
+
+### X（Twitter）多账号只读客户端（2026-12-27）
+
+- 加密会话存储由单槽位 `xSession` 扩展为 `xAccounts`（`version: 1`，每账号独立 `accountId`、加密 `auth_token` / `ct0`、限流与失效状态及临时 ID 升级别名 `aliases`），自动迁移旧 `xSession` 为默认主账号并将当前主账号回写镜像至 `xSession`。
+- 个人时间线与列表支持按账号绑定（`x://timeline/following?account=<accountId>`、`x://timeline/for-you?account=<accountId>`、`x://bookmarks?account=<accountId>`、`x://list/<listId>?account=<accountId>`），未带 `?account=` 的历史订阅继续走主账号；绑定账号的订阅严格使用对应账号抓取与取关，绝不静默降级到其他账号，异常 `?account=` 参数直接拒绝解析。
+- Remote HTTP 新增 `GET /api/x/accounts`、`POST /api/x/accounts/primary`、`DELETE /api/x/accounts/:accountId`，既有 `/api/x/status`、`/api/x/session`、`/api/x/lists`、`/api/x/unfollow` 支持可选 `accountId`；Desktop（`modules/x`）与 iOS（`SuhuiCore` + `SuhuiApp`）均支持多账号添加、按账号重登、主账号切换、移除及选号一键订阅。
 
 ### 代码入口
 
