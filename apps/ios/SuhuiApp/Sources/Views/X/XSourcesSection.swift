@@ -63,7 +63,7 @@ struct XSourcesManagementView: View {
     @State private var successBanner: String?
 
     private var selectedAccount: XAccountItem? {
-        state.xAccounts.first { $0.accountId == selectedAccountId }
+        state.visibleXAccounts.first { $0.accountId == selectedAccountId }
     }
 
     var body: some View {
@@ -112,7 +112,8 @@ struct XSourcesManagementView: View {
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $loginPresentation) { item in
             XLoginSheet(targetAccountId: item.targetAccountId, targetAccountHandle: item.targetAccountHandle) { status in
-                selectedAccountId = status.accountId ?? state.primaryXAccountId
+                selectedAccountId = state.visibleXAccounts.first { $0.accountId == status.accountId }?.accountId
+                    ?? state.visibleXAccounts.first?.accountId
             }
         }
         .confirmationDialog("移除 X 账号", isPresented: $confirmingRemoval, titleVisibility: .visible,
@@ -134,26 +135,19 @@ struct XSourcesManagementView: View {
             Text("移除 \(account.displayHandle) 后将停止拉取该账号的新内容。本地已归档的推文、书签和笔记会保留。")
         }
         .task { await state.refreshXStatus() }
-        .onChange(of: state.xAccounts, initial: true) { _, accounts in
+        .onChange(of: state.visibleXAccounts, initial: true) { _, accounts in
             if !accounts.contains(where: { $0.accountId == selectedAccountId }) {
-                selectedAccountId = state.primaryXAccountId ?? accounts.first?.accountId
+                selectedAccountId = accounts.first?.accountId
             }
         }
     }
 
     private func accountSection(palette p: AppPalette) -> some View {
         Section {
-            ForEach(state.xAccounts) { account in
+            ForEach(state.visibleXAccounts) { account in
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text(account.displayHandle).font(.headline)
-                        if account.isPrimary {
-                            Text("主账号")
-                                .font(.caption.weight(.medium))
-                                .padding(.horizontal, 7).padding(.vertical, 3)
-                                .foregroundStyle(p.accent)
-                                .background(p.accent.opacity(0.12), in: .capsule)
-                        }
                         Spacer()
                         Text(account.state.displayLabel)
                             .font(.caption.weight(.semibold))
@@ -174,7 +168,7 @@ struct XSourcesManagementView: View {
                 loginPresentation = .addAccount
             }
             .disabled(!state.canAddXAccount || updatingAccount)
-            if state.usesLegacyXSession && !state.xAccounts.isEmpty {
+            if state.usesLegacyXSession && !state.visibleXAccounts.isEmpty {
                 Text("当前服务器仅支持一个 X 账号，更新服务器后可添加更多账号。")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -184,29 +178,13 @@ struct XSourcesManagementView: View {
                 if state.isLoadingXStatus || updatingAccount { ProgressView().controlSize(.small) }
             }
         } footer: {
-            Text("只读模式。未指定账号的旧订阅使用主账号。")
+            Text("只读模式。各账号独立订阅，公开内容读取由可用账号自动分担。")
         }
         .listRowBackground(p.card)
     }
 
     private func accountMenu(_ account: XAccountItem) -> some View {
         Menu {
-            if !account.isPrimary {
-                Button("设为主账号", systemImage: "star") {
-                    Task {
-                        updatingAccount = true
-                        defer { updatingAccount = false }
-                        do {
-                            try await state.setPrimaryXAccount(accountId: account.accountId)
-                            selectedAccountId = account.accountId
-                            error = nil
-                            successBanner = "\(account.displayHandle) 已设为主账号。"
-                        } catch {
-                            self.error = AppState.message(for: error)
-                        }
-                    }
-                }
-            }
             Button("重新登录 / 更新 Cookie", systemImage: "person.badge.key") {
                 loginPresentation = .reauthenticate(account)
             }
@@ -223,9 +201,9 @@ struct XSourcesManagementView: View {
 
     private func builtInSourcesSection(palette p: AppPalette) -> some View {
         Section("一键订阅 X 时间线") {
-            if state.xAccounts.count > 1, selectedAccount != nil {
+            if state.visibleXAccounts.count > 1, selectedAccount != nil {
                 Picker("订阅所属账号", selection: $selectedAccountId) {
-                    ForEach(state.xAccounts) { account in
+                    ForEach(state.visibleXAccounts) { account in
                         Text(account.displayHandle).tag(Optional(account.accountId))
                     }
                 }
@@ -287,7 +265,7 @@ struct XSourcesManagementView: View {
 
     private func subscribeHandle() {
         guard let parsed = parsedHandleSource else { return }
-        let account = state.xAccounts.first { $0.accountId == parsed.accountId }
+        let account = state.visibleXAccounts.first { $0.accountId == parsed.accountId }
         subscribe(sourceURL: parsed.url, title: parsed.subscriptionTitle(handle: account?.userHandle)) {
             handleInput = ""
         }
@@ -400,9 +378,7 @@ private struct XQuickSourceRow: View {
     let subscribe: (String, String) -> Void
 
     var body: some View {
-        let subscribed = state.isSubscribedToXSource(
-            sourceURL, isPrimaryAccount: account.isPrimary, unscopedFallbackURL: XSourceURL.parse(sourceURL)?.unscopedURL
-        )
+        let subscribed = state.isSubscribedToXSource(sourceURL, accountId: account.accountId)
         HStack(spacing: 10) {
             Image(systemName: icon)
                 .foregroundStyle(state.preferences.palette.accent)

@@ -4,6 +4,7 @@ import SwiftUI
 struct AnnotationsLibraryView: View {
     @Environment(AppState.self) private var state
     @State private var kind: AnnotationKind?
+    @State private var filterRevision: String?
     @State private var items: [AnnotationLibraryItem] = []
     @State private var cursor: AnnotationLibraryCursor?
     @State private var hasMore = false
@@ -14,6 +15,7 @@ struct AnnotationsLibraryView: View {
 
     var body: some View {
         let p = state.preferences.palette
+        let items = filterRevision == state.stealthFilterRevisionKey ? self.items : []
         List {
             Section {
                 Picker("类型", selection: $kind) {
@@ -73,7 +75,7 @@ struct AnnotationsLibraryView: View {
         .scrollContentBackground(.hidden)
         .background(p.canvas)
         .navigationTitle("笔记与高亮")
-        .task(id: [kind?.rawValue ?? "", String(state.dataRevision), String(state.canUseServer), String(state.isNotificationsViewHidden)]) {
+        .task(id: [kind?.rawValue ?? "", String(state.dataRevision), String(state.canUseServer), state.stealthFilterRevisionKey]) {
             await load(reset: true)
         }
         .refreshable { await load(reset: true) }
@@ -83,6 +85,7 @@ struct AnnotationsLibraryView: View {
         if !reset && loading { return }
         if reset {
             request = UUID()
+            filterRevision = state.stealthFilterRevisionKey
             items = []
             cursor = nil
             hasMore = false
@@ -96,15 +99,16 @@ struct AnnotationsLibraryView: View {
             if !local {
                 do {
                     var nextCursor = cursor
-                    var remainingSkips = state.isNotificationsViewHidden ? 3 : 0
+                    var remainingSkips = state.hasAnyStealthFilterActive ? 3 : 0
                     var collected: [AnnotationLibraryItem] = []
                     while true {
                         let page = try await state.requireClient().listAnnotationLibrary(kind: filter, limit: pageSize, cursor: nextCursor)
                         guard request == current, !Task.isCancelled else { return }
-                        let visible = state.isNotificationsViewHidden
-                            ? page.items.filter { !state.isFeedHidden($0.feedId) }
-                            : page.items
-                        collected += visible
+                        let hidden = state.hiddenFeedIDs
+                        collected += hidden.isEmpty ? page.items : page.items.filter { item in
+                            guard let id = item.feedId else { return true }
+                            return !hidden.contains(id)
+                        }
                         nextCursor = page.nextCursor
                         if !collected.isEmpty || nextCursor == nil || remainingSkips <= 0 { break }
                         remainingSkips -= 1
@@ -121,7 +125,7 @@ struct AnnotationsLibraryView: View {
             }
             let page = try await state.sqliteStore?.loadAnnotationLibrary(
                 kind: filter, limit: pageSize, offset: items.count,
-                excludedViews: state.excludedTimelineViews
+                excludedViews: state.excludedTimelineViews, excludedFeedIDs: state.hiddenFeedIDs
             ) ?? []
             guard request == current, !Task.isCancelled else { return }
             items += page

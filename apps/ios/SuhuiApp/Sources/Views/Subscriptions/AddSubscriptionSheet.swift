@@ -51,7 +51,7 @@ struct AddSubscriptionSheet: View {
                         if let parsedX = recognizedXSource {
                             Spacer()
                             Button("直接订阅到社交") {
-                                let account = state.xAccounts.first { $0.accountId == parsedX.accountId }
+                                let account = state.visibleXAccounts.first { $0.accountId == parsedX.accountId }
                                 Task {
                                     await quickSubscribe(sourceURL: parsedX.url,
                                                          title: parsedX.subscriptionTitle(handle: account?.userHandle))
@@ -112,13 +112,14 @@ struct AddSubscriptionSheet: View {
             }
             .sheet(isPresented: $showingXLogin) {
                 XLoginSheet { status in
-                    selectedAccountId = status.accountId ?? state.primaryXAccountId
+                    let accounts = state.visibleConnectedXAccounts
+                    selectedAccountId = accounts.first { $0.accountId == status.accountId }?.accountId ?? accounts.first?.accountId
                 }
             }
             .task { await state.refreshXStatus(silent: true) }
-            .onChange(of: state.connectedXAccounts, initial: true) { _, accounts in
+            .onChange(of: state.visibleConnectedXAccounts, initial: true) { _, accounts in
                 if !accounts.contains(where: { $0.accountId == selectedAccountId }) {
-                    selectedAccountId = accounts.first(where: \.isPrimary)?.accountId ?? accounts.first?.accountId
+                    selectedAccountId = accounts.first?.accountId
                 }
             }
         }
@@ -127,7 +128,7 @@ struct AddSubscriptionSheet: View {
 
     @ViewBuilder
     private func xQuickSubscribeSection(palette p: AppPalette) -> some View {
-        let accounts = state.connectedXAccounts
+        let accounts = state.visibleConnectedXAccounts
         Section("X（Twitter）快捷订阅") {
             if accounts.count > 1, accounts.contains(where: { $0.accountId == selectedAccountId }) {
                 Picker("选择 X 账号", selection: $selectedAccountId) {
@@ -141,7 +142,7 @@ struct AddSubscriptionSheet: View {
                 Text("绑定 X 账号后，可一键订阅 Following、For You、书签与我的 X Lists。")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Button(state.xAccounts.isEmpty ? "登录 X 账号" : "添加其他 X 账号", systemImage: "person.badge.plus") {
+            Button(state.visibleXAccounts.isEmpty ? "登录 X 账号" : "添加其他 X 账号", systemImage: "person.badge.plus") {
                 showingXLogin = true
             }
             .disabled(!state.canAddXAccount)
@@ -180,8 +181,9 @@ struct AddSubscriptionSheet: View {
             preview = result
             title = result.subscription?.title ?? ""
             category = result.subscription?.category ?? ""
-            view = result.subscription?.view
+            let suggestedView = result.subscription?.view
                 ?? (XSourceURL.isXSourceURL(address) ? 1 : (initialView != 0 ? initialView : (result.analytics?.view ?? 0)))
+            view = state.excludedTimelineViews.contains(suggestedView) ? initialView : suggestedView
         } catch { self.error = AppState.message(for: error) }
     }
 

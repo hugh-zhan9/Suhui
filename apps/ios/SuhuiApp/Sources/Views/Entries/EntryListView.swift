@@ -43,6 +43,7 @@ struct EntryListView: View {
     let title: String
     let filter: EntryFilter
 
+    @State private var filterRevision: String?
     @State private var entries: [EntrySummary] = []
     @State private var rowModels: [EntryRowModel] = []
     @State private var entryIDs: [String] = []
@@ -98,7 +99,7 @@ struct EntryListView: View {
             if entries.isEmpty && (initialized || state.isSyncing || state.visibleSubscriptions.isEmpty) {
                 emptyState.listRowBackground(Color.clear)
             }
-            ForEach(rowModels) { model in
+            ForEach(filterRevision == state.stealthFilterRevisionKey ? rowModels : []) { model in
                 let entry = model.entry
                 let starred = state.collections.contains(entry.id)
                 let queued = state.isQueued(entry.id)
@@ -150,7 +151,7 @@ struct EntryListView: View {
             } else if loading && !entries.isEmpty {
                 ProgressView().frame(maxWidth: .infinity).listRowBackground(Color.clear)
             }
-            if let feedID = filter.feedID, state.capabilities?.feedHistory == true {
+            if let feedID = filter.feedID, !isFilterHidden, state.capabilities?.feedHistory == true {
                 Section {
                     Button("补抓网站历史文章", systemImage: "clock.arrow.circlepath") {
                         Task { await loadHistory(feedID) }
@@ -165,7 +166,7 @@ struct EntryListView: View {
         .listRowSpacing(8)
         .scrollContentBackground(.hidden)
         .background(p.canvas)
-        .navigationTitle(title)
+        .navigationTitle(isFilterHidden ? "" : title)
         .navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .top, spacing: 0) {
             if showsUnreadFilter { filters }
@@ -188,12 +189,9 @@ struct EntryListView: View {
                 }
             }
         }
-        .task(id: query) { await reset() }
-        .task(id: "\(state.dataRevision)|\(state.isNotificationsViewHidden)") {
+        .task(id: "\(query)|\(state.stealthFilterRevisionKey)") { await reset() }
+        .task(id: state.dataRevision) {
             if initialized {
-                if isFilterHidden {
-                    hasRemoteMore = false
-                }
                 do { try await reloadLocal() } catch { state.report(error) }
             }
         }
@@ -248,12 +246,13 @@ struct EntryListView: View {
         return try await store.loadEntries(
             feedId: filter.feedID, view: filter.view, onlyUnread: unread, starredOnly: filter.isStarred,
             limit: limit, feedIDs: categoryFeedIDs, order: query.ordering, published: today,
-            excludedViews: state.excludedTimelineViews
+            excludedViews: state.excludedTimelineViews, excludedFeedIDs: state.hiddenFeedIDs
         )
     }
 
     private func reloadLocal() async throws {
         let currentQuery = query
+        let revision = state.stealthFilterRevisionKey
         let rows = try await localEntries(limit: limit + 1, unread: onlyUnread)
         try Task.checkCancellation()
         let sliced = Array(rows.prefix(limit))
@@ -269,7 +268,8 @@ struct EntryListView: View {
             )
         }.value
         try Task.checkCancellation()
-        guard currentQuery == query else { return }
+        guard currentQuery == query, revision == state.stealthFilterRevisionKey else { return }
+        filterRevision = revision
         hasLocalMore = rows.count > limit
         entries = sliced
         rowModels = built
@@ -301,7 +301,7 @@ struct EntryListView: View {
         defer { loading = false }
         do {
             if !hasLocalMore && state.isOnline && hasRemoteMore {
-                var remainingSkips = state.isNotificationsViewHidden ? 4 : 0
+                var remainingSkips = state.hasAnyStealthFilterActive ? 4 : 0
                 while hasRemoteMore {
                     let feedIDs = categoryFeedIDs
                     let feedID = feedIDs.flatMap { $0.indices.contains(remoteFeedIndex) ? $0[remoteFeedIndex] : nil }
@@ -326,7 +326,11 @@ struct EntryListView: View {
                         remoteFeedIndex += 1
                         hasRemoteMore = feedIDs.map { remoteFeedIndex < $0.count } ?? false
                     }
-                    let hasVisibleRow = !state.isNotificationsViewHidden || rows.contains { !state.isFeedHidden($0.feedId) }
+                    let hidden = state.hiddenFeedIDs
+                    let hasVisibleRow = hidden.isEmpty || rows.contains { row in
+                        guard let id = row.feedId else { return true }
+                        return !hidden.contains(id)
+                    }
                     if hasVisibleRow || remainingSkips <= 0 { break }
                     remainingSkips -= 1
                 }

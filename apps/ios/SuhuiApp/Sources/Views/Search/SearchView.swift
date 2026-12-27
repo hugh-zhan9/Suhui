@@ -6,6 +6,7 @@ struct SearchView: View {
     @FocusState private var focused: Bool
     @State private var query = ""
     @State private var feedID: String?
+    @State private var filterRevision: String?
     @State private var results: [SearchEntryResult] = []
     @State private var cursor: String?
     @State private var loading = false
@@ -42,6 +43,7 @@ struct SearchView: View {
         let p = preferences.palette
         let online = state.canUseServer && state.capabilities?.search == true
 
+        let results = filterRevision == state.stealthFilterRevisionKey ? self.results : []
         List {
             Section {
                 Picker("范围", selection: $preferences.searchScope) {
@@ -118,7 +120,7 @@ struct SearchView: View {
         .onChange(of: sources) { _, ids in
             if let id = feedID, !ids.contains(id) { feedID = nil }
         }
-        .task(id: [keyword, preferences.searchScope.rawValue, String(online), feedID ?? "", String(state.isNotificationsViewHidden)]) {
+        .task(id: [keyword, preferences.searchScope.rawValue, String(online), feedID ?? "", state.stealthFilterRevisionKey]) {
             await search(reset: true, online: online)
         }
     }
@@ -157,7 +159,7 @@ struct SearchView: View {
             .frame(minHeight: 46)
             .background(p.card, in: .rect(cornerRadius: 14))
 
-            if let id = feedID {
+            if let id = feedID, !state.isFeedHidden(id) {
                 Button {
                     feedID = nil
                 } label: {
@@ -255,6 +257,7 @@ struct SearchView: View {
         if !reset && loading { return }
         if reset {
             request = UUID()
+            filterRevision = state.stealthFilterRevisionKey
             results = []
             cursor = nil
             local = !online
@@ -272,17 +275,18 @@ struct SearchView: View {
             if !local {
                 do {
                     var nextCursor = cursor
-                    var remainingSkips = state.isNotificationsViewHidden ? 3 : 0
+                    var remainingSkips = state.hasAnyStealthFilterActive ? 3 : 0
                     var collected: [SearchEntryResult] = []
                     while true {
                         let page = try await state.requireClient().search(
                             query: keyword, scope: scope, feedId: source, limit: 50, cursor: nextCursor
                         )
                         guard request == current, !Task.isCancelled else { return }
-                        let visible = state.isNotificationsViewHidden
-                            ? page.items.filter { !state.isFeedHidden($0.feedId) }
-                            : page.items
-                        collected += visible
+                        let hidden = state.hiddenFeedIDs
+                        collected += hidden.isEmpty ? page.items : page.items.filter { item in
+                            guard let id = item.feedId else { return true }
+                            return !hidden.contains(id)
+                        }
                         nextCursor = page.nextCursor
                         if !collected.isEmpty || nextCursor == nil || remainingSkips <= 0 { break }
                         remainingSkips -= 1
@@ -298,7 +302,7 @@ struct SearchView: View {
             }
             let page = try await state.sqliteStore?.searchOffline(
                 query: keyword, scope: scope, feedId: source, limit: 50,
-                excludedViews: state.excludedTimelineViews
+                excludedViews: state.excludedTimelineViews, excludedFeedIDs: state.hiddenFeedIDs
             ) ?? []
             guard request == current, !Task.isCancelled else { return }
             results = page

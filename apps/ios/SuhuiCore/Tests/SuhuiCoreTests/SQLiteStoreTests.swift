@@ -617,6 +617,89 @@ final class SQLiteStoreTests: XCTestCase {
         XCTAssertEqual(filteredSearch.map(\.id), ["e-article"])
         XCTAssertEqual(filteredNotes.map(\.id), ["n-article"])
     }
+
+    func testExcludedFeedsAndViewsKeepOtherSocialSourcesVisible() async throws {
+        let temp = try TempDirectory()
+        let store = try SQLiteStore(url: temp.url.appending(path: "hidden-accounts.sqlite"))
+        let sources: [(id: String, view: Int, url: String)] = [
+            ("feed-article", 0, "https://article.invalid"),
+            ("feed-notif", 5, "https://notify.invalid"),
+            ("feed-x-alice", 1, "x://timeline/following?account=alice"),
+            ("feed-x-bob", 1, "x://timeline/following?account=bob"),
+            ("feed-x-public", 1, "x://user/publicauthor"),
+        ]
+        try await store.applySyncDelta(.init(
+            serverTime: 100,
+            subscriptions: sources.map {
+                .init(id: "sub-\($0.id)", feedId: $0.id, userId: "u", view: $0.view, type: "feed")
+            },
+            feeds: sources.map { .init(id: $0.id, title: $0.id, url: $0.url) },
+            unread: sources.map { .init(id: $0.id, count: 1) },
+            collections: sources.map {
+                .init(entryId: "entry-\($0.id)", feedId: $0.id == "feed-x-bob" ? nil : $0.id, view: $0.view)
+            },
+            readingQueue: [],
+            entries: sources.map {
+                .init(id: "entry-\($0.id)", feedId: $0.id, title: "Shared \($0.id)", publishedAt: 10, insertedAt: 11, read: false)
+            },
+            hasMoreEntries: false,
+            annotations: .init(notes: sources.map {
+                .init(id: "note-\($0.id)", entryId: "entry-\($0.id)", content: "Note", createdAt: 20, updatedAt: 20)
+            }, highlights: [])
+        ))
+
+        let views: Set<Int> = [5]
+        let feeds: Set<String> = ["feed-x-bob"]
+        let social = ["feed-x-alice", "feed-x-public"]
+        let all = ["feed-article"] + social
+        for view in [nil, 1] as [Int?] {
+            let expected = view == nil ? all : social
+            let counts = try await store.timelineCounts(view: view, excludedViews: views, excludedFeedIDs: feeds)
+            let stars = try await store.starredCount(view: view, excludedViews: views, excludedFeedIDs: feeds)
+            let entries = try await store.loadEntries(view: view, excludedViews: views, excludedFeedIDs: feeds)
+            let starred = try await store.loadEntries(view: view, starredOnly: true, excludedViews: views, excludedFeedIDs: feeds)
+            XCTAssertEqual(counts.all, expected.count)
+            XCTAssertEqual(counts.unread, expected.count)
+            XCTAssertEqual(stars, expected.count)
+            XCTAssertEqual(entries.map(\.id).sorted(), expected.map { "entry-\($0)" })
+            XCTAssertEqual(starred.map(\.id).sorted(), expected.map { "entry-\($0)" })
+        }
+        let direct = try await store.loadEntries(feedId: "feed-x-bob", excludedViews: views, excludedFeedIDs: feeds)
+        let scoped = try await store.searchOffline(query: "Shared", feedId: "feed-x-bob", excludedViews: views, excludedFeedIDs: feeds)
+        let results = try await store.searchOffline(query: "Shared", excludedViews: views, excludedFeedIDs: feeds)
+        let onlyAccount = try await store.searchOffline(query: "Shared", excludedFeedIDs: feeds)
+        let notes = try await store.loadAnnotationLibrary(excludedViews: views, excludedFeedIDs: feeds)
+        XCTAssertTrue(direct.isEmpty)
+        XCTAssertTrue(scoped.isEmpty)
+        XCTAssertEqual(results.map(\.id).sorted(), all.map { "entry-\($0)" })
+        XCTAssertEqual(onlyAccount.map(\.id).sorted(), (all + ["feed-notif"]).sorted().map { "entry-\($0)" })
+        XCTAssertEqual(notes.map(\.id).sorted(), all.map { "note-\($0)" })
+    }
+
+    func testHiddenViewsKeepSharedFeedAndExcludeCollectionWithOnlyCollectionFeedID() async throws {
+        let temp = try TempDirectory()
+        let store = try SQLiteStore(url: temp.url.appending(path: "shared-feed.sqlite"))
+        try await store.applySyncDelta(.init(
+            serverTime: 100,
+            subscriptions: [
+                .init(id: "article", feedId: "f", userId: "u", view: 0, type: "feed"),
+                .init(id: "notification", feedId: "f", userId: "u", view: 5, type: "feed"),
+            ],
+            feeds: [.init(id: "f", title: "Feed", url: "https://feed.invalid")],
+            unread: [], collections: [
+                .init(entryId: "visible", feedId: "f", view: 0),
+                .init(entryId: "hidden", feedId: "feed-x-bob", view: 1),
+            ],
+            readingQueue: [], entries: [
+                summary("visible"),
+                .init(id: "hidden", feedId: nil, title: "Archived", publishedAt: 10, insertedAt: 11, read: false),
+            ], hasMoreEntries: false, annotations: .init(notes: [], highlights: [])
+        ))
+        let count = try await store.starredCount(excludedViews: [5], excludedFeedIDs: ["feed-x-bob"])
+        let entries = try await store.loadEntries(starredOnly: true, excludedViews: [5], excludedFeedIDs: ["feed-x-bob"])
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(entries.map(\.id), ["visible"])
+    }
 }
 
 final class TempDirectory {

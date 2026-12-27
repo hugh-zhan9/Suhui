@@ -63,7 +63,7 @@ struct SubscriptionViewPicker: View {
 
     private var visibleIndices: [Int] {
         labels.indices.filter {
-            !state.isNotificationsViewHidden || $0 != ReaderPreferences.notificationsViewID || $0 == selection
+            !state.excludedTimelineViews.contains($0) || $0 == selection
         }
     }
 

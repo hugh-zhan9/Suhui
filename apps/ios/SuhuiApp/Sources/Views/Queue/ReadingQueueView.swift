@@ -13,7 +13,7 @@ struct ReadingQueueView: View {
             default: false
             }
         }
-        if state.canUseServer, !pendingQueue, !state.isNotificationsViewHidden, let remoteStats { return remoteStats }
+        if state.canUseServer, !pendingQueue, !state.hasAnyStealthFilterActive, let remoteStats { return remoteStats }
         let visibleQueue = state.visibleReadingQueue
         let now = Int64(Date().timeIntervalSince1970 * 1_000)
         let completionTimes = visibleQueue.compactMap(\.completedAt)
@@ -25,6 +25,7 @@ struct ReadingQueueView: View {
 
     var body: some View {
         let p = state.preferences.palette
+        let stats = self.stats
         let items = state.visibleReadingQueue.filter { $0.status == status }
         let itemIDs = items.map(\.entryId)
         List {
@@ -71,7 +72,7 @@ struct ReadingQueueView: View {
         .scrollContentBackground(.hidden)
         .background(p.canvas)
         .navigationTitle("稍后读")
-        .task(id: [state.dataRevision, state.canUseServer ? 1 : 0]) { await loadStats() }
+        .task(id: [String(state.dataRevision), String(state.canUseServer), state.stealthFilterRevisionKey]) { await loadStats() }
         .refreshable {
             await state.syncNow()
             await loadStats()
@@ -80,7 +81,7 @@ struct ReadingQueueView: View {
 
     private func loadStats() async {
         remoteStats = nil
-        guard state.canUseServer else { return }
+        guard state.canUseServer, !state.hasAnyStealthFilterActive else { return }
         do {
             let stats = try await state.requireClient().readingQueueStats()
             try Task.checkCancellation()

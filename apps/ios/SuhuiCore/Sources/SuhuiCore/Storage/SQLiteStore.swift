@@ -451,80 +451,107 @@ public actor SQLiteStore {
         ))
         """
 
-    public func timelineCounts(view: Int? = nil, excludedViews: Set<Int> = []) throws -> (all: Int, unread: Int) {
+    private static func outsideHiddenViews(_ feed: String, parameter: String = "?") -> String {
+        // A feed shared with a visible subscription must remain available.
+        """
+        (\(feed) IS NULL OR \(feed) NOT IN (
+            SELECT feed_id FROM subscriptions WHERE feed_id IS NOT NULL
+            GROUP BY feed_id HAVING MIN(view IN (SELECT value FROM json_each(\(parameter)))) = 1
+        ))
+        """
+    }
+
+    private static func outsideHiddenFeeds(_ feed: String, parameter: String = "?") -> String {
+        "(\(feed) IS NULL OR \(feed) NOT IN (SELECT value FROM json_each(\(parameter))))"
+    }
+
+    public func timelineCounts(
+        view: Int? = nil, excludedViews: Set<Int> = [], excludedFeedIDs: Set<String> = []
+    ) throws -> (all: Int, unread: Int) {
+        var filters: [String] = []
+        var arguments: [SQLValue] = []
         if let view {
             if excludedViews.contains(view) { return (0, 0) }
-            return try db.rows("""
-                SELECT count(*), count(CASE WHEN e.read = 0 THEN 1 END)
-                FROM entries e
-                WHERE e.feed_id IN (SELECT id FROM feeds)
-                  AND EXISTS (
-                      SELECT 1 FROM subscriptions s
-                      WHERE s.feed_id = e.feed_id
-                        AND s.view = ?
-                        AND COALESCE(json_extract(s.json, '$.hideFromTimeline'), 0) != 1
-                  )
-                """, [.integer(Int64(view))]) { (Int($0.integer(0)!), Int($0.integer(1)!)) }[0]
+            filters.append("""
+                e.feed_id IN (SELECT id FROM feeds)
+                AND EXISTS (
+                    SELECT 1 FROM subscriptions s
+                    WHERE s.feed_id = e.feed_id
+                      AND s.view = ?
+                      AND COALESCE(json_extract(s.json, '$.hideFromTimeline'), 0) != 1
+                )
+                """)
+            arguments.append(.integer(Int64(view)))
+        } else {
+            filters.append(Self.timeline)
+            if !excludedViews.isEmpty {
+                filters.append(Self.outsideHiddenViews("e.feed_id"))
+                arguments.append(.text(try json(excludedViews.sorted())))
+            }
         }
-        if excludedViews.isEmpty {
-            return try db.rows("""
-                SELECT count(*), count(CASE WHEN e.read = 0 THEN 1 END)
-                FROM entries e WHERE \(Self.timeline)
-                """) { (Int($0.integer(0)!), Int($0.integer(1)!)) }[0]
+        if !excludedFeedIDs.isEmpty {
+            filters.append(Self.outsideHiddenFeeds("e.feed_id"))
+            arguments.append(.text(try json(excludedFeedIDs.sorted())))
         }
         return try db.rows("""
             SELECT count(*), count(CASE WHEN e.read = 0 THEN 1 END)
-            FROM entries e
-            WHERE \(Self.timeline)
-              AND (e.feed_id IS NULL OR e.feed_id NOT IN (
-                  SELECT feed_id FROM subscriptions
-                  WHERE feed_id IS NOT NULL AND view IN (SELECT value FROM json_each(?))
-              ))
-            """, [.text(try json(excludedViews.sorted()))]) { (Int($0.integer(0)!), Int($0.integer(1)!)) }[0]
+            FROM entries e WHERE \(filters.joined(separator: " AND "))
+            """, arguments) { (Int($0.integer(0)!), Int($0.integer(1)!)) }[0]
     }
 
-    public func starredCount(view: Int? = nil, excludedViews: Set<Int> = []) throws -> Int {
-        if let view {
-            if excludedViews.contains(view) { return 0 }
-            return try db.rows(
-                "SELECT count(*) FROM collections WHERE view = ?",
-                [.integer(Int64(view))]
-            ) { Int($0.integer(0)!) }[0]
-        }
-        if excludedViews.isEmpty {
+    public func starredCount(
+        view: Int? = nil, excludedViews: Set<Int> = [], excludedFeedIDs: Set<String> = []
+    ) throws -> Int {
+        if let view, excludedViews.contains(view) { return 0 }
+        if view == nil && excludedViews.isEmpty && excludedFeedIDs.isEmpty {
             return try db.rows("SELECT count(*) FROM collections") { Int($0.integer(0)!) }[0]
         }
-        let excludedJSON = try json(excludedViews.sorted())
+        var filters: [String] = []
+        var arguments: [SQLValue] = []
+        if let view {
+            filters.append("c.view = ?")
+            arguments.append(.integer(Int64(view)))
+        } else if !excludedViews.isEmpty {
+            let excludedJSON = try json(excludedViews.sorted())
+            filters.append("c.view NOT IN (SELECT value FROM json_each(?))")
+            filters.append(Self.outsideHiddenViews("COALESCE(c.feed_id, e.feed_id)"))
+            arguments += [.text(excludedJSON), .text(excludedJSON)]
+        }
+        if !excludedFeedIDs.isEmpty {
+            filters.append(Self.outsideHiddenFeeds("COALESCE(c.feed_id, e.feed_id)"))
+            arguments.append(.text(try json(excludedFeedIDs.sorted())))
+        }
         return try db.rows("""
             SELECT count(*) FROM collections c
             LEFT JOIN entries e ON e.id = c.entry_id
-            WHERE c.view NOT IN (SELECT value FROM json_each(?))
-              AND (COALESCE(c.feed_id, e.feed_id) IS NULL OR COALESCE(c.feed_id, e.feed_id) NOT IN (
-                  SELECT feed_id FROM subscriptions
-                  WHERE feed_id IS NOT NULL AND view IN (SELECT value FROM json_each(?))
-              ))
-            """, [.text(excludedJSON), .text(excludedJSON)]) { Int($0.integer(0)!) }[0]
+            WHERE \(filters.joined(separator: " AND "))
+            """, arguments) { Int($0.integer(0)!) }[0]
     }
 
     public func loadEntries(
         feedId: String? = nil, view: Int? = nil, onlyUnread: Bool = false, starredOnly: Bool = false,
         limit: Int = 50, offset: Int = 0, feedIDs: [String]? = nil, order: EntryOrder = .newest,
-        published: Range<Int64>? = nil, excludedViews: Set<Int> = []
+        published: Range<Int64>? = nil, excludedViews: Set<Int> = [], excludedFeedIDs: Set<String> = []
     ) throws -> [EntrySummary] {
         if let view, excludedViews.contains(view) { return [] }
+        if let feedId, excludedFeedIDs.contains(feedId) { return [] }
         var filters = ["1 = 1"]
         var arguments: [SQLValue] = []
         if !excludedViews.isEmpty {
             let excludedJSON = try json(excludedViews.sorted())
-            filters.append("""
-                (e.feed_id IS NULL OR e.feed_id NOT IN (
-                    SELECT feed_id FROM subscriptions
-                    WHERE feed_id IS NOT NULL AND view IN (SELECT value FROM json_each(?))
-                ))
-                """)
+            filters.append(Self.outsideHiddenViews("e.feed_id"))
             arguments.append(.text(excludedJSON))
             if starredOnly {
                 filters.append("c.view NOT IN (SELECT value FROM json_each(?))")
+                arguments.append(.text(excludedJSON))
+            }
+        }
+        if !excludedFeedIDs.isEmpty {
+            let excludedJSON = try json(excludedFeedIDs.sorted())
+            filters.append(Self.outsideHiddenFeeds("e.feed_id"))
+            arguments.append(.text(excludedJSON))
+            if starredOnly {
+                filters.append(Self.outsideHiddenFeeds("COALESCE(c.feed_id, e.feed_id)"))
                 arguments.append(.text(excludedJSON))
             }
         }
@@ -646,18 +673,18 @@ public actor SQLiteStore {
     }
 
     public func loadAnnotationLibrary(
-        kind: AnnotationKind? = nil, limit: Int = 50, offset: Int = 0, excludedViews: Set<Int> = []
+        kind: AnnotationKind? = nil, limit: Int = 50, offset: Int = 0,
+        excludedViews: Set<Int> = [], excludedFeedIDs: Set<String> = []
     ) throws -> [AnnotationLibraryItem] {
         var whereClauses = ["(? IS NULL OR a.kind = ?)"]
         var arguments: [SQLValue] = [.text(kind?.rawValue), .text(kind?.rawValue)]
         if !excludedViews.isEmpty {
-            whereClauses.append("""
-                (e.feed_id IS NULL OR e.feed_id NOT IN (
-                    SELECT feed_id FROM subscriptions
-                    WHERE feed_id IS NOT NULL AND view IN (SELECT value FROM json_each(?))
-                ))
-                """)
+            whereClauses.append(Self.outsideHiddenViews("e.feed_id"))
             arguments.append(.text(try json(excludedViews.sorted())))
+        }
+        if !excludedFeedIDs.isEmpty {
+            whereClauses.append(Self.outsideHiddenFeeds("e.feed_id"))
+            arguments.append(.text(try json(excludedFeedIDs.sorted())))
         }
         arguments.append(contentsOf: [.integer(Int64(max(0, limit))), .integer(Int64(max(0, offset)))])
         return try db.rows("""
@@ -1985,20 +2012,21 @@ public actor SQLiteStore {
 
     public func searchOffline(
         query: String, scope: SearchScope = .all, feedId: String? = nil, limit: Int = 20,
-        excludedViews: Set<Int> = []
+        excludedViews: Set<Int> = [], excludedFeedIDs: Set<String> = []
     ) throws -> [SearchEntryResult] {
+        if let feedId, excludedFeedIDs.contains(feedId) { return [] }
         let keyword = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !keyword.isEmpty, limit > 0 else { return [] }
 
-        let excludedFilter = excludedViews.isEmpty ? "" : """
-            AND (e.feed_id IS NULL OR e.feed_id NOT IN (
-                SELECT feed_id FROM subscriptions
-                WHERE feed_id IS NOT NULL AND view IN (SELECT value FROM json_each(?5))
-            ))
-            """
         var arguments: [SQLValue] = [.text(keyword), .bool(scope == .all), .text(feedId), .integer(Int64(limit))]
+        var excludedFilter = ""
         if !excludedViews.isEmpty {
+            excludedFilter += " AND " + Self.outsideHiddenViews("e.feed_id", parameter: "?\(arguments.count + 1)")
             arguments.append(.text(try json(excludedViews.sorted())))
+        }
+        if !excludedFeedIDs.isEmpty {
+            excludedFilter += " AND " + Self.outsideHiddenFeeds("e.feed_id", parameter: "?\(arguments.count + 1)")
+            arguments.append(.text(try json(excludedFeedIDs.sorted())))
         }
 
         return try db.rows("""

@@ -44,6 +44,30 @@ enum AutoReadabilityMode: String, CaseIterable, Sendable {
 @MainActor @Observable
 final class ReaderPreferences {
     static let notificationsViewID = 5
+
+    struct TimelineViewOption: Identifiable, Equatable, Sendable {
+        let id: Int
+        let label: String
+        let icon: String
+    }
+
+    static let timelineViewOptions: [TimelineViewOption] = (0...5).map {
+        .init(id: $0, label: SubscriptionViewKind.label(for: $0), icon: SubscriptionViewKind.icon(for: $0))
+    }
+
+    struct KnownXAccount: Codable, Equatable, Identifiable, Sendable {
+        var id: String { accountId }
+        let accountId: String
+        let displayHandle: String
+        let userHandle: String?
+        let userId: String?
+
+        var tokens: Set<String> {
+            Set([accountId, userId, userHandle?.trimmingCharacters(in: CharacterSet(charactersIn: "@"))]
+                .compactMap(XSourceURL.normalizeAccountId))
+        }
+    }
+
     enum FontFamily: String, CaseIterable, Identifiable {
         case system, serif, rounded
         var id: Self { self }
@@ -95,7 +119,21 @@ final class ReaderPreferences {
     var offlineUnreadLimit: Int { didSet { save(offlineUnreadLimit, "offlineUnreadLimit") } }
     var offlinePrefetchImages: Bool { didSet { save(offlinePrefetchImages, "offlinePrefetchImages") } }
     var vocabEnabled: Bool { didSet { save(vocabEnabled, "vocabEnabled") } }
-    var hideNotificationsView: Bool { didSet { save(hideNotificationsView, "hideNotificationsView") } }
+    private(set) var hiddenTimelineViews: Set<Int> {
+        didSet {
+            save(hiddenTimelineViews.sorted(), "hiddenTimelineViews")
+            save(hideNotificationsView, "hideNotificationsView")
+        }
+    }
+    var hideNotificationsView: Bool {
+        get { isTimelineViewHidden(Self.notificationsViewID) }
+        set { setTimelineViewHidden(Self.notificationsViewID, hidden: newValue) }
+    }
+    private(set) var hiddenXAccountIDs: Set<String> {
+        didSet { save(hiddenXAccountIDs.sorted(), "hiddenXAccountIDs") }
+    }
+    private(set) var knownXAccounts: [KnownXAccount]
+    private(set) var legacyDefaultXAccountId: String?
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -117,7 +155,82 @@ final class ReaderPreferences {
         offlineUnreadLimit = defaults.object(forKey: "reader.offlineUnreadLimit") as? Int ?? 100
         offlinePrefetchImages = defaults.object(forKey: "reader.offlinePrefetchImages") as? Bool ?? true
         vocabEnabled = defaults.object(forKey: "reader.vocabEnabled") as? Bool ?? false
-        hideNotificationsView = defaults.object(forKey: "reader.hideNotificationsView") as? Bool ?? false
+        if let views = defaults.array(forKey: "reader.hiddenTimelineViews") as? [Int] {
+            hiddenTimelineViews = Set(views)
+        } else {
+            let views = defaults.bool(forKey: "reader.hideNotificationsView") ? [Self.notificationsViewID] : []
+            hiddenTimelineViews = Set(views)
+            defaults.set(views, forKey: "reader.hiddenTimelineViews")
+        }
+        let ids = defaults.stringArray(forKey: "reader.hiddenXAccountIDs") ?? []
+        hiddenXAccountIDs = Set(ids.compactMap(XSourceURL.normalizeAccountId))
+        legacyDefaultXAccountId = defaults.string(forKey: "reader.legacyDefaultXAccountId")
+        knownXAccounts = defaults.data(forKey: "reader.knownXAccounts").flatMap {
+            try? JSONDecoder().decode([KnownXAccount].self, from: $0)
+        } ?? []
+    }
+
+    func isTimelineViewHidden(_ view: Int) -> Bool {
+        hiddenTimelineViews.contains(view)
+    }
+
+    func setTimelineViewHidden(_ view: Int, hidden: Bool) {
+        if hidden { hiddenTimelineViews.insert(view) }
+        else { hiddenTimelineViews.remove(view) }
+    }
+
+    func isXAccountHidden(_ accountId: String) -> Bool {
+        guard let id = XSourceURL.normalizeAccountId(accountId) else { return false }
+        return hiddenXAccountIDs.contains(id)
+    }
+
+    func isXAccountHidden(_ account: KnownXAccount) -> Bool {
+        !account.tokens.isDisjoint(with: hiddenXAccountIDs)
+    }
+
+    func setXAccountHidden(_ accountId: String, hidden: Bool) {
+        guard let id = XSourceURL.normalizeAccountId(accountId) else { return }
+        if hidden { hiddenXAccountIDs.insert(id) }
+        else { hiddenXAccountIDs.remove(id) }
+    }
+
+    func setXAccountHidden(_ account: KnownXAccount, hidden: Bool) {
+        var next = hiddenXAccountIDs
+        next.subtract(account.tokens)
+        if hidden, let id = XSourceURL.normalizeAccountId(account.accountId) {
+            next.insert(id)
+        }
+        if next != hiddenXAccountIDs {
+            hiddenXAccountIDs = next
+        }
+    }
+
+    func rememberXAccounts(_ accounts: [XAccountItem], legacyDefaultId: String?) {
+        let snapshots = accounts.map(\.knownAccount)
+        // An offline selection can be a handle or user ID from the source URL.
+        var hidden = hiddenXAccountIDs
+        for account in snapshots where !account.tokens.isDisjoint(with: hidden) {
+            hidden.subtract(account.tokens)
+            hidden.insert(account.accountId)
+        }
+        if hidden != hiddenXAccountIDs { hiddenXAccountIDs = hidden }
+        knownXAccounts = snapshots
+        legacyDefaultXAccountId = XSourceURL.normalizeAccountId(legacyDefaultId)
+        defaults.set(try? JSONEncoder().encode(snapshots), forKey: "reader.knownXAccounts")
+        defaults.set(legacyDefaultXAccountId, forKey: "reader.legacyDefaultXAccountId")
+    }
+
+    func resetAllStealthHiding() {
+        hiddenTimelineViews = []
+        hiddenXAccountIDs = []
+    }
+
+    func clearServerXAccountCache() {
+        hiddenXAccountIDs = []
+        knownXAccounts = []
+        legacyDefaultXAccountId = nil
+        defaults.removeObject(forKey: "reader.knownXAccounts")
+        defaults.removeObject(forKey: "reader.legacyDefaultXAccountId")
     }
 
     func remember(_ term: String) {
@@ -129,6 +242,13 @@ final class ReaderPreferences {
 
     private func save(_ value: Any, _ key: String) {
         defaults.set(value, forKey: "reader.\(key)")
+    }
+}
+
+extension XAccountItem {
+    var knownAccount: ReaderPreferences.KnownXAccount {
+        .init(accountId: accountId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              displayHandle: displayHandle, userHandle: userHandle, userId: userId)
     }
 }
 

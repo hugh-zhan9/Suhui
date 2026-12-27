@@ -206,7 +206,7 @@ struct SettingsView: View {
                     }
                     .listRowBackground(p.card)
                 }
-                aboutSection(preferences: $preferences, palette: p)
+                aboutSection(preferences: preferences, palette: p)
                 Section {
                     Button("断开连接", role: .destructive) { confirmingDisconnect = true }
                 }
@@ -306,7 +306,7 @@ struct SettingsView: View {
     }
 
     @ViewBuilder
-    private func aboutSection(preferences: Bindable<ReaderPreferences>, palette p: AppPalette) -> some View {
+    private func aboutSection(preferences: ReaderPreferences, palette p: AppPalette) -> some View {
         Section {
             HStack(spacing: 10) {
                 Image("BrandIcon")
@@ -325,17 +325,45 @@ struct SettingsView: View {
             .onTapGesture {
                 registerSecretVersionTap()
             }
-            if hiddenControlsUnlocked {
-                Toggle("隐藏「通知」视图及内容", isOn: preferences.hideNotificationsView)
-            }
         } header: {
             Text("关于")
-        } footer: {
-            if hiddenControlsUnlocked {
-                Text("开启后将在订阅视图栏、全部文章、未读计数、搜索、稍后读与笔记高亮中隐藏「通知」分类下的全部内容。关闭设置页后此开关会自动重新隐藏。")
-            }
         }
         .listRowBackground(p.card)
+
+        if hiddenControlsUnlocked {
+            Section("隐藏内容类型") {
+                ForEach(ReaderPreferences.timelineViewOptions) { option in
+                    Toggle(isOn: Binding(
+                        get: { preferences.isTimelineViewHidden(option.id) },
+                        set: { preferences.setTimelineViewHidden(option.id, hidden: $0) }
+                    )) {
+                        Label(option.label, systemImage: option.icon)
+                    }
+                }
+            }
+            .listRowBackground(p.card)
+
+            let accounts = state.stealthSelectableXAccounts
+            Section {
+                if accounts.isEmpty {
+                    Text("当前暂无已绑定的 X 账号").foregroundStyle(.secondary)
+                }
+                ForEach(accounts) { account in
+                    Toggle("隐藏 \(account.displayHandle)", isOn: Binding(
+                        get: { preferences.isXAccountHidden(account) },
+                        set: { preferences.setXAccountHidden(account, hidden: $0) }
+                    ))
+                }
+                if state.hasAnyStealthFilterActive {
+                    Button("恢复显示全部已隐藏内容") { preferences.resetAllStealthHiding() }
+                }
+            } header: {
+                Text("隐藏 X 账号")
+            } footer: {
+                Text("关闭设置页后，此面板会自动重新隐藏。")
+            }
+            .listRowBackground(p.card)
+        }
     }
 
     private var translationConfigSummary: String {
@@ -388,34 +416,37 @@ struct SettingsView: View {
 
     @ViewBuilder
     private func xAccountSection(palette p: AppPalette) -> some View {
-        let status = state.xAccountStatus
-        let connState = status?.state ?? .disconnected
+        let accounts = state.visibleXAccounts
+        let needsReauth = state.visibleXAccountsNeedingReauth
+        let multiple = accounts.count > 1
+        let connection = accounts.first?.state ?? .disconnected
+        let connectedCount = accounts.count(where: \.connected)
+        let badge = multiple
+            ? (needsReauth.isEmpty ? "已连接 \(connectedCount)/\(accounts.count)" : "需重新登录")
+            : connection.displayLabel
+        let color: Color = multiple ? (needsReauth.isEmpty ? .green : .red) : connection.badgeColor
         Section {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
-                    if let primary = state.xAccounts.first(where: { $0.accountId == state.primaryXAccountId }) {
-                        Text(primary.displayHandle)
-                        if state.xAccounts.count > 1 {
-                            Text("主账号 · 共 \(state.xAccounts.count) 个账号")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                    } else {
-                        Text("未登录 X 账号")
+                    Text(accounts.isEmpty ? "未登录 X 账号" : accounts.map(\.displayHandle).joined(separator: " · "))
+                    if multiple {
+                        Text("已绑定 \(accounts.count) 个账号")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 Spacer()
-                if state.isLoadingXStatus {
+                if state.isLoadingXStatus && accounts.isEmpty {
                     ProgressView().controlSize(.small)
                 } else {
-                    Text(connState.displayLabel)
+                    Text(badge)
                         .font(.caption.weight(.semibold))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .foregroundStyle(connState.badgeColor)
-                        .background(connState.badgeColor.opacity(0.14), in: .capsule)
+                        .foregroundStyle(color)
+                        .background(color.opacity(0.14), in: .capsule)
                 }
             }
-            ForEach(state.xAccountsNeedingReauth) { account in
+            ForEach(needsReauth) { account in
                 Text("\(account.displayHandle) \(account.state.displayLabel)，请重新登录。")
                     .font(.caption)
                     .foregroundStyle(.red)

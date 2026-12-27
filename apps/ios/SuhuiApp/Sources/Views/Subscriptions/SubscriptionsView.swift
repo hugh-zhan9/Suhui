@@ -67,6 +67,7 @@ struct SubscriptionsView: View {
     @Binding var path: NavigationPath
     @State private var selectedView: Int?
     @State private var collapsed: Set<SubscriptionCategory> = []
+    @State private var countsRevision: String?
     @State private var counts: (all: Int, unread: Int)?
     @State private var starredCount: Int?
     @State private var showingAdd = false
@@ -98,15 +99,16 @@ struct SubscriptionsView: View {
     }
 
     private var countTaskKey: String {
-        "\(state.dataRevision)|\(selectedView.map(String.init) ?? "all")|\(state.isNotificationsViewHidden)"
+        "\(state.dataRevision)|\(selectedView.map(String.init) ?? "all")|\(state.stealthFilterRevisionKey)"
     }
 
     var body: some View {
         let p = state.preferences.palette
+        let groups = self.groups
         List {
-            if state.hasXSubscriptions && !state.xAccountsNeedingReauth.isEmpty {
+            if state.hasVisibleXSubscriptions && !state.visibleXAccountsNeedingReauth.isEmpty {
                 Section {
-                    ForEach(state.xAccountsNeedingReauth) { account in
+                    ForEach(state.visibleXAccountsNeedingReauth) { account in
                         HStack(spacing: 10) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .foregroundStyle(.red)
@@ -187,7 +189,11 @@ struct SubscriptionsView: View {
                 Button("添加订阅", systemImage: "plus") { showingAdd = true }
             }
         }
-        .sheet(isPresented: $showingAdd) { AddSubscriptionSheet(initialView: selectedView ?? 0) }
+        .sheet(isPresented: $showingAdd) {
+            let initialView = selectedView ?? availableViews.compactMap { $0 }.first
+                ?? ReaderPreferences.timelineViewOptions.first { !state.excludedTimelineViews.contains($0.id) }?.id ?? 0
+            AddSubscriptionSheet(initialView: initialView)
+        }
         .sheet(isPresented: $showingSettings) { SettingsView() }
         .sheet(item: $xLoginAccount) { account in
             XLoginSheet(targetAccountId: account.accountId, targetAccountHandle: account.userHandle)
@@ -201,18 +207,25 @@ struct SubscriptionsView: View {
                 self.selectedView = nil
             }
         }
-        .onChange(of: state.isNotificationsViewHidden) { _, hidden in
-            if hidden, selectedView == ReaderPreferences.notificationsViewID {
-                selectedView = nil
+        .onChange(of: state.stealthFilterRevisionKey) {
+            if let selectedView, state.excludedTimelineViews.contains(selectedView) || !availableViews.contains(selectedView) {
+                self.selectedView = nil
             }
         }
         .task(id: countTaskKey) {
             do {
+                let revision = countTaskKey
                 let targetView = selectedView
                 let excluded = state.excludedTimelineViews
-                let value = try await state.sqliteStore?.timelineCounts(view: targetView, excludedViews: excluded)
-                let starred = try await state.sqliteStore?.starredCount(view: targetView, excludedViews: excluded)
+                let hiddenFeeds = state.hiddenFeedIDs
+                let value = try await state.sqliteStore?.timelineCounts(
+                    view: targetView, excludedViews: excluded, excludedFeedIDs: hiddenFeeds
+                )
+                let starred = try await state.sqliteStore?.starredCount(
+                    view: targetView, excludedViews: excluded, excludedFeedIDs: hiddenFeeds
+                )
                 try Task.checkCancellation()
+                countsRevision = revision
                 counts = value
                 starredCount = starred
             } catch {
@@ -310,12 +323,13 @@ struct SubscriptionsView: View {
 
     private var overview: some View {
         let p = state.preferences.palette
-        let displayedStarred = (selectedView == nil && !state.isNotificationsViewHidden)
+        let current = countsRevision == countTaskKey
+        let displayedStarred = (selectedView == nil && !state.hasAnyStealthFilterActive)
             ? state.collections.count
-            : starredCount
+            : (current ? starredCount : nil)
         return LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-            tile(.all(selectedView), "tray.full.fill", counts?.all, p.accent)
-            tile(.unread(selectedView), "circle.fill", counts?.unread, p.accent)
+            tile(.all(selectedView), "tray.full.fill", current ? counts?.all : nil, p.accent)
+            tile(.unread(selectedView), "circle.fill", current ? counts?.unread : nil, p.accent)
             tile(.starred(selectedView), "star.fill", displayedStarred, p.ornament)
             tile(.queue, "clock.fill", state.visibleReadingQueue.count { $0.status == .pending }, p.ornament)
         }

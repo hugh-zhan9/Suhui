@@ -89,7 +89,8 @@ final class AppState {
     var errorBanner: String?
     var pendingPairingURL: URL?
 
-    private(set) var subscriptions: [SubscriptionItem] = []
+    private var allSubscriptions: [SubscriptionItem] = []
+    var subscriptions: [SubscriptionItem] { visibleSubscriptions }
     private(set) var feedsById: [String: FeedItem] = [:]
     private(set) var feedNamesById: [String: String] = [:]
     private(set) var feedAvatarURLsById: [String: URL] = [:]
@@ -101,16 +102,49 @@ final class AppState {
     private(set) var capabilities: ServerCapabilities?
     private(set) var latestTranslationProgress: TranslationProgressEvent?
 
-    var isNotificationsViewHidden: Bool { preferences.hideNotificationsView }
+    var excludedTimelineViews: Set<Int> { preferences.hiddenTimelineViews }
+    var hiddenXAccountIDs: Set<String> { preferences.hiddenXAccountIDs }
+    var hasAnyStealthFilterActive: Bool { !excludedTimelineViews.isEmpty || !hiddenXAccountIDs.isEmpty }
 
-    var excludedTimelineViews: Set<Int> {
-        preferences.hideNotificationsView ? [ReaderPreferences.notificationsViewID] : []
+    var stealthFilterRevisionKey: String {
+        // Account aliases and the owner of legacy sources can change after a status refresh.
+        "\(excludedTimelineViews.sorted())|\(hiddenXAccountIDs.sorted())|\(hiddenFeedIDs.sorted())"
+    }
+
+    private var effectiveHiddenXAccountTokens: Set<String> {
+        var tokens = hiddenXAccountIDs
+        guard !tokens.isEmpty else { return [] }
+        for account in serverXAccounts.map(\.knownAccount) + preferences.knownXAccounts {
+            let aliases = account.tokens
+            if !aliases.isDisjoint(with: tokens) { tokens.formUnion(aliases) }
+        }
+        return tokens
+    }
+
+    private func isFeedHiddenByXAccount(_ feedId: String?, tokens: Set<String>) -> Bool {
+        guard !tokens.isEmpty, let feedId, let source = XSourceURL.parse(feedsById[feedId]?.url),
+              source.kind != .user else { return false }
+        let id = source.accountId ?? primaryXAccountId ?? serverXAccounts.first?.accountId ?? preferences.legacyDefaultXAccountId
+        guard let token = XSourceURL.normalizeAccountId(id) else { return false }
+        return tokens.contains(token)
     }
 
     var hiddenFeedIDs: Set<String> {
+        guard hasAnyStealthFilterActive else { return [] }
         let excluded = excludedTimelineViews
-        guard !excluded.isEmpty else { return [] }
-        return Set(subscriptions.lazy.filter { excluded.contains($0.view) }.compactMap(\.feedId))
+        var hidden: Set<String> = []
+        if !excluded.isEmpty {
+            hidden = Set(allSubscriptions.lazy.filter { excluded.contains($0.view) }.compactMap(\.feedId))
+            hidden.subtract(allSubscriptions.lazy.filter { !excluded.contains($0.view) }.compactMap(\.feedId))
+        }
+        let tokens = effectiveHiddenXAccountTokens
+        if !tokens.isEmpty {
+            let feedIDs = Set(feedsById.keys).union(allSubscriptions.compactMap(\.feedId))
+            for id in feedIDs where isFeedHiddenByXAccount(id, tokens: tokens) {
+                hidden.insert(id)
+            }
+        }
+        return hidden
     }
 
     func isFeedHidden(_ feedId: String?) -> Bool {
@@ -119,9 +153,12 @@ final class AppState {
     }
 
     var visibleSubscriptions: [SubscriptionItem] {
+        guard hasAnyStealthFilterActive else { return allSubscriptions }
         let excluded = excludedTimelineViews
-        guard !excluded.isEmpty else { return subscriptions }
-        return subscriptions.filter { !excluded.contains($0.view) }
+        let tokens = effectiveHiddenXAccountTokens
+        return allSubscriptions.filter {
+            !excluded.contains($0.view) && !isFeedHiddenByXAccount($0.feedId, tokens: tokens)
+        }
     }
 
     var visibleReadingQueue: [ReadingQueueItem] {
@@ -134,8 +171,8 @@ final class AppState {
     }
 
     // MARK: - X Account & Lists State
-    private(set) var xAccountStatus: XAccountStatus?
-    private(set) var xAccounts: [XAccountItem] = []
+    private var serverXAccounts: [XAccountItem] = []
+    var xAccounts: [XAccountItem] { visibleXAccounts }
     private(set) var primaryXAccountId: String?
     private(set) var xListsByAccount: [String: [XListSummary]] = [:]
     private(set) var usesLegacyXSession = false
@@ -143,10 +180,31 @@ final class AppState {
     private(set) var loadingXListAccounts: Set<String> = []
 
     var isLoadingXStatus: Bool { xStatusRequestID != nil }
-    var connectedXAccounts: [XAccountItem] { xAccounts.filter(\.connected) }
-    var xAccountsNeedingReauth: [XAccountItem] { xAccounts.filter { $0.state.needsReauth } }
-    var xLists: [XListSummary] { xListsByAccount[primaryXAccountId ?? "__primary__"] ?? [] }
-    var canAddXAccount: Bool { canUseServer && (!usesLegacyXSession || xAccounts.isEmpty) }
+    var visibleXAccounts: [XAccountItem] {
+        let tokens = effectiveHiddenXAccountTokens
+        guard !tokens.isEmpty else { return serverXAccounts }
+        return serverXAccounts.filter { $0.knownAccount.tokens.isDisjoint(with: tokens) }
+    }
+
+    var visibleConnectedXAccounts: [XAccountItem] { visibleXAccounts.filter(\.connected) }
+    var visibleXAccountsNeedingReauth: [XAccountItem] { visibleXAccounts.filter { $0.state.needsReauth } }
+
+    var stealthSelectableXAccounts: [ReaderPreferences.KnownXAccount] {
+        var accounts: [ReaderPreferences.KnownXAccount] = []
+        var seen: Set<String> = []
+        for account in serverXAccounts.map(\.knownAccount) + preferences.knownXAccounts {
+            let tokens = account.tokens
+            if seen.isDisjoint(with: tokens) { accounts.append(account) }
+            seen.formUnion(tokens)
+        }
+        let sourceIDs = feedsById.values.compactMap { XSourceURL.parse($0.url)?.accountId }
+        for id in Set(sourceIDs).union(hiddenXAccountIDs).sorted() where !seen.contains(id) {
+            accounts.append(.init(accountId: id, displayHandle: id, userHandle: nil, userId: nil))
+        }
+        return accounts
+    }
+
+    var canAddXAccount: Bool { canUseServer && (!usesLegacyXSession || serverXAccounts.isEmpty) }
 
     // MARK: - Offline Dictionary & Vocabulary State
     private(set) var dictionaryPacks: [DictionaryPackStatus] = []
@@ -296,6 +354,7 @@ final class AppState {
                 imageCacheBytes = 0
                 preferences.recentSearches = []
                 preferences.feedReadability = [:]
+                preferences.clearServerXAccountCache()
                 enriched = credentials.mergingServerCapabilities(capabilities)
             }
             try keychain.save(enriched)
@@ -566,8 +625,9 @@ final class AppState {
             lastServerId = nil
             preferences.recentSearches = []
             preferences.feedReadability = [:]
+            preferences.clearServerXAccountCache()
         }
-        subscriptions = []
+        allSubscriptions = []
         feedsById = [:]
         feedNamesById = [:]
         feedAvatarURLsById = [:]
@@ -799,7 +859,7 @@ final class AppState {
             try Task.checkCancellation()
             guard session == sessionID else { return }
             guard version == localMutationVersion else { continue }
-            subscriptions = snapshot.subscriptions
+            allSubscriptions = snapshot.subscriptions
             readingQueueFeedIDs = queueFeeds
             let feedsMap = Dictionary(uniqueKeysWithValues: snapshot.feeds.map { ($0.id, $0) })
             feedsById = feedsMap
@@ -1333,8 +1393,8 @@ final class AppState {
 
     // MARK: - X Account, Lists & Replies
 
-    var hasXSubscriptions: Bool {
-        subscriptions.contains { sub in
+    var hasVisibleXSubscriptions: Bool {
+        visibleSubscriptions.contains { sub in
             guard let fid = sub.feedId else { return false }
             if sub.view == 1 { return true }
             if let feed = feedsById[fid], XSourceURL.isXSourceURL(feed.url) { return true }
@@ -1342,22 +1402,26 @@ final class AppState {
         }
     }
 
-    func isSubscribedToXSource(
-        _ sourceURL: String, isPrimaryAccount: Bool = false, unscopedFallbackURL: String? = nil
-    ) -> Bool {
+    var legacyDefaultXAccountToken: String? {
+        XSourceURL.normalizeAccountId(primaryXAccountId ?? serverXAccounts.first?.accountId ?? preferences.legacyDefaultXAccountId)
+    }
+
+    func isSubscribedToXSource(_ sourceURL: String, accountId: String? = nil) -> Bool {
         guard let target = XSourceURL.parse(sourceURL) else { return false }
-        let legacy = isPrimaryAccount ? XSourceURL.parse(unscopedFallbackURL) : nil
-        return subscriptions.contains { subscription in
+        let isLegacyOwner = accountId.flatMap(XSourceURL.normalizeAccountId) != nil
+            && XSourceURL.normalizeAccountId(accountId) == legacyDefaultXAccountToken
+        let legacy = isLegacyOwner ? XSourceURL.parse(target.unscopedURL) : nil
+        return allSubscriptions.contains { subscription in
             guard let id = subscription.feedId, let source = XSourceURL.parse(feedsById[id]?.url) else {
                 return false
             }
-            return source == target || source == legacy
+            if source.kind != .user && source.accountId == nil { return source == legacy }
+            return source == target
         }
     }
 
     private func clearXAccountState() {
-        xAccountStatus = nil
-        xAccounts = []
+        serverXAccounts = []
         primaryXAccountId = nil
         xListsByAccount = [:]
         usesLegacyXSession = false
@@ -1368,29 +1432,29 @@ final class AppState {
     private func applyLegacyXStatus(_ status: XAccountStatus) {
         xStatusRequestID = nil
         usesLegacyXSession = true
-        xAccountStatus = status
         if status.state == .disconnected {
-            xAccounts = []
+            serverXAccounts = []
             primaryXAccountId = nil
             xListsByAccount = [:]
         } else {
             // Old servers have no account ID. Keep the synthetic ID local to selection and caching.
             let id = status.accountId ?? status.userId ?? "__primary__"
             primaryXAccountId = id
-            xAccounts = [XAccountItem(accountId: id, isPrimary: true, status: status)]
+            serverXAccounts = [XAccountItem(accountId: id, isPrimary: true, status: status)]
         }
+        preferences.rememberXAccounts(serverXAccounts, legacyDefaultId: primaryXAccountId ?? serverXAccounts.first?.accountId)
     }
 
     private func applyXAccounts(_ response: XAccountsListResponse) {
-        // A status read started before a primary switch or removal must not undo it.
+        // A status read started before an account update must not undo it.
         xStatusRequestID = nil
         usesLegacyXSession = false
-        xAccounts = response.accounts
-        let primary = xAccounts.first { $0.accountId == response.primaryAccountId }
-            ?? xAccounts.first(where: \.isPrimary) ?? xAccounts.first
+        serverXAccounts = response.accounts
+        let primary = serverXAccounts.first { $0.accountId == response.primaryAccountId }
+            ?? serverXAccounts.first(where: \.isPrimary) ?? serverXAccounts.first
         primaryXAccountId = primary?.accountId
-        xAccountStatus = primary?.asAccountStatus ?? XAccountStatus(connected: false, state: .disconnected)
-        let ids = Set(xAccounts.map(\.accountId))
+        preferences.rememberXAccounts(serverXAccounts, legacyDefaultId: primaryXAccountId ?? serverXAccounts.first?.accountId)
+        let ids = Set(serverXAccounts.map(\.accountId))
         xListsByAccount = xListsByAccount.filter { ids.contains($0.key) }
     }
 
@@ -1447,14 +1511,6 @@ final class AppState {
         return status
     }
 
-    func setPrimaryXAccount(accountId: String) async throws {
-        guard canUseServer else { throw AppError.offline }
-        let session = sessionID
-        let response = try await requireClient().setPrimaryXAccount(accountId: accountId)
-        guard session == sessionID else { return }
-        applyXAccounts(response)
-    }
-
     func removeXAccount(accountId: String) async throws {
         guard canUseServer else { throw AppError.offline }
         let session = sessionID
@@ -1480,7 +1536,7 @@ final class AppState {
         defer { if session == sessionID { loadingXListAccounts.remove(key) } }
         let lists = try await requireClient().listXLists(accountId: usesLegacyXSession ? nil : accountId)
         guard session == sessionID else { return lists }
-        if let id, !xAccounts.contains(where: { $0.accountId == id }) { return lists }
+        if let id, !serverXAccounts.contains(where: { $0.accountId == id }) { return lists }
         xListsByAccount[key] = lists
         return lists
     }

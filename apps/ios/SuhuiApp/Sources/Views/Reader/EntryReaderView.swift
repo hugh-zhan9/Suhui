@@ -140,8 +140,11 @@ struct EntryReaderView: View {
 
     private var entryXAccount: XAccountItem? {
         let feed = detail?.feedId.flatMap { state.feedsById[$0] }
-        let accountId = XSourceURL.parse(feed?.url)?.accountId ?? state.primaryXAccountId
-        return state.xAccounts.first { $0.accountId == accountId }
+        if let parsed = XSourceURL.parse(feed?.url), parsed.kind != .user {
+            let targetToken = XSourceURL.normalizeAccountId(parsed.accountId) ?? state.legacyDefaultXAccountToken
+            return state.visibleXAccounts.first { XSourceURL.normalizeAccountId($0.accountId) == targetToken }
+        }
+        return state.visibleConnectedXAccounts.isEmpty ? state.visibleXAccountsNeedingReauth.first : nil
     }
 
     private var isXEntry: Bool {
@@ -249,6 +252,14 @@ struct EntryReaderView: View {
     }
 
     var body: some View {
+        if state.isFeedHidden(detail?.feedId) {
+            ContentUnavailableView("无法打开文章", systemImage: "doc.text")
+        } else {
+            readerContent
+        }
+    }
+
+    private var readerContent: some View {
         Group {
             if let detail {
                 ReaderWebView(
@@ -1349,6 +1360,7 @@ struct EntryReaderView: View {
             let cached = try await store.loadEntryDetail(id: id)
             guard current() else { return }
             if let cached {
+                guard !state.isFeedHidden(cached.feedId) else { throw AppError.missingEntry }
                 isRead = cached.read
                 applyDetail(cached)
             }
@@ -1365,6 +1377,7 @@ struct EntryReaderView: View {
                         throw AppError.missingEntry
                     }
                     guard current() else { return }
+                    guard !state.isFeedHidden(remote.feedId) else { throw AppError.missingEntry }
                     try await store.saveEntryDetail(remote, preserveReadState: cached != nil)
                     guard current() else { return }
                     if cached == nil { isRead = remote.read }
