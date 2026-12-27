@@ -865,6 +865,46 @@ final class LocalTranslationTests: XCTestCase {
         XCTAssertEqual(fallback.translation.content, "<p>全量重译</p><p>全量重译</p>")
     }
 
+    func testBlockRetranslationPlanSupportsDivLeafBlocksEmptySpacersAndCodeBlocks() throws {
+        let sourceHTML = """
+        <div class="article-root">
+          <div class="spacer"></div>
+          <p><img src="https://example.com/banner.jpg" alt="banner" /></p>
+          <div class="x-retweet-banner">Alice Retweeted</div>
+          <div class="x-tweet-body"><div>Store session cookie safely.</div></div>
+          <pre><code>const cookie = "raw";</code></pre>
+          <div>Keep TLS enabled.</div>
+        </div>
+        """
+        let existingTranslatedHTML = """
+        <div class="article-root">
+          <div class="spacer"></div>
+          <p><img src="https://example.com/banner.jpg" alt="banner" /></p>
+          <div class="x-retweet-banner">Alice 转推了</div>
+          <div class="x-tweet-body"><div>安全存储会话饼干。</div></div>
+          <pre><code>const cookie = "raw";</code></pre>
+          <div>保持 TLS 开启。</div>
+        </div>
+        """
+
+        let plan = try XCTUnwrap(HTMLBlockRetranslationPlan(
+            sourceHTML: sourceHTML,
+            existingTranslatedHTML: existingTranslatedHTML
+        ))
+        XCTAssertEqual(plan.blocks.count, 3)
+        XCTAssertEqual(plan.blocks.map(\.tagName), ["div", "div", "div"])
+        XCTAssertEqual(plan.blocks.map(\.sourcePlainText), [
+            "Alice Retweeted",
+            "Store session cookie safely.",
+            "Keep TLS enabled.",
+        ])
+        XCTAssertEqual(plan.matchingBlockIndices(matchTerm: "cookie", selectedParagraphText: nil), [1])
+        let spliced = plan.splice([1: "<div>安全存储会话 Cookie。</div>"])
+        XCTAssertTrue(spliced.contains("<div>安全存储会话 Cookie。</div>"))
+        XCTAssertTrue(spliced.contains(#"<pre><code>const cookie = "raw";</code></pre>"#))
+        XCTAssertTrue(spliced.contains("<div>保持 TLS 开启。</div>"))
+    }
+
     func testBrokenInlineCodeTriggersFailoverToBackupProfile() async throws {
         let mock = mockTranslationHTTP { request in
             let path = request.url?.path ?? ""

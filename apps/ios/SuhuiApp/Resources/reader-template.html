@@ -84,6 +84,9 @@
         font-weight: 750;
         letter-spacing: -0.028em;
       }
+      #title .suhui-bilingual-title {
+        margin-top: 0.26em;
+      }
       #title[hidden],
       #byline[hidden] {
         display: none;
@@ -345,11 +348,23 @@
         background: var(--mark);
         border-radius: 0.15em;
       }
-      .suhui-translation-block {
-        margin: -0.25em 0 1.1em;
-        padding-inline-start: 0.8em;
-        border-inline-start: 2px solid var(--rule);
+      .suhui-bilingual-translation {
+        margin-block-start: 0.35em;
         color: var(--muted);
+        opacity: 0.86;
+      }
+      div.suhui-bilingual-translation {
+        margin-block-end: 0.85em;
+      }
+      :is(li, td, th) > .suhui-bilingual-translation,
+      .suhui-bilingual-translation:last-child {
+        margin-block-end: 0;
+      }
+      article
+        :is(p, h1, h2, h3, h4, h5, h6, blockquote, figure, figcaption, dt, dd, div):has(
+          + .suhui-bilingual-translation
+        ) {
+        margin-bottom: 0.35em;
       }
       .suhui-highlight-pulse {
         animation: highlight-pulse 0.65s ease-in-out 2 alternate;
@@ -556,14 +571,13 @@
         align-items: center;
         gap: 12px;
       }
-      #translation:not([hidden]):not(.translated-only) {
-        margin-top: 1.5em;
-        padding-top: 1.2em;
-        border-top: 1px solid var(--rule);
-      }
       [data-theme="dark"] article {
         color: var(--ink) !important;
         background-color: transparent !important;
+      }
+      [data-theme="dark"] article .suhui-bilingual-translation {
+        color: var(--muted) !important;
+        opacity: 0.9 !important;
       }
       [data-theme="dark"]
         article
@@ -841,11 +855,17 @@
       let sourceHTML = ""
       let translationHTML = ""
       let translationMode = "bilingual"
-      const paragraphSelector =
-        "p, h1, h2, h3, h4, h5, h6, li, blockquote, figcaption, dt, dd, td, th"
+      let translationLang = "zh-CN"
+      const BLOCK_SELECTOR =
+        "p, h1, h2, h3, h4, h5, h6, li, figcaption, td, th, dt, dd, blockquote, div"
+      const EXCLUDED_TRANSLATION_ANCESTOR_SELECTOR =
+        "pre, code, script, style, noscript, svg, math, .suhui-img-fallback, [data-suhui-translation]"
+      const DUPLICATED_MEDIA_SELECTOR =
+        "img, picture, source, video, audio, iframe, canvas, svg, pre, .suhui-img-fallback"
       let baseURL
       let entryMedia = []
       let currentTitle = ""
+      let currentTranslatedTitle = ""
       let currentRawTitle = ""
       let currentByline = ""
       let currentIsSocialMedia = false
@@ -889,9 +909,14 @@
         element.loading = "lazy"
       }
 
-      function safeFragment(html) {
+      function safeFragment(html, { stripMedia = false } = {}) {
         const template = document.createElement("template")
         template.innerHTML = html
+        if (stripMedia) {
+          for (const media of template.content.querySelectorAll(DUPLICATED_MEDIA_SELECTOR)) {
+            media.remove()
+          }
+        }
         const blocked = new Set([
           "script",
           "style",
@@ -1233,12 +1258,41 @@
 
       function blockPlainTextWithoutTranslation(block) {
         if (!block) return ""
-        if (!block.querySelector("[data-suhui-translation]")) {
+        if (
+          !block.querySelector(
+            "[data-suhui-translation], .suhui-img-fallback, script, style, noscript",
+          )
+        ) {
           return collapseWhitespace(block.textContent ?? "").trim()
         }
         const clone = block.cloneNode(true)
-        for (const row of clone.querySelectorAll("[data-suhui-translation]")) row.remove()
+        for (const row of clone.querySelectorAll(
+          "[data-suhui-translation], .suhui-img-fallback, script, style, noscript",
+        )) {
+          row.remove()
+        }
         return collapseWhitespace(clone.textContent ?? "").trim()
+      }
+
+      function isLeafTranslationBlock(element) {
+        if (!element || element.closest(EXCLUDED_TRANSLATION_ANCESTOR_SELECTOR)) return false
+        if (!blockPlainTextWithoutTranslation(element)) return false
+        return ![...element.querySelectorAll(BLOCK_SELECTOR)].some(
+          (child) =>
+            !child.closest(EXCLUDED_TRANSLATION_ANCESTOR_SELECTOR) &&
+            blockPlainTextWithoutTranslation(child).length > 0,
+        )
+      }
+
+      function leafBlocks(container) {
+        if (!container) return []
+        return [...container.querySelectorAll(BLOCK_SELECTOR)].filter(isLeafTranslationBlock)
+      }
+
+      function stripDuplicatedMedia(element) {
+        for (const media of element.querySelectorAll(DUPLICATED_MEDIA_SELECTOR)) {
+          media.remove()
+        }
       }
 
       function selectionParagraphText(node) {
@@ -1251,14 +1305,16 @@
             if (orig) return orig
           }
           const prev = transRow.previousElementSibling
-          if (prev?.matches?.(paragraphSelector)) {
+          if (prev?.matches?.(BLOCK_SELECTOR)) {
             const orig = blockPlainTextWithoutTranslation(prev)
             if (orig) return orig
           }
           return collapseWhitespace(transRow.textContent ?? "").trim()
         }
-        const block = element.closest(paragraphSelector)
-        if (block) return blockPlainTextWithoutTranslation(block)
+        const block = element.closest(BLOCK_SELECTOR)
+        if (block && isLeafTranslationBlock(block)) {
+          return blockPlainTextWithoutTranslation(block)
+        }
         return ""
       }
 
@@ -1798,18 +1854,10 @@
         }
       }
 
-      function paragraphBlocks(container) {
-        return [...container.querySelectorAll(paragraphSelector)].filter(
-          (block) => !block.querySelector(paragraphSelector),
-        )
-      }
-
-      function applyTranslation(html, mode) {
+      function applyTranslation(html, mode, lang) {
         const oldY = window.scrollY
         const previous = original.hidden ? translation : original
-        const previousBlocks = paragraphBlocks(previous).filter(
-          (block) => !block.closest("[data-suhui-translation]"),
-        )
+        const previousBlocks = leafBlocks(previous)
         const visibleIndex = previousBlocks.findIndex(
           (block) => block.getBoundingClientRect().bottom > 0,
         )
@@ -1818,44 +1866,68 @@
         for (const block of original.querySelectorAll("[data-suhui-translation]")) block.remove()
         translation.replaceChildren()
         translationHTML = html ?? ""
-        translationMode = mode
-        original.hidden = !!translationHTML && mode === "translatedOnly"
-        translation.hidden = true
-        translation.classList.toggle("translated-only", original.hidden)
-        const source = paragraphBlocks(original)
-        if (translationHTML) {
-          const fragment = safeFragment(translationHTML)
-          const translated = paragraphBlocks(fragment)
-          const coversAllText =
-            collapseWhitespace(translated.map((b) => b.textContent).join(" ")).trim() ===
-            collapseWhitespace(fragment.textContent).trim()
-          if (
-            !original.hidden &&
-            source.length &&
-            source.length === translated.length &&
-            coversAllText
-          ) {
-            source.forEach((block, index) => {
-              const text = translated[index]
-              if (
-                collapseWhitespace(text.textContent).trim() ===
-                collapseWhitespace(block.textContent).trim()
-              )
-                return
-              const row = document.createElement("div")
-              row.className = "suhui-translation-block"
-              row.dataset.suhuiTranslation = "true"
-              row.append(...text.childNodes)
-              if (["li", "td", "th"].includes(block.localName)) block.append(row)
-              else block.after(row)
-            })
-          } else {
+        translationMode = mode || "bilingual"
+        if (lang) translationLang = lang
+        const isTranslatedOnly =
+          Boolean(translationHTML.trim()) && translationMode === "translatedOnly"
+        original.hidden = isTranslatedOnly
+        translation.hidden = !isTranslatedOnly
+        translation.classList.toggle("translated-only", isTranslatedOnly)
+        renderHeader()
+
+        const sourceBlocks = leafBlocks(original)
+        if (translationHTML.trim()) {
+          if (isTranslatedOnly) {
+            const fragment = safeFragment(translationHTML)
+            if (translationLang) translation.setAttribute("lang", translationLang)
+            else translation.removeAttribute("lang")
             translation.append(fragment)
-            translation.hidden = false
+          } else {
+            const fragment = safeFragment(translationHTML, { stripMedia: true })
+            const translatedBlocks = leafBlocks(fragment)
+            if (sourceBlocks.length > 0 && sourceBlocks.length === translatedBlocks.length) {
+              sourceBlocks.forEach((source, index) => {
+                const translated = translatedBlocks[index]
+                if (!translated) return
+                const sourceText = blockPlainTextWithoutTranslation(source)
+                const translatedText = blockPlainTextWithoutTranslation(translated)
+                if (!translatedText || translatedText === sourceText) return
+
+                const sourceTag = source.localName.toLowerCase()
+                const isContainerCell =
+                  sourceTag === "li" || sourceTag === "td" || sourceTag === "th"
+                const row = document.createElement(isContainerCell ? "div" : sourceTag)
+                row.append(...translated.childNodes)
+                stripDuplicatedMedia(row)
+                if (!blockPlainTextWithoutTranslation(row)) return
+                row.className = "suhui-bilingual-translation"
+                row.dataset.suhuiTranslation = "true"
+                if (translationLang) row.setAttribute("lang", translationLang)
+                if (isContainerCell) {
+                  source.append(row)
+                } else {
+                  source.after(row)
+                }
+              })
+            } else {
+              const sourceText = blockPlainTextWithoutTranslation(original)
+              const translatedText = collapseWhitespace(fragment.textContent ?? "").trim()
+              if (translatedText && translatedText !== sourceText) {
+                const fallback = document.createElement("div")
+                fallback.className = "suhui-bilingual-translation"
+                fallback.dataset.suhuiTranslation = "true"
+                if (translationLang) fallback.setAttribute("lang", translationLang)
+                fallback.append(fragment)
+                stripDuplicatedMedia(fallback)
+                if (blockPlainTextWithoutTranslation(fallback)) {
+                  original.append(fallback)
+                }
+              }
+            }
           }
         }
 
-        const after = original.hidden ? paragraphBlocks(translation) : source
+        const after = original.hidden ? leafBlocks(translation) : sourceBlocks
         const anchor = after[visibleIndex]
         if (anchor && oldTop !== undefined) {
           window.scrollTo(0, window.scrollY + anchor.getBoundingClientRect().top - oldTop)
@@ -2076,10 +2148,33 @@
 
         if (hideTitle) {
           title.hidden = true
-          title.textContent = ""
+          title.replaceChildren()
+          title.removeAttribute("lang")
         } else {
           title.hidden = false
-          if (title.textContent !== currentTitle) title.textContent = currentTitle
+          const nextTranslated =
+            currentTranslatedTitle && currentTranslatedTitle !== currentTitle
+              ? currentTranslatedTitle
+              : ""
+          if (nextTranslated && translationMode === "translatedOnly") {
+            title.replaceChildren(document.createTextNode(nextTranslated))
+            if (translationLang) title.setAttribute("lang", translationLang)
+          } else if (nextTranslated) {
+            title.removeAttribute("lang")
+            const sourceEl = document.createElement("div")
+            sourceEl.textContent = currentTitle
+            const transEl = document.createElement("div")
+            transEl.className = "suhui-bilingual-title"
+            transEl.dataset.suhuiTranslation = "true"
+            if (translationLang) transEl.setAttribute("lang", translationLang)
+            transEl.textContent = nextTranslated
+            title.replaceChildren(sourceEl, transEl)
+          } else {
+            title.removeAttribute("lang")
+            if (title.childElementCount > 0 || title.textContent !== currentTitle) {
+              title.replaceChildren(document.createTextNode(currentTitle))
+            }
+          }
         }
 
         const handleFromDOM = original
@@ -2198,6 +2293,9 @@
         const top = bodyChanged || window.scrollY <= 0 ? null : article.getBoundingClientRect().top
 
         currentTitle = documentData.title ?? ""
+        currentTranslatedTitle = documentData.translatedTitle ?? ""
+        if (documentData.translationLang) translationLang = documentData.translationLang
+        if (documentData.translationMode) translationMode = documentData.translationMode
         currentRawTitle = documentData.rawTitle ?? documentData.title ?? ""
         currentByline = documentData.byline ?? ""
         currentIsSocialMedia = Boolean(documentData.isSocialMedia)
@@ -2223,7 +2321,7 @@
         renderHeader()
         renderEntryMedia(mediaChanged ? documentData.media : entryMedia)
         reportedScroll = false
-        applyTranslation("", "bilingual")
+        applyTranslation("", translationMode, translationLang)
         applyHighlights(documentData.highlights)
       }
 
@@ -2242,7 +2340,7 @@
           renderEntryMedia(entryMedia)
           reportedScroll = false
           applyHighlights(highlights)
-          applyTranslation(translationHTML, translationMode)
+          applyTranslation(translationHTML, translationMode, translationLang)
           if (xRepliesState) setXReplies(xRepliesState)
         }
       }

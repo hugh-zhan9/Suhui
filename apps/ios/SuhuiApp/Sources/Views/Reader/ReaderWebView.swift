@@ -158,6 +158,7 @@ struct ReaderWebView: UIViewRepresentable {
     }
 
     let title: String
+    let translatedTitle: String?
     let rawTitle: String
     let byline: String
     let html: String
@@ -168,6 +169,7 @@ struct ReaderWebView: UIViewRepresentable {
     let highlights: [EntryHighlight]
     let translatedHTML: String?
     let translationMode: ReaderPreferences.TranslationDisplayMode
+    let translationLanguage: String
     let vocabEnabled: Bool
     let vocabEchoTargets: [VocabEchoTargetJS]
     let xRepliesState: XRepliesRenderState?
@@ -310,12 +312,14 @@ struct ReaderWebView: UIViewRepresentable {
             let appearanceChanged = old?.appearance != current.appearance
             let bodyChanged = old?.html != current.html || old?.baseURL != current.baseURL
             let mediaChanged = bodyChanged || old?.media != current.media
-            let headerChanged = old?.title != current.title || old?.rawTitle != current.rawTitle ||
+            let headerChanged = old?.title != current.title || old?.translatedTitle != current.translatedTitle ||
+                old?.rawTitle != current.rawTitle ||
                 old?.byline != current.byline || old?.isSocialMedia != current.isSocialMedia ||
                 old?.socialHeader != current.socialHeader
             let highlightsChanged = old?.highlights != current.highlights
             let translationChanged = bodyChanged || old?.translatedHTML != current.translatedHTML ||
-                old?.translationMode != current.translationMode
+                old?.translationMode != current.translationMode ||
+                old?.translationLanguage != current.translationLanguage
             let vocabEchoesChanged = bodyChanged || old?.vocabEchoTargets != current.vocabEchoTargets
             let xRepliesChanged = bodyChanged || old?.xRepliesState != current.xRepliesState
             let highlightRequest = old?.scrollToHighlightRequest == current.scrollToHighlightRequest
@@ -342,6 +346,9 @@ struct ReaderWebView: UIViewRepresentable {
                 script += "setDocument(article);"
                 var article: [String: Any] = [
                     "title": current.title,
+                    "translatedTitle": current.translatedTitle ?? "",
+                    "translationMode": current.translationMode.rawValue,
+                    "translationLang": current.translationLanguage,
                     "rawTitle": current.rawTitle,
                     "byline": current.byline,
                     "isSocialMedia": current.isSocialMedia,
@@ -366,9 +373,10 @@ struct ReaderWebView: UIViewRepresentable {
                 arguments["highlights"] = current.highlights.map(highlightArguments)
             }
             if translationChanged {
-                script += "applyTranslation(translation, mode);"
+                script += "applyTranslation(translation, mode, lang);"
                 arguments["translation"] = current.translatedHTML ?? ""
                 arguments["mode"] = current.translationMode.rawValue
+                arguments["lang"] = current.translationLanguage
             }
             if xRepliesChanged {
                 script += "setXReplies(xReplies);"

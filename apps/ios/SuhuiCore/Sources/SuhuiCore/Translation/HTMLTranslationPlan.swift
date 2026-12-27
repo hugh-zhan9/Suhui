@@ -1200,7 +1200,7 @@ public struct HTMLBlockRetranslationPlan: Sendable {
     }
 
     private static let blockTags: Set<String> = [
-        "p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote", "figcaption", "dt", "dd", "td", "th",
+        "p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote", "figcaption", "dt", "dd", "td", "th", "div",
     ]
     private static let excludedTags: Set<String> = [
         "pre", "script", "style", "noscript", "svg", "math",
@@ -1327,18 +1327,31 @@ public struct HTMLBlockRetranslationPlan: Sendable {
             let tagName: String
             let startUTF16: Int
             let isBlock: Bool
-            var hasChildBlock: Bool
+            var hasNonEmptyChildBlock: Bool
         }
 
         var openStack: [OpenElement] = []
         var excludedStack: [String] = []
-        var recorded: [(tagName: String, range: NSRange)] = []
+        var recorded: [ExtractedLeafBlock] = []
         var utf16Offset = 0
 
         func closeTop(endUTF16: Int) {
             guard let popped = openStack.popLast() else { return }
-            if popped.isBlock && !popped.hasChildBlock && endUTF16 > popped.startUTF16 {
-                recorded.append((popped.tagName, NSRange(location: popped.startUTF16, length: endUTF16 - popped.startUTF16)))
+            guard popped.isBlock, endUTF16 > popped.startUTF16 else { return }
+            let range = NSRange(location: popped.startUTF16, length: endUTF16 - popped.startUTF16)
+            let rawHTML = ns.substring(with: range)
+            let plainText = extractPlainText(from: rawHTML)
+            guard !plainText.isEmpty else { return }
+            for idx in openStack.indices where openStack[idx].isBlock {
+                openStack[idx].hasNonEmptyChildBlock = true
+            }
+            if !popped.hasNonEmptyChildBlock {
+                recorded.append(ExtractedLeafBlock(
+                    tagName: popped.tagName,
+                    range: range,
+                    rawHTML: rawHTML,
+                    plainText: plainText
+                ))
             }
         }
 
@@ -1376,16 +1389,11 @@ public struct HTMLBlockRetranslationPlan: Sendable {
                     closeTop(endUTF16: utf16Offset)
                 }
                 let isBlock = blockTags.contains(tagName)
-                if isBlock {
-                    for idx in openStack.indices where openStack[idx].isBlock {
-                        openStack[idx].hasChildBlock = true
-                    }
-                }
                 openStack.append(OpenElement(
                     tagName: tagName,
                     startUTF16: utf16Offset,
                     isBlock: isBlock,
-                    hasChildBlock: false
+                    hasNonEmptyChildBlock: false
                 ))
             } else if let matchIdx = openStack.lastIndex(where: { $0.tagName == tagName }) {
                 while openStack.count - 1 > matchIdx {
@@ -1400,17 +1408,7 @@ public struct HTMLBlockRetranslationPlan: Sendable {
         }
 
         recorded.sort { $0.range.location < $1.range.location }
-
-        return recorded.map { entry in
-            let rawHTML = ns.substring(with: entry.range)
-            let plainText = extractPlainText(from: rawHTML)
-            return ExtractedLeafBlock(
-                tagName: entry.tagName,
-                range: entry.range,
-                rawHTML: rawHTML,
-                plainText: plainText
-            )
-        }
+        return recorded
     }
 
     private static func extractPlainText(from blockHTML: String) -> String {

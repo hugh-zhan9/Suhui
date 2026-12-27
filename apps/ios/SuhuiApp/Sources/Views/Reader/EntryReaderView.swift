@@ -229,20 +229,25 @@ struct EntryReaderView: View {
         return preferred == .system ? (colorScheme == .dark ? .dark : .light) : preferred
     }
 
-    private func readerTitle(_ detail: EntryDetail) -> String {
-        let original = displayTitle(detail.title)
-        guard showTranslation, translation?.entryId == detail.id, translation?.language == selectedLanguage,
-              let raw = translation?.title, let translated = decodeHTMLEntities(raw).subscriptionField else {
-            return original
+    private func readerTranslatedTitle(_ detail: EntryDetail) -> String? {
+        guard showTranslation,
+              translation?.entryId == detail.id,
+              translation?.language == selectedLanguage,
+              let raw = translation?.title,
+              let translated = decodeHTMLEntities(raw).subscriptionField else {
+            return nil
         }
-        return translationMode == .translatedOnly ? translated : "\(translated)\n\(original)"
+        let original = displayTitle(detail.title)
+        guard translated != original else { return nil }
+        return translated
     }
 
     var body: some View {
         Group {
             if let detail {
                 ReaderWebView(
-                    title: readerTitle(detail),
+                    title: displayTitle(detail.title),
+                    translatedTitle: readerTranslatedTitle(detail),
                     rawTitle: rawReaderTitle(detail),
                     byline: byline(detail),
                     html: activeHTML,
@@ -255,6 +260,7 @@ struct EntryReaderView: View {
                     },
                     translatedHTML: showTranslation ? translatedHTML : nil,
                     translationMode: translationMode,
+                    translationLanguage: selectedLanguage.rawValue,
                     vocabEnabled: state.preferences.vocabEnabled,
                     vocabEchoTargets: state.preferences.vocabEnabled ? vocabEchoTargets : [],
                     xRepliesState: isXEntry ? .init(
