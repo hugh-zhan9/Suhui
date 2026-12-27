@@ -7,6 +7,7 @@ import { EntryService } from "@suhui/database/services/entry"
 import { drizzle } from "drizzle-orm/sqlite-proxy"
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
+import { localReadingPipeline } from "~/application/local-reading/pipeline"
 import {
   buildStableXEntryId,
   X_DEFAULT_FEED_VIEW,
@@ -479,6 +480,41 @@ describe("FeedRefreshService X feed refresh policy & persistence", () => {
     })
     expect(added.feed?.url).toBe("x://bookmarks")
     expect(added.subscription?.view).toBe(X_DEFAULT_FEED_VIEW)
+  })
+
+  it("keeps a deleted X tweet deleted when the timeline returns changed content", async () => {
+    const url = "x://timeline/for-you"
+    subscribeFeed("fx-foryou", url)
+    subscribeFeed("fx-following", "x://timeline/following")
+    const original = makeMappedXEntry("fx-foryou", "8801", "Original")
+    await EntryService.upsertMany([
+      original,
+      { ...makeMappedXEntry("fx-following", "8801", "Original"), read: true },
+    ])
+    await EntryService.deleteMany([original.id])
+    const patch = vi.spyOn(EntryService, "patchMany")
+    const fresh = makeMappedXEntry("fx-foryou", "8802", "New tweet")
+    vi.spyOn(xApplicationService, "fetchFeedEntries").mockResolvedValueOnce({
+      descriptor: parseXSourceUrl(url)!,
+      feed: {
+        url,
+        title: "X · For You",
+        description: null,
+        siteUrl: "https://x.com/home",
+        image: null,
+        defaultView: X_DEFAULT_FEED_VIEW,
+      },
+      entries: [makeMappedXEntry("fx-foryou", "8801", "Edited tweet"), fresh],
+      cursors: { top: null, bottom: null },
+      filteredPromotedCount: 0,
+      fetchedAt: 1_760_000_999_999,
+    })
+    await FeedRefreshService.refreshFeed("fx-foryou")
+    expect(
+      raw.prepare("SELECT deleted_at, read FROM entries WHERE id = ?").get(original.id),
+    ).toMatchObject({ deleted_at: expect.any(Number), read: 0 })
+    expect(patch).not.toHaveBeenCalled()
+    expect(localReadingPipeline.processNewEntries).toHaveBeenLastCalledWith([fresh.id])
   })
 
   it("inserts already-read cross-feed X tweets as read, harmonizes existing split-read rows, and preserves insertedAt on refresh", async () => {

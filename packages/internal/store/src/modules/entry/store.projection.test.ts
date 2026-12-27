@@ -1,3 +1,4 @@
+import { FeedViewType } from "@suhui/constants"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 vi.mock("@suhui/database/services/entry", () => ({
@@ -53,6 +54,38 @@ describe("entry projection merges", () => {
       entryIdSet: new Set(),
       detailLoadedEntryIds: new Set(),
     } as any)
+  })
+
+  it("evicts cleaned entries from every projection and keeps other entries", () => {
+    const entries = [entry(), entry({ id: "e2" })]
+    entryActions.upsertDetails(entries)
+    entryActions.resetByFeed({ feedId: "f1", entries })
+    entryActions.resetByCategory({ category: "News", entries })
+    entryActions.resetByList({ listId: "list-1", entries })
+    entryActions.resetByInbox({ inboxId: "inbox-1", entries })
+    entryActions.resetByView({ view: FeedViewType.SocialMedia, entries })
+    entryActions.resetByView({ view: FeedViewType.All, entries })
+    useEntryStore.setState({
+      dirtyReadEntryIds: new Set(["e1"]),
+      startupSnapshotEntryIds: new Set(["e1"]),
+    })
+    entryActions.removeEntriesByIds(["e1"])
+    const state = useEntryStore.getState()
+    expect(Object.keys(state.data)).toEqual(["e2"])
+    for (const ids of [
+      state.entryIdSet,
+      state.detailLoadedEntryIds,
+      state.entryIdByFeed.f1,
+      state.entryIdByCategory.News,
+      state.entryIdByInbox["inbox-1"],
+      state.entryIdByList["list-1"],
+      state.entryIdByView[FeedViewType.SocialMedia],
+      state.entryIdByView[FeedViewType.All],
+    ]) {
+      expect(ids).toEqual(new Set(["e2"]))
+    }
+    expect(state.dirtyReadEntryIds.has("e1")).toBe(false)
+    expect(state.startupSnapshotEntryIds.has("e1")).toBe(false)
   })
 
   it("does not erase detail when a summary arrives later", () => {

@@ -598,3 +598,54 @@ public struct XReplyItem: Codable, Sendable, Equatable, Identifiable {
         fetchedAt = try values.decode(Int64.self, forKey: .fetchedAt)
     }
 }
+
+public struct XBlockUserInput: Codable, Sendable, Equatable {
+    public let accountId: String?
+    public let userId: String?
+    public let screenName: String?
+
+    public init(
+        accountId: String? = nil,
+        userId: String? = nil,
+        screenName: String? = nil
+    ) {
+        self.accountId = accountId
+        self.userId = userId
+        self.screenName = screenName
+    }
+}
+
+public struct XBlockResult: Codable, Sendable, Equatable {
+    public let ok: Bool
+    public let userId: String
+    public let screenName: String
+    public let name: String
+    public let removedEntryIds: [String]
+    public let preservedEntryCount: Int
+
+    public init(
+        ok: Bool = true,
+        userId: String,
+        screenName: String,
+        name: String,
+        removedEntryIds: [String] = [],
+        preservedEntryCount: Int = 0
+    ) {
+        self.ok = ok
+        self.userId = userId
+        self.screenName = screenName
+        self.name = name
+        self.removedEntryIds = removedEntryIds
+        self.preservedEntryCount = preservedEntryCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try values.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        userId = try values.decodeIfPresent(String.self, forKey: .userId) ?? ""
+        screenName = try values.decode(String.self, forKey: .screenName)
+        name = try values.decodeIfPresent(String.self, forKey: .name) ?? screenName
+        removedEntryIds = try values.decodeIfPresent([String].self, forKey: .removedEntryIds) ?? []
+        preservedEntryCount = try values.decodeIfPresent(Int.self, forKey: .preservedEntryCount) ?? 0
+    }
+}

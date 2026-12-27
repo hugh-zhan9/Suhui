@@ -607,6 +607,26 @@ class EntryActions implements Resetable {
     })
   }
 
+  removeEntriesByIds(entryIds: EntryId[]) {
+    immerSet((draft) => {
+      const indexes = [
+        ...Object.values(draft.entryIdByFeed),
+        ...Object.values(draft.entryIdByInbox),
+        ...Object.values(draft.entryIdByCategory),
+        ...Object.values(draft.entryIdByList),
+        ...Object.values(draft.entryIdByView),
+      ]
+      for (const id of entryIds) {
+        delete draft.data[id]
+        draft.entryIdSet.delete(id)
+        draft.detailLoadedEntryIds.delete(id)
+        draft.dirtyReadEntryIds.delete(id)
+        draft.startupSnapshotEntryIds.delete(id)
+        for (const index of indexes) index.delete(id)
+      }
+    })
+  }
+
   deleteInboxEntryById(entryId: EntryId) {
     const entry = get().data[entryId]
     if (!entry || !entry.inboxHandle) return

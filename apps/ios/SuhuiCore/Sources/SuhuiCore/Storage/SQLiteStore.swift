@@ -262,6 +262,21 @@ public actor SQLiteStore {
         }
     }
 
+    public func deleteEntries(ids: [String]) throws {
+        guard !ids.isEmpty else { return }
+        try db.transaction {
+            var affectedFeedIDs = Set<String>()
+            for id in ids {
+                let deleted = try db.rows("DELETE FROM entries WHERE id = ? RETURNING feed_id", [.text(id)]) {
+                    $0.text(0)
+                }
+                affectedFeedIDs.formUnion(deleted.compactMap { $0 })
+                try db.run("DELETE FROM reading_queue WHERE entry_id = ?", [.text(id)])
+            }
+            try recalculateUnreadCounts(feedIDs: affectedFeedIDs)
+        }
+    }
+
     private static let contentUpdate = """
         media_json = excluded.media_json,
         content = excluded.content,

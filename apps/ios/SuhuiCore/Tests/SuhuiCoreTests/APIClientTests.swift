@@ -476,6 +476,32 @@ final class APIClientTests: XCTestCase {
         XCTAssertEqual(callbackCount.withValue { $0 }, 1)
     }
 
+    func testBlockXUserEncodesAccountAndDecodesRemovedEntryIds() async throws {
+        let http = mockHTTP { request in
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.url?.path, "/api/x/block")
+            let body = try requestBody(request)
+            XCTAssertEqual(body["accountId"] as? String, "1221299634158460929")
+            XCTAssertEqual(body["screenName"] as? String, "hayattanfsltlr")
+            return (200, try envelope(XBlockResult(
+                userId: "998877",
+                screenName: "hayattanfsltlr",
+                name: "丸子",
+                removedEntryIds: ["e1", "e2"],
+                preservedEntryCount: 1
+            )))
+        }
+        let result = try await http.client(token: "secret").blockXUser(
+            accountId: "1221299634158460929",
+            screenName: "hayattanfsltlr"
+        )
+        XCTAssertTrue(result.ok)
+        XCTAssertEqual(result.userId, "998877")
+        XCTAssertEqual(result.screenName, "hayattanfsltlr")
+        XCTAssertEqual(result.removedEntryIds, ["e1", "e2"])
+        XCTAssertEqual(result.preservedEntryCount, 1)
+    }
+
     private func assertAPIError<T>(_ expected: SuhuiAPIError, _ body: () async throws -> T) async {
         do {
             _ = try await body()

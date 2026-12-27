@@ -3541,6 +3541,15 @@ describe("Phase 2B remote routes", () => {
     const listXLists = vi.fn().mockResolvedValue([])
     const clearXSession = vi.fn().mockReturnValue({ connected: false })
     const saveXSession = vi.fn().mockResolvedValue(snapshot.accounts[0])
+    const blockResult = {
+      ok: true,
+      userId: "999",
+      screenName: "alice_dev",
+      name: "Alice",
+      removedEntryIds: ["entry-1"],
+      preservedEntryCount: 2,
+    }
+    const blockXUser = vi.fn().mockResolvedValue(blockResult)
     const unfollowXUser = vi.fn().mockResolvedValue({
       ok: true,
       userId: "999",
@@ -3558,6 +3567,7 @@ describe("Phase 2B remote routes", () => {
       clearXSession,
       saveXSession,
       unfollowXUser,
+      blockXUser,
     })
     const call = (path: string, method = "GET", body?: unknown) =>
       fetch(`${baseUrl}/api/x/${path}`, { method, body: JSON.stringify(body) })
@@ -3590,6 +3600,22 @@ describe("Phase 2B remote routes", () => {
     expect(unfollowXUser).not.toHaveBeenCalled()
     expect((await call("unfollow", "POST", { userId: "999", accountId: "222" })).status).toBe(200)
     expect(unfollowXUser).toHaveBeenCalledWith({ userId: "999", accountId: "222" })
+    for (const body of [
+      [],
+      {},
+      { accountId: "bad/id", userId: "999" },
+      { screenName: ["alice_dev"] },
+    ]) {
+      const invalid = await call("block", "POST", body)
+      expect(invalid.status).toBe(400)
+      expect(await invalid.json()).toMatchObject({ error: { code: "INVALID_X_BLOCK_PAYLOAD" } })
+    }
+    expect(blockXUser).not.toHaveBeenCalled()
+    const blocked = await call("block", "POST", { screenName: " alice_dev ", accountId: "222" })
+    expect(blocked.status).toBe(200)
+    expect(blocked.headers.get("cache-control")).toBe("no-store")
+    expect(await blocked.json()).toEqual({ data: blockResult })
+    expect(blockXUser).toHaveBeenCalledWith({ screenName: "alice_dev", accountId: "222" })
     for (const query of ["accountId=", "accountId=222&accountId=111", "accountId=%2F"]) {
       expect((await call(`session?${query}`, "DELETE")).status).toBe(400)
     }
@@ -3657,6 +3683,7 @@ describe("Phase 2B remote routes", () => {
       ["PUT", "/api/x/session"],
       ["DELETE", "/api/x/session"],
       ["POST", "/api/x/unfollow"],
+      ["POST", "/api/x/block"],
       ["POST", "/api/x/status"],
       ["GET", "/api/x/entries/e1/article"],
       ["GET", "/api/x"],
@@ -3745,6 +3772,7 @@ describe("Phase 2B remote routes", () => {
       ["POST", "/api/x/entries/e1/replies", { force: true }, "REMOTE_AUTH_REQUIRED_FOR_X"],
       ["POST", "/api/x/entries/e1/article", { forceRefresh: true }, "REMOTE_AUTH_REQUIRED_FOR_X"],
       ["POST", "/api/x/unfollow", { screenName: "karpathy" }, "REMOTE_AUTH_REQUIRED_FOR_X"],
+      ["POST", "/api/x/block", { screenName: "karpathy" }, "REMOTE_AUTH_REQUIRED_FOR_X"],
       [
         "POST",
         "/api/dictionary/packs/en/download",
@@ -3845,6 +3873,11 @@ describe("Phase 2B remote routes", () => {
         .fn()
         .mockRejectedValueOnce(
           new XClientError("X_ARTICLE_NOT_FOUND", "未找到该推文对应的 X 长文内容"),
+        ),
+      blockXUser: vi
+        .fn()
+        .mockRejectedValueOnce(
+          new XPollThrottledError("操作过于频繁，请稍后再试", 1_760_000_003_000, 3000),
         ),
       unfollowXUser: vi
         .fn()
@@ -3949,6 +3982,14 @@ describe("Phase 2B remote routes", () => {
       error: { code: "X_ARTICLE_NOT_FOUND" },
     })
 
+    const throttledBlock = await fetch(`${baseUrl}/api/x/block`, {
+      method: "POST",
+      body: JSON.stringify({ screenName: "alice_dev" }),
+    })
+    expect(throttledBlock.status).toBe(429)
+    expect(await throttledBlock.json()).toMatchObject({
+      error: { code: "X_POLL_THROTTLED", retryAfter: 1_760_000_003_000 },
+    })
     const throttledUnfollow = await fetch(`${baseUrl}/api/x/unfollow`, {
       method: "POST",
       body: JSON.stringify({ screenName: "karpathy" }),

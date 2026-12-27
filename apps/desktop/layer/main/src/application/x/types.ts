@@ -131,6 +131,21 @@ export type XUnfollowResult = {
   alreadyUnfollowed: boolean
 }
 
+export interface XBlockUserInput {
+  accountId?: string | null
+  userId?: string
+  screenName?: string
+}
+
+export interface XBlockResult {
+  ok: true
+  userId: string
+  screenName: string
+  name: string
+  removedEntryIds: string[]
+  preservedEntryCount: number
+}
+
 export type XLinkEntity = {
   url: string
   expandedUrl: string

@@ -1,18 +1,31 @@
+import { randomUUID } from "node:crypto"
+
 import { db } from "@suhui/database/db"
+import {
+  collectionsTable,
+  entriesTable,
+  entryHighlightsTable,
+  entryNotesTable,
+  readingQueueTable,
+} from "@suhui/database/schemas/index"
 import type { EntrySchema, MediaModel } from "@suhui/database/schemas/types"
 import { EntryService } from "@suhui/database/services/entry"
+import { writeRows } from "@suhui/database/services/internal/write"
+import { UnreadService } from "@suhui/database/services/unread"
 import type { XReplyOrderBy } from "@suhui/database/services/x-reply"
 import { XReplyService } from "@suhui/database/services/x-reply"
+import { createEntryChangeEventV1 } from "@suhui/shared/entry-change"
 import type {
   XAccountStatus as SharedXAccountStatus,
   XReplyItem as SharedXReplyItem,
 } from "@suhui/shared/x"
-import { eq } from "drizzle-orm"
+import { and, eq, inArray, isNull, or, sql } from "drizzle-orm"
 
 import { isReplica } from "~/application/sync/replica-config"
 import { replicaCoordinator } from "~/application/sync/replica-coordinator"
 import { buildStableLocalEntryId } from "~/ipc/services/rss-refresh"
 import { DBManager } from "~/manager/db"
+import { getMainRuntime } from "~/runtime/registry"
 
 import type { XClient } from "./client"
 import { createXClient, xClient } from "./client"
@@ -45,6 +58,8 @@ import type {
   XSourceDescriptor,
   XThreadEntry,
   XTimelineCursors,
+  XBlockResult,
+  XBlockUserInput,
   XUnfollowResult,
   XUnfollowUserInput,
   XUserProfile,
@@ -75,7 +90,7 @@ export const X_DEFAULT_FEED_VIEW = 1 as const
 /** Cached on-demand replies remain fresh for 5 minutes unless force-refreshed. */
 export const X_REPLIES_CACHE_TTL_MS = 5 * 60 * 1000
 
-/** Minimum cooldown between manual single-account unfollow actions. */
+/** Minimum cooldown for each manual X account action. */
 export const X_MIN_UNFOLLOW_INTERVAL_MS = 3_000
 
 /** Maximum X Articles auto-hydrated per timeline sync to keep request volume bounded. */
@@ -380,6 +395,25 @@ function buildXFeedMetadata(
   }
 }
 
+const blockHosts = [
+  "x.com",
+  "www.x.com",
+  "mobile.x.com",
+  "twitter.com",
+  "www.twitter.com",
+  "mobile.twitter.com",
+]
+
+function extractBlockAuthor(raw: string | null, statusOnly = false) {
+  if (!raw) return null
+  const url = URL.parse(raw)
+  if (!url || !blockHosts.includes(url.hostname) || !/^https?:$/.test(url.protocol)) return null
+  const match = statusOnly
+    ? /^\/(\w{1,15})\/status\/\d{1,32}\/?$/i.exec(url.pathname)
+    : /^\/(\w{1,15})\/?$/i.exec(url.pathname)
+  return match?.[1]?.toLowerCase()
+}
+
 export class XApplicationService {
   private readonly sessionStore: XSessionStore
   private readonly client: XClient
@@ -388,6 +422,8 @@ export class XApplicationService {
   private readonly minUnfollowIntervalMs: number
   private readonly lastUnfollowAt = new Map<string, number>()
   private readonly unfollowInFlight = new Set<string>()
+  private readonly lastBlockAt = new Map<string, number>()
+  private readonly blockInFlight = new Set<string>()
   private readonly handleBackfillAt = new Map<string, number>()
   private readonly feedService: XApplicationServiceDeps["feedService"]
   private readonly entryService: Pick<typeof EntryService, "getEntryMany" | "patch">
@@ -997,20 +1033,18 @@ export class XApplicationService {
     return saved
   }
 
-  /**
-   * Manual-only, confirmed single-account unfollow action.
-   * Enforces single-target validation, per-account cooldown throttling, and leaves
-   * all locally stored entries/notes intact. Never called from background sync.
-   */
-  async unfollowUser(input: XUnfollowUserInput): Promise<XUnfollowResult> {
+  private validateManualTarget(
+    input: XBlockUserInput | XUnfollowUserInput,
+    action: "取消关注" | "拉黑",
+  ) {
     if (!input || typeof input !== "object" || Array.isArray(input)) {
-      throw new XClientError("X_INVALID_SOURCE", "请指定单个要取消关注的 X 用户")
+      throw new XClientError("X_INVALID_SOURCE", `请指定单个要${action}的 X 用户`)
     }
     if (
       (input.userId !== undefined && typeof input.userId !== "string") ||
       (input.screenName !== undefined && typeof input.screenName !== "string")
     ) {
-      throw new XClientError("X_INVALID_SOURCE", "请指定单个要取消关注的 X 用户")
+      throw new XClientError("X_INVALID_SOURCE", `请指定单个要${action}的 X 用户`)
     }
 
     const rawUserId = input.userId?.trim() ?? ""
@@ -1031,7 +1065,15 @@ export class XApplicationService {
     if (input.accountId != null && !requestedId) {
       throw new XClientError("X_INVALID_SOURCE", "无效的 X 账号 ID", { statusCode: 400 })
     }
-    const status = this.sessionStore.getStatus(requestedId)
+    return {
+      rawUserId,
+      normalizedHandle,
+      requestedId,
+      status: this.sessionStore.getStatus(requestedId),
+    }
+  }
+
+  private requireManualSession(requestedId: string | null, status: XAccountStatus) {
     if (status.status === "disconnected") {
       throw new XNotConnectedError()
     }
@@ -1066,8 +1108,12 @@ export class XApplicationService {
       throw new XNotConnectedError()
     }
 
-    const { accountId } = session
-    if (this.unfollowInFlight.has(accountId)) {
+    return session
+  }
+
+  private beginManualWrite(accountId: string, inFlight: Set<string>, lastAt: Map<string, number>) {
+    const nowMs = this.now()
+    if (inFlight.has(accountId)) {
       const nextAllowedAt = nowMs + this.minUnfollowIntervalMs
       throw new XPollThrottledError(
         "操作过于频繁，请稍后再试",
@@ -1075,9 +1121,9 @@ export class XApplicationService {
         this.minUnfollowIntervalMs,
       )
     }
-    const lastUnfollowAt = this.lastUnfollowAt.get(accountId)
-    if (lastUnfollowAt !== undefined && this.minUnfollowIntervalMs > 0) {
-      const nextAllowedAt = lastUnfollowAt + this.minUnfollowIntervalMs
+    const lastWriteAt = lastAt.get(accountId)
+    if (lastWriteAt !== undefined && this.minUnfollowIntervalMs > 0) {
+      const nextAllowedAt = lastWriteAt + this.minUnfollowIntervalMs
       if (nowMs < nextAllowedAt) {
         throw new XPollThrottledError(
           "操作过于频繁，请稍后再试",
@@ -1087,20 +1133,34 @@ export class XApplicationService {
       }
     }
 
-    this.unfollowInFlight.add(accountId)
-    this.lastUnfollowAt.set(accountId, nowMs)
+    inFlight.add(accountId)
+    lastAt.set(accountId, nowMs)
+  }
 
-    const markHealthyIfNeeded = () => {
-      const current = this.sessionStore.getStatus(accountId)
-      if (
-        current.status !== "connected" ||
-        current.lastError !== null ||
-        current.rateLimitResetAt !== null
-      ) {
-        this.sessionStore.markStatus("connected", { accountId })
-      }
+  private markHealthyIfNeeded(accountId: string) {
+    const current = this.sessionStore.getStatus(accountId)
+    if (
+      current.status !== "connected" ||
+      current.lastError !== null ||
+      current.rateLimitResetAt !== null
+    ) {
+      this.sessionStore.markStatus("connected", { accountId })
     }
+  }
 
+  /**
+   * Manual-only, confirmed single-account unfollow action.
+   * Enforces single-target validation, per-account cooldown throttling, and leaves
+   * all locally stored entries/notes intact. Never called from background sync.
+   */
+  async unfollowUser(input: XUnfollowUserInput): Promise<XUnfollowResult> {
+    const { rawUserId, normalizedHandle, requestedId, status } = this.validateManualTarget(
+      input,
+      "取消关注",
+    )
+    const session = this.requireManualSession(requestedId, status)
+    const { accountId } = session
+    this.beginManualWrite(accountId, this.unfollowInFlight, this.lastUnfollowAt)
     try {
       let targetUserId = rawUserId
       let targetScreenName = normalizedHandle ?? ""
@@ -1109,7 +1169,7 @@ export class XApplicationService {
       if (!targetUserId && targetScreenName) {
         resolvedProfile = await this.client.fetchUserByScreenName(targetScreenName, { accountId })
         if (resolvedProfile.following === false) {
-          markHealthyIfNeeded()
+          this.markHealthyIfNeeded(accountId)
           return {
             ok: true,
             userId: resolvedProfile.id,
@@ -1129,7 +1189,7 @@ export class XApplicationService {
         },
         { accountId },
       )
-      markHealthyIfNeeded()
+      this.markHealthyIfNeeded(accountId)
       return {
         ok: true,
         userId: result.userId || targetUserId,
@@ -1142,6 +1202,139 @@ export class XApplicationService {
       throw error
     } finally {
       this.unfollowInFlight.delete(accountId)
+    }
+  }
+
+  async blockUser(input: XBlockUserInput): Promise<XBlockResult> {
+    const { rawUserId, normalizedHandle, requestedId, status } = this.validateManualTarget(
+      input,
+      "拉黑",
+    )
+    if (isReplica() && status.status === "disconnected") {
+      return replicaCoordinator.proxy<XBlockResult>("/api/x/block", input)
+    }
+    const session = this.requireManualSession(requestedId, status)
+    const { accountId } = session
+    if (
+      (rawUserId && session.userId === rawUserId) ||
+      (normalizedHandle &&
+        session.userHandle &&
+        normalizeXHandle(session.userHandle)?.toLowerCase() === normalizedHandle.toLowerCase())
+    ) {
+      throw new XClientError("X_INVALID_SOURCE", "不能拉黑当前登录的 X 账号自身", {
+        statusCode: 400,
+      })
+    }
+    this.beginManualWrite(accountId, this.blockInFlight, this.lastBlockAt)
+    try {
+      const result = await this.client.blockUser(
+        {
+          ...(rawUserId ? { userId: rawUserId } : {}),
+          ...(normalizedHandle ? { screenName: normalizedHandle } : {}),
+        },
+        { accountId },
+      )
+      this.markHealthyIfNeeded(accountId)
+
+      return await this.runTrackedOperation(async () => {
+        const handles = new Set(
+          [normalizedHandle, normalizeXHandle(result.screenName)].filter((h) => h !== null),
+        )
+        if (handles.size === 0) {
+          return { ...result, removedEntryIds: [], preservedEntryCount: 0 }
+        }
+        const profiles = [...handles].flatMap((handle) =>
+          blockHosts.map((host) => `https://${host}/${handle}`),
+        )
+        const db = DBManager.getDB()
+        const rows = await db
+          .select({
+            id: entriesTable.id,
+            feedId: entriesTable.feedId,
+            authorUrl: entriesTable.authorUrl,
+            url: entriesTable.url,
+          })
+          .from(entriesTable)
+          .where(
+            and(
+              isNull(entriesTable.deletedAt),
+              or(
+                inArray(sql`lower(rtrim(${entriesTable.authorUrl}, '/'))`, profiles),
+                ...profiles.map((profile) => {
+                  const prefix = profile.replace(/[!%_\\]/g, "!$&")
+                  return sql`lower(${entriesTable.url}) LIKE ${prefix + "/status/%"} ESCAPE '!'`
+                }),
+              ),
+            ),
+          )
+        const candidates = rows.filter((row) => {
+          const author = extractBlockAuthor(row.authorUrl) ?? extractBlockAuthor(row.url, true)
+          return author && handles.has(author)
+        })
+        const candidateIds = candidates.map((row) => row.id)
+        const preservedIds = new Set<string>()
+        for (let i = 0; i < candidateIds.length; i += 500) {
+          const chunk = candidateIds.slice(i, i + 500)
+          for (const table of [collectionsTable, entryNotesTable, entryHighlightsTable]) {
+            const protectedRows = await db
+              .select({ entryId: table.entryId })
+              .from(table)
+              .where(and(inArray(table.entryId, chunk), isNull(table.deletedAt)))
+            for (const row of protectedRows) preservedIds.add(row.entryId)
+          }
+        }
+        const removedEntryIds = candidateIds.filter((id) => !preservedIds.has(id))
+        if (removedEntryIds.length > 0) {
+          const now = this.now()
+          let queueChanged = false
+          for (let i = 0; i < removedEntryIds.length; i += 500) {
+            const chunk = removedEntryIds.slice(i, i + 500)
+            await EntryService.deleteMany(chunk)
+            const updated = await writeRows(
+              readingQueueTable,
+              (tx) =>
+                tx
+                  .update(readingQueueTable)
+                  .set({ deletedAt: now, updatedAt: now })
+                  .where(
+                    and(
+                      inArray(readingQueueTable.entryId, chunk),
+                      isNull(readingQueueTable.deletedAt),
+                    ),
+                  ),
+              { returning: true },
+            )
+            if (updated.length) queueChanged = true
+          }
+          const counts = await UnreadService.getUnreadAll()
+          await UnreadService.upsertMany(counts)
+          const affectedFeedIds = [
+            ...new Set(
+              candidates.flatMap(({ id, feedId }) =>
+                feedId && !preservedIds.has(id) ? [feedId] : [],
+              ),
+            ),
+          ]
+          const event = createEntryChangeEventV1({
+            batchId: randomUUID(),
+            reason: "refresh",
+            source: "main",
+            scope: affectedFeedIds.length > 0 ? "feeds" : "all",
+            feedIds: affectedFeedIds,
+            completedAt: now,
+          })
+          const { RemoteServerManager } = await import("~/remote/manager")
+          getMainRuntime().broadcastFeedRefresh(event)
+          RemoteServerManager.broadcast("entries.updated", event)
+          if (queueChanged) RemoteServerManager.broadcast("reading-queue.updated")
+        }
+        return { ...result, removedEntryIds, preservedEntryCount: preservedIds.size }
+      })
+    } catch (error) {
+      this.markAccountError(accountId, error, session)
+      throw error
+    } finally {
+      this.blockInFlight.delete(accountId)
     }
   }
 }

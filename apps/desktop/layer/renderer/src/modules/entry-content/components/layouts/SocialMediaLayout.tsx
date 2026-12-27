@@ -41,6 +41,7 @@ import { XArticleStatusBar } from "~/modules/x/XArticleStatusBar"
 import { XExternalLinksPanel } from "~/modules/x/XExternalLinksPanel"
 import type { XReplyVocabLookupRequest } from "~/modules/x/XRepliesSection"
 import { XRepliesSection } from "~/modules/x/XRepliesSection"
+import { XBlockButton } from "~/modules/x/XBlockButton"
 import { XUnfollowButton } from "~/modules/x/XUnfollowButton"
 import { WrappedElementProvider } from "~/providers/wrapped-element-provider"
 
@@ -235,6 +236,12 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
             {xEntry && (
               <>
                 <XUnfollowButton
+                  accountId={boundXAccountId}
+                  entryUrl={entry.url}
+                  author={entry.author}
+                  authorUrl={entry.authorUrl}
+                />
+                <XBlockButton
                   accountId={boundXAccountId}
                   entryUrl={entry.url}
                   author={entry.author}

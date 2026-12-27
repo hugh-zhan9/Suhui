@@ -18,6 +18,8 @@ import type {
   XSessionCredentials,
   XTimelinePage,
   XTweetDetailResult,
+  XBlockResult,
+  XBlockUserInput,
   XUnfollowResult,
   XUnfollowUserInput,
   XUserProfile,
@@ -1096,35 +1098,6 @@ export class XClient {
     }
   }
 
-  /**
-   * Narrowly scoped manual-only POST helper strictly limited to X's REST v1.1
-   * `friendships/destroy.json` endpoint for single-account confirmed unfollow.
-   * GraphQL timeline/query operations remain strictly read-only GET.
-   */
-  private async executeManualUnfollowPost(
-    headers: Headers,
-    body: URLSearchParams,
-    options?: XRequestOptions,
-  ): Promise<Response> {
-    const url = `${this.webOrigin}/i/api/1.1/friendships/destroy.json`
-    const fetchImpl = this.customFetch ?? getDefaultRuntimeFetch()
-    const timeoutMs = options?.timeoutMs ?? this.requestTimeoutMs
-    const { signal, cleanup } = combineAbortSignals(timeoutMs, options?.signal)
-
-    try {
-      return await fetchImpl(url, {
-        method: "POST",
-        headers,
-        body: body.toString(),
-        redirect: "manual",
-        credentials: "omit",
-        signal,
-      })
-    } finally {
-      cleanup()
-    }
-  }
-
   private buildAuthenticatedHeaders(credentials: XSessionCredentials): Headers {
     return new Headers({
       Authorization: `Bearer ${this.bearerToken}`,
@@ -1962,31 +1935,41 @@ export class XClient {
     return parseArticleByTweetIdResponse(payload, tweetId)
   }
 
-  /**
-   * Manual-only, single-target write action to unfollow one X user via REST v1.1
-   * `POST /i/api/1.1/friendships/destroy.json`.
-   * Never invoked by background sync/pollers; GraphQL queries remain strictly read-only.
-   */
   async unfollowUser(
     target: XUnfollowUserInput,
     options: XRequestOptions = {},
   ): Promise<XUnfollowResult> {
+    const result = await this.postManualUserAction("friendships/destroy", target, options)
+    return { ...result, alreadyUnfollowed: false }
+  }
+
+  async blockUser(target: XBlockUserInput, options: XRequestOptions = {}) {
+    return this.postManualUserAction("blocks/create", target, options)
+  }
+
+  /** Only confirmed single-user actions may POST. GraphQL remains read-only. */
+  private async postManualUserAction(
+    operation: "friendships/destroy" | "blocks/create",
+    target: XUnfollowUserInput | XBlockUserInput,
+    options: XRequestOptions,
+  ): Promise<Omit<XBlockResult, "removedEntryIds" | "preservedEntryCount">> {
+    const action = operation === "blocks/create" ? "拉黑" : "取消关注"
     if (!target || typeof target !== "object" || Array.isArray(target)) {
-      throw new XClientError("X_INVALID_SOURCE", "请指定单个要取消关注的 X 用户")
+      throw new XClientError("X_INVALID_SOURCE", `请指定单个要${action}的 X 用户`)
     }
     if (
       (target.userId !== undefined && typeof target.userId !== "string") ||
       (target.screenName !== undefined && typeof target.screenName !== "string")
     ) {
-      throw new XClientError("X_INVALID_SOURCE", "请指定单个要取消关注的 X 用户")
+      throw new XClientError("X_INVALID_SOURCE", `请指定单个要${action}的 X 用户`)
     }
 
-    const rawUserId = target.userId?.trim() ?? ""
+    const requestedId = target.userId?.trim() ?? ""
+    if (requestedId && !/^\d{1,32}$/.test(requestedId)) {
+      throw new XClientError("X_INVALID_SOURCE", `无效的 X 用户 ID：${requestedId}`)
+    }
+    const rawUserId = requestedId
     const rawScreenName = target.screenName?.trim() ?? ""
-
-    if (rawUserId && !/^\d{1,32}$/.test(rawUserId)) {
-      throw new XClientError("X_INVALID_SOURCE", `无效的 X 用户 ID：${rawUserId}`)
-    }
     const normalizedScreenName = rawScreenName ? normalizeXHandle(rawScreenName) : null
     if (rawScreenName && !normalizedScreenName) {
       throw new XClientError("X_INVALID_SOURCE", `无效的 X 用户名：${rawScreenName}`)
@@ -2007,7 +1990,24 @@ export class XClient {
       body.set("screen_name", normalizedScreenName)
     }
 
-    const response = await this.executeManualUnfollowPost(headers, body, options)
+    const fetchImpl = this.customFetch ?? getDefaultRuntimeFetch()
+    const { signal, cleanup } = combineAbortSignals(
+      options.timeoutMs ?? this.requestTimeoutMs,
+      options.signal,
+    )
+    let response: Response
+    try {
+      response = await fetchImpl(`${this.webOrigin}/i/api/1.1/${operation}.json`, {
+        method: "POST",
+        headers,
+        body: body.toString(),
+        redirect: "manual",
+        credentials: "omit",
+        signal,
+      })
+    } finally {
+      cleanup()
+    }
     const bodyText = await response.text()
 
     let parsedBody: unknown = null
@@ -2020,24 +2020,12 @@ export class XClient {
     }
 
     if (!response.ok) {
-      this.classifyAndPauseOnErrorResponse(
-        response,
-        bodyText,
-        parsedBody,
-        credentials,
-        "friendships/destroy",
-      )
+      this.classifyAndPauseOnErrorResponse(response, bodyText, parsedBody, credentials, operation)
     }
 
     if (parsedBody === null || typeof parsedBody !== "object" || Array.isArray(parsedBody)) {
       if (this.isNonJsonChallengeOrLogin(response, bodyText)) {
-        this.classifyAndPauseOnErrorResponse(
-          response,
-          bodyText,
-          null,
-          credentials,
-          "friendships/destroy",
-        )
+        this.classifyAndPauseOnErrorResponse(response, bodyText, null, credentials, operation)
       }
       const contentType = response.headers.get("content-type")?.toLowerCase() ?? ""
       if (contentType.includes("text/html") || /^\s*<(?:!doctype|html)\b/i.test(bodyText)) {
@@ -2055,13 +2043,7 @@ export class XClient {
     const userObj = parsedBody as Record<string, unknown>
     const errors = extractGraphQLErrors(parsedBody)
     if (errors.length > 0 && !userObj.id_str && !userObj.screen_name) {
-      this.classifyAndPauseOnErrorResponse(
-        response,
-        bodyText,
-        parsedBody,
-        credentials,
-        "friendships/destroy",
-      )
+      this.classifyAndPauseOnErrorResponse(response, bodyText, parsedBody, credentials, operation)
     }
 
     const userId =
@@ -2074,17 +2056,7 @@ export class XClient {
       ""
     const name = (typeof userObj.name === "string" && userObj.name.trim()) || screenName
 
-    if (!userId && !screenName) {
-      throw new XClientError("X_PARSE_ERROR", "X 取消关注响应缺少用户信息")
-    }
-
-    return {
-      ok: true,
-      userId,
-      screenName,
-      name,
-      alreadyUnfollowed: false,
-    }
+    return { ok: true, userId, screenName, name }
   }
 
   async fetchSource(

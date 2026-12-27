@@ -18,6 +18,8 @@ import { xSessionStore } from "~/application/x/session"
 import type {
   XArticleHydrateResult,
   XListSummary,
+  XBlockResult,
+  XBlockUserInput,
   XUnfollowResult,
   XUnfollowUserInput,
 } from "~/application/x/types"
@@ -171,6 +173,11 @@ export class XIpcService extends IpcService {
   ): Promise<XArticleHydrateResult> {
     await DBManager.waitUntilUsable()
     return xApplicationService.fetchEntryArticle(entryId, options)
+  }
+
+  @IpcMethod()
+  blockUser(_context: IpcContext, input: XBlockUserInput): Promise<XBlockResult> {
+    return xApplicationService.blockUser(input)
   }
 
   @IpcMethod()

@@ -606,6 +606,28 @@ public struct SuhuiAPIClient: Sendable {
     }
 
     @discardableResult
+    public func blockXUser(_ input: XBlockUserInput) async throws -> XBlockResult {
+        let encoded = try JSONEncoder().encode(input)
+        let response: Envelope<XBlockResult> = try await request(
+            "POST", "/api/x/block", encodedBody: encoded, timeoutInterval: 30
+        )
+        return response.data
+    }
+
+    @discardableResult
+    public func blockXUser(
+        accountId: String? = nil,
+        userId: String? = nil,
+        screenName: String? = nil
+    ) async throws -> XBlockResult {
+        try await blockXUser(XBlockUserInput(
+            accountId: accountId,
+            userId: userId,
+            screenName: screenName
+        ))
+    }
+
+    @discardableResult
     public func fetchXEntryReplies(entryId: String, force: Bool? = nil) async throws -> [XReplyItem] {
         let body: [String: Any?]? = force.map { ["force": $0, "forceRefresh": $0] }
         return try await data(

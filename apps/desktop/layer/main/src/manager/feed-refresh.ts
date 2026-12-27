@@ -323,10 +323,10 @@ export class FeedRefreshService {
       const { entries } = fetched
       if (entries.length > 0) {
         const existingEntries = await db.query.entriesTable.findMany({
-          where: (entriesTable) =>
-            and(eq(entriesTable.feedId, feedId), isNull(entriesTable.deletedAt)),
+          where: (entriesTable) => eq(entriesTable.feedId, feedId),
           columns: {
             id: true,
+            deletedAt: true,
             guid: true,
             url: true,
             title: true,
@@ -363,7 +363,7 @@ export class FeedRefreshService {
         const entriesToSave = entries.map((entry) => {
           const existingEntryId = resolveExistingEntryIdForRefresh(existingReuseIndex, entry as any)
           const resolvedId = existingEntryId || entry.id
-          const existing = existingEntryId ? existingById.get(existingEntryId) : undefined
+          const existing = existingById.get(resolvedId)
           const parsedExistingInsertedAt = toTimestampMs(existing?.insertedAt)
           const existingInsertedAt =
             parsedExistingInsertedAt !== null && parsedExistingInsertedAt > 0
@@ -373,7 +373,12 @@ export class FeedRefreshService {
           const isAlreadyReadAcrossX =
             typeof entry.guid === "string" && alreadyReadGuids.has(entry.guid)
 
-          if (existingEntryId && !existingRead && isAlreadyReadAcrossX) {
+          if (
+            existingEntryId &&
+            existing?.deletedAt == null &&
+            !existingRead &&
+            isAlreadyReadAcrossX
+          ) {
             splitReadEntryIdsToMarkRead.add(existingEntryId)
           }
 
@@ -391,6 +396,7 @@ export class FeedRefreshService {
         await EntryService.upsertMany(entriesToSave as any, {
           preserveReadability: true,
           preserveRead: true,
+          preserveDeleted: true,
           preserveExtra: true,
           preserveCorrectedPublishedAt: true,
           skipUnchanged: true,
@@ -405,7 +411,7 @@ export class FeedRefreshService {
           }
         }
         const newEntryIds = entriesToSave
-          .filter((entry) => !existingReuseIndex.readById.has(entry.id))
+          .filter((entry) => !existingById.has(entry.id))
           .map((entry) => entry.id)
         await localReadingPipeline.processNewEntries(newEntryIds)
       }

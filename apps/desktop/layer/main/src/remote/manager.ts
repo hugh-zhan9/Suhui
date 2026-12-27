@@ -303,6 +303,7 @@ type RemoteServerDependencies = {
   fetchXEntryReplies: typeof xApplicationService.fetchEntryReplies
   fetchXEntryArticle: typeof xApplicationService.fetchEntryArticle
   unfollowXUser: typeof xApplicationService.unfollowUser
+  blockXUser: typeof xApplicationService.blockUser
   getRemoteIndexHtml: () => Promise<string | null>
   getRemoteAsset: (
     pathname: string,
@@ -2833,7 +2834,7 @@ ${renderQrSvg(pairUri)}
     }
 
     // -------------------------------------------------------------------------
-    // X Reader API (read-only queries, session management & manual single-user unfollow; guarded above)
+    // X Reader API (read-only queries, session management & confirmed single-user actions; guarded above)
     // -------------------------------------------------------------------------
 
     if (url.pathname.startsWith("/api/x/")) {
@@ -2886,13 +2887,18 @@ ${renderQrSvg(pairUri)}
           return
         }
 
-        if (method === "POST" && url.pathname === "/api/x/unfollow") {
+        if (
+          method === "POST" &&
+          (url.pathname === "/api/x/unfollow" || url.pathname === "/api/x/block")
+        ) {
+          const block = url.pathname === "/api/x/block"
+          const code = block ? "INVALID_X_BLOCK_PAYLOAD" : "INVALID_X_UNFOLLOW_PAYLOAD"
           const payload = await readJsonBody<unknown>(request)
           if (!isPlainObject(payload)) {
             json(response, 400, {
               error: {
-                code: "INVALID_X_UNFOLLOW_PAYLOAD",
-                message: "Unfollow payload must be a JSON object",
+                code,
+                message: `${block ? "Block" : "Unfollow"} payload must be a JSON object`,
               },
             })
             return
@@ -2906,7 +2912,7 @@ ${renderQrSvg(pairUri)}
           ) {
             json(response, 400, {
               error: {
-                code: "INVALID_X_UNFOLLOW_PAYLOAD",
+                code,
                 message: "Invalid accountId, userId or screenName",
               },
             })
@@ -2918,13 +2924,13 @@ ${renderQrSvg(pairUri)}
           if (!userId && !screenName) {
             json(response, 400, {
               error: {
-                code: "INVALID_X_UNFOLLOW_PAYLOAD",
+                code,
                 message: "userId or screenName is required",
               },
             })
             return
           }
-          const data = await deps.unfollowXUser({
+          const data = await (block ? deps.blockXUser : deps.unfollowXUser)({
             ...(requestedId ? { accountId: requestedId } : {}),
             ...(userId ? { userId } : {}),
             ...(screenName ? { screenName } : {}),
@@ -3377,6 +3383,7 @@ class RemoteServerManagerStatic {
       fetchXEntryArticle: (entryId, options) =>
         xApplicationService.fetchEntryArticle(entryId, options),
       unfollowXUser: (input) => xApplicationService.unfollowUser(input),
+      blockXUser: (input) => xApplicationService.blockUser(input),
       getRemoteIndexHtml: () => getRemoteClientHtml(),
       getRemoteAsset: (pathname) => getRemoteClientAsset(pathname),
     }
@@ -3544,6 +3551,7 @@ class RemoteServerManagerStatic {
       ...(options?.fetchXEntryReplies ? { fetchXEntryReplies: options.fetchXEntryReplies } : {}),
       ...(options?.fetchXEntryArticle ? { fetchXEntryArticle: options.fetchXEntryArticle } : {}),
       ...(options?.unfollowXUser ? { unfollowXUser: options.unfollowXUser } : {}),
+      ...(options?.blockXUser ? { blockXUser: options.blockXUser } : {}),
       ...(options?.getRemoteIndexHtml ? { getRemoteIndexHtml: options.getRemoteIndexHtml } : {}),
       ...(options?.getRemoteAsset ? { getRemoteAsset: options.getRemoteAsset } : {}),
     }

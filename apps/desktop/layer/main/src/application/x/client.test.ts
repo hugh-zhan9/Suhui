@@ -992,6 +992,58 @@ describe("X read-only GraphQL client", () => {
     expect(fetchFeedSpy).toHaveBeenCalledTimes(2)
   })
 
+  it("blocks one account directly by normalized handle or numeric ID with authenticated form POST", async () => {
+    const fetchMock = vi.fn<XFetch>(async () =>
+      jsonResponse({ id_str: "999", screen_name: "Alice_Dev", name: "Alice" }),
+    )
+    const { client } = setupConnectedClient(fetchMock)
+    await expect(client.blockUser({ screenName: "@Alice_Dev" })).resolves.toEqual({
+      ok: true,
+      userId: "999",
+      screenName: "Alice_Dev",
+      name: "Alice",
+    })
+    await client.blockUser({ userId: "999", screenName: "Alice_Dev" })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      "https://x.com/i/api/1.1/blocks/create.json",
+      expect.objectContaining({
+        method: "POST",
+        credentials: "omit",
+        redirect: "manual",
+        body: "screen_name=alice_dev",
+      }),
+    )
+    expect(fetchMock.mock.calls[1]![1].body).toBe("user_id=999")
+    await expect(
+      client.blockUser({ userId: "invalid", screenName: "Alice_Dev" }),
+    ).rejects.toMatchObject({ code: "X_INVALID_SOURCE" })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    const headers = new Headers(fetchMock.mock.calls[0]![1].headers)
+    expect(headers.get("origin")).toBe("https://x.com")
+    expect(headers.get("content-type")).toBe("application/x-www-form-urlencoded")
+    expect(headers.get("x-csrf-token")).toBe("secret_ct0_token_value")
+    expect(headers.get("cookie")).toBe(
+      "auth_token=secret_auth_token_value; ct0=secret_ct0_token_value",
+    )
+  })
+
+  it("classifies block non-JSON and challenge responses without retrying", async () => {
+    const fetchMock = vi
+      .fn<XFetch>()
+      .mockResolvedValueOnce(new Response("not JSON"))
+      .mockResolvedValueOnce(
+        new Response("<html>challenge</html>", { headers: { "Content-Type": "text/html" } }),
+      )
+    const { client } = setupConnectedClient(fetchMock)
+    await expect(client.blockUser({ userId: "999" })).rejects.toMatchObject({
+      code: "X_PARSE_ERROR",
+    })
+    await expect(client.blockUser({ userId: "999" })).rejects.toThrow(XVerificationRequiredError)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
   describe("manual single-user unfollowUser", () => {
     it("posts to REST v1.1 friendships/destroy.json with proper auth headers and prefers user_id", async () => {
       const calls: Array<{ url: string; method?: string; headers: Headers; body: string }> = []

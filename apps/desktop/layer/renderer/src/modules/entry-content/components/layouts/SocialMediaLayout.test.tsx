@@ -51,6 +51,7 @@ const repliesSpy = vi.fn()
 const accountBannerSpy = vi.fn()
 const articleStatusBarSpy = vi.fn()
 const unfollowButtonSpy = vi.fn()
+const blockButtonSpy = vi.fn()
 const translationActionsSpy = vi.fn()
 const downloadImagesButtonSpy = vi.fn()
 const showAITranslationSpy = vi.fn()
@@ -292,6 +293,13 @@ vi.mock("~/modules/x/XArticleStatusBar", () => ({
         data-external-url={props.externalUrl ?? ""}
       />
     )
+  },
+}))
+
+vi.mock("~/modules/x/XBlockButton", () => ({
+  XBlockButton: (props: unknown) => {
+    blockButtonSpy(props)
+    return <div data-testid="x-block-button-mock" />
   },
 }))
 
@@ -645,6 +653,7 @@ describe("SocialMediaLayout", () => {
     await act(async () => root.render(<SocialMediaLayout entryId="entry-x-1" />))
 
     expect(container.querySelector('[data-testid="x-unfollow-button-mock"]')).not.toBeNull()
+    expect(blockButtonSpy).toHaveBeenCalledWith(unfollowButtonSpy.mock.calls.at(-1)![0])
     expect(unfollowButtonSpy).toHaveBeenCalledWith(
       expect.objectContaining({
         entryUrl: "https://x.com/karpathy/status/1800000001",
@@ -671,6 +680,7 @@ describe("SocialMediaLayout", () => {
     await act(async () => root.render(<SocialMediaLayout entryId="entry-masto-1" />))
     expect(container.querySelector('[data-testid="x-unfollow-button-mock"]')).toBeNull()
     expect(unfollowButtonSpy).not.toHaveBeenCalled()
+    expect(container.querySelector('[data-testid="x-block-button-mock"]')).toBeNull()
     expect(container.querySelector('[data-testid="x-article-status-bar-mock"]')).toBeNull()
     expect(articleStatusBarSpy).not.toHaveBeenCalled()
   })
@@ -920,6 +930,7 @@ describe("SocialMediaLayout", () => {
     await act(async () => root.render(<SocialMediaLayout entryId="entry-x-bob" />))
 
     expect(accountBannerSpy).toHaveBeenLastCalledWith(expect.objectContaining({ accountId: "222" }))
+    expect(blockButtonSpy).toHaveBeenLastCalledWith(expect.objectContaining({ accountId: "222" }))
     expect(unfollowButtonSpy).toHaveBeenLastCalledWith(
       expect.objectContaining({
         accountId: "222",

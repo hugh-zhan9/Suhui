@@ -42,6 +42,8 @@ import type {
   RuntimeXPreviewSourceResult,
   RuntimeXReplyOrderBy,
   RuntimeXSaveSessionInput,
+  RuntimeXBlockResult,
+  RuntimeXBlockUserInput,
   RuntimeXUnfollowResult,
   RuntimeXUnfollowUserInput,
 } from "./types"
@@ -1618,6 +1620,17 @@ export const runtimeClient = {
         return data
       }
       return (await requireIpc().invoke("x.unfollowUser", input)) as RuntimeXUnfollowResult
+    },
+
+    async blockUser(input: RuntimeXBlockUserInput): Promise<RuntimeXBlockResult> {
+      if (getRuntimeEnv().isRemote) {
+        const { data } = await apiJsonRequest<{ data: RuntimeXBlockResult }>("/api/x/block", {
+          method: "POST",
+          body: JSON.stringify(input),
+        })
+        return data
+      }
+      return (await requireIpc().invoke("x.blockUser", input)) as RuntimeXBlockResult
     },
   },
 

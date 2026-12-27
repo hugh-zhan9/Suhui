@@ -22,6 +22,7 @@ const { openXLoginWindow, fetchCurrentUserProfile, updateProfile, waitUntilUsabl
       fetchEntryReplies: vi.fn(),
       fetchEntryArticle: vi.fn(),
       unfollowUser: vi.fn(),
+      blockUser: vi.fn(),
     },
   }))
 
@@ -175,6 +176,21 @@ describe("XIpcService", () => {
     ).resolves.toEqual(articleResult)
     expect(xService.fetchEntryArticle).toHaveBeenCalledWith("e1", { forceRefresh: true })
     expect(waitUntilUsable).toHaveBeenCalledTimes(3)
+  })
+
+  it("forwards the confirmed block and its cleanup result", async () => {
+    const input = { accountId: "222", screenName: "alice_dev" }
+    const result = {
+      ok: true,
+      userId: "999",
+      screenName: "alice_dev",
+      name: "Alice",
+      removedEntryIds: ["e1"],
+      preservedEntryCount: 2,
+    }
+    xService.blockUser.mockResolvedValueOnce(result)
+    await expect(new XIpcService().blockUser({} as any, input)).resolves.toEqual(result)
+    expect(xService.blockUser).toHaveBeenCalledWith(input)
   })
 
   it("delegates manual single-user unfollowUser to xApplicationService", async () => {

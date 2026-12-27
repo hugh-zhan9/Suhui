@@ -6,8 +6,10 @@ import UIKit
 struct EntryReaderView: View {
     @Environment(AppState.self) private var state
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dismiss) private var dismiss
     @State private var entryID: String
     let navigationIDs: [String]
+    @State private var excludedNavIDs: Set<String> = []
     @State private var initialHighlightID: String?
     @State private var initialVocabContext: VocabContext?
     @State private var detail: EntryDetail?
@@ -31,6 +33,9 @@ struct EntryReaderView: View {
     @State private var xRepliesCacheTask: Task<Void, Never>?
     @State private var xRepliesError: String?
     @State private var xLoginAccount: XAccountItem?
+    @State private var showingXBlockDialog = false
+    @State private var isBlockingXUser = false
+    @State private var blockedXKeys: Set<String> = []
     @State private var copiedToast: String?
     @State private var copiedToastTask: Task<Void, Never>?
     @State private var language: TranslationLanguage?
@@ -145,6 +150,44 @@ struct EntryReaderView: View {
             return state.visibleXAccounts.first { XSourceURL.normalizeAccountId($0.accountId) == targetToken }
         }
         return state.visibleConnectedXAccounts.isEmpty ? state.visibleXAccountsNeedingReauth.first : nil
+    }
+
+    private var xBlockTargetHandle: String? {
+        guard isXEntry, let detail else { return nil }
+        let feed = detail.feedId.flatMap { state.feedsById[$0] }
+        let handleFromFeed: String? = {
+            guard let feed else { return nil }
+            if case let .user(handle) = XSourceURL.parse(feed.url) { return handle }
+            return nil
+        }()
+        let raw = Self.extractXHandle(from: detail.authorUrl)
+            ?? Self.extractXHandle(from: detail.url)
+            ?? handleFromFeed
+        return raw.flatMap(XSourceURL.normalizeHandle)
+    }
+
+    private var boundXFeedAccountId: String? {
+        let feed = detail?.feedId.flatMap { state.feedsById[$0] }
+        guard let parsed = XSourceURL.parse(feed?.url), parsed.kind != .user else { return nil }
+        return XSourceURL.normalizeAccountId(parsed.accountId) ?? state.legacyDefaultXAccountToken
+    }
+
+    private var eligibleXBlockAccounts: [XAccountItem] {
+        guard let handle = xBlockTargetHandle else { return [] }
+        let isNotSelf: (XAccountItem) -> Bool = { acct in
+            guard let own = acct.userHandle.flatMap(XSourceURL.normalizeHandle) else { return true }
+            return own != handle
+        }
+        if let boundId = boundXFeedAccountId {
+            return state.visibleXAccounts.filter {
+                XSourceURL.normalizeAccountId($0.accountId) == boundId && !$0.state.needsReauth && isNotSelf($0)
+            }
+        }
+        return state.visibleConnectedXAccounts.filter(isNotSelf)
+    }
+
+    private func isBlockedInSession(handle: String, accountId: String?) -> Bool {
+        blockedXKeys.contains("\(accountId?.lowercased() ?? "__default__"):\(handle.lowercased())")
     }
 
     private var isXEntry: Bool {
@@ -472,6 +515,41 @@ struct EntryReaderView: View {
         )) {
             Button("好", role: .cancel) {}
         } message: { Text(error ?? "") }
+        .confirmationDialog(
+            xBlockTargetHandle.map { "确认拉黑 @\($0)？" } ?? "确认拉黑？",
+            isPresented: $showingXBlockDialog,
+            titleVisibility: .visible
+        ) {
+            if let handle = xBlockTargetHandle {
+                let unblocked = eligibleXBlockAccounts.filter { !isBlockedInSession(handle: handle, accountId: $0.accountId) }
+                if unblocked.count > 1 && boundXFeedAccountId == nil {
+                    ForEach(unblocked) { acct in
+                        Button("使用 \(acct.displayHandle) 拉黑 @\(handle)", role: .destructive) {
+                            Task { await performXBlock(handle: handle, account: acct) }
+                        }
+                    }
+                } else if let acct = unblocked.first {
+                    Button("确认拉黑 @\(handle)", role: .destructive) {
+                        Task { await performXBlock(handle: handle, account: acct) }
+                    }
+                } else if boundXFeedAccountId == nil && state.visibleXAccounts.isEmpty {
+                    Button("确认拉黑 @\(handle)", role: .destructive) {
+                        Task { await performXBlock(handle: handle, account: nil) }
+                    }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            if let handle = xBlockTargetHandle {
+                let acctTag: String = {
+                    if eligibleXBlockAccounts.count == 1, let only = eligibleXBlockAccounts.first {
+                        return "（账号 \(only.displayHandle)）"
+                    }
+                    return ""
+                }()
+                Text("将在 X\(acctTag) 中彻底拉黑 @\(handle) 并断开关注关系，后续不再推荐 TA 的内容；同时立即清理本地未收藏且无笔记高亮的该博主推文。")
+            }
+        }
         .task(id: entryID) { [entryID] in await load(entryID) }
         .task(id: shouldAutoMarkRead ? entryID : nil) { [entryID, session = state.sessionID] in
             guard shouldAutoMarkRead else { return }
@@ -614,6 +692,23 @@ struct EntryReaderView: View {
                     if let account = entryXAccount, account.state.needsReauth {
                         Button("重新登录 \(account.displayHandle)", systemImage: "person.badge.key") {
                             xLoginAccount = account
+                        }
+                    }
+                    if let blockHandle = xBlockTargetHandle {
+                        let accounts = eligibleXBlockAccounts
+                        let canBlockWithLegacy = boundXFeedAccountId == nil && state.visibleXAccounts.isEmpty
+                        if !accounts.isEmpty || canBlockWithLegacy {
+                            let allBlocked = accounts.isEmpty
+                                ? isBlockedInSession(handle: blockHandle, accountId: nil)
+                                : accounts.allSatisfy { isBlockedInSession(handle: blockHandle, accountId: $0.accountId) }
+                            Button(
+                                allBlocked ? "已拉黑 @\(blockHandle)" : "拉黑 @\(blockHandle)…",
+                                systemImage: allBlocked ? "checkmark.circle" : "hand.raised.slash",
+                                role: allBlocked ? nil : .destructive
+                            ) {
+                                showingXBlockDialog = true
+                            }
+                            .disabled(allBlocked || isBlockingXUser || !state.canUseServer)
                         }
                     }
                     Divider()
@@ -1214,14 +1309,23 @@ struct EntryReaderView: View {
     }
 
     private func neighbor(_ offset: Int) -> String? {
-        guard let position = navigationIDs.firstIndex(of: entryID), navigationIDs.indices.contains(position + offset) else {
-            return nil
+        guard offset != 0, let position = navigationIDs.firstIndex(of: entryID) else { return nil }
+        let step = offset > 0 ? 1 : -1
+        var index = position + step
+        while navigationIDs.indices.contains(index) {
+            let candidate = navigationIDs[index]
+            if !excludedNavIDs.contains(candidate) { return candidate }
+            index += step
         }
-        return navigationIDs[position + offset]
+        return nil
     }
 
     private func move(_ offset: Int) {
         guard let next = neighbor(offset) else { return }
+        moveTo(next)
+    }
+
+    private func moveTo(_ next: String) {
         initialHighlightID = nil
         initialVocabContext = nil
         pendingVocabTraceback = nil
@@ -1259,6 +1363,38 @@ struct EntryReaderView: View {
         pendingHighlight = nil
         error = nil
         entryID = next
+    }
+
+    private func performXBlock(handle: String, account: XAccountItem?) async {
+        guard !isBlockingXUser else { return }
+        isBlockingXUser = true
+        defer { isBlockingXUser = false }
+        let targetAccountId = account?.accountId ?? boundXFeedAccountId
+        do {
+            let result = try await state.blockXUser(screenName: handle, accountId: targetAccountId)
+            let resolvedHandle = XSourceURL.normalizeHandle(result.screenName) ?? handle
+            blockedXKeys.insert("\(targetAccountId?.lowercased() ?? "__default__"):\(handle.lowercased())")
+            blockedXKeys.insert("\(targetAccountId?.lowercased() ?? "__default__"):\(resolvedHandle.lowercased())")
+            let removedSet = Set(result.removedEntryIds)
+            excludedNavIDs.formUnion(removedSet)
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            if removedSet.contains(entryID) {
+                if let next = neighbor(1) ?? neighbor(-1) {
+                    moveTo(next)
+                    showCopiedToast("已拉黑 @\(resolvedHandle)，清理 \(result.removedEntryIds.count) 条推文")
+                } else {
+                    dismiss()
+                }
+            } else if !result.removedEntryIds.isEmpty {
+                showCopiedToast("已拉黑 @\(resolvedHandle)，清理 \(result.removedEntryIds.count) 条推文")
+            } else if result.preservedEntryCount > 0 {
+                showCopiedToast("已拉黑 @\(resolvedHandle)（收藏或标注推文已保留）")
+            } else {
+                showCopiedToast("已拉黑 @\(resolvedHandle)")
+            }
+        } catch {
+            self.error = AppState.message(for: error)
+        }
     }
 
     private func applyDetail(_ value: EntryDetail) {

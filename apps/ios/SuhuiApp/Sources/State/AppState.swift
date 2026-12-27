@@ -1600,6 +1600,29 @@ final class AppState {
         return fetched
     }
 
+    @discardableResult
+    func blockXUser(screenName: String, accountId: String? = nil) async throws -> XBlockResult {
+        guard !isChangingConnection else { throw AppError.disconnected }
+        guard canUseServer else { throw AppError.offline }
+        let session = sessionID
+        let effectiveAccountId = usesLegacyXSession ? nil : accountId
+        let result = try await requireClient().blockXUser(
+            accountId: effectiveAccountId,
+            screenName: screenName
+        )
+        guard session == sessionID else { return result }
+        if !result.removedEntryIds.isEmpty, let sqliteStore {
+            try await sqliteStore.deleteEntries(ids: result.removedEntryIds)
+            guard session == sessionID else { return result }
+            localMutationVersion += 1
+            try await reloadSnapshot()
+        }
+        if session == sessionID, !isChangingConnection, isOnline, !authenticationExpired, syncEngine != nil {
+            _ = runSync()
+        }
+        return result
+    }
+
     // MARK: - Offline Dictionary Packs
 
     var isEnglishDictionaryInstalled: Bool {

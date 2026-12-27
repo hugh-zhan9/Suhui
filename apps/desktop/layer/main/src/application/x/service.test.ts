@@ -11,6 +11,11 @@ import { drizzle } from "drizzle-orm/sqlite-proxy"
 import { join } from "pathe"
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
+import { setActiveRole } from "~/application/sync/replica-config"
+import { replicaCoordinator } from "~/application/sync/replica-coordinator"
+import { DBManager } from "~/manager/db"
+import { RemoteServerManager } from "~/remote/manager"
+import { getMainRuntime } from "~/runtime/registry"
 import { createNodeRuntime } from "~/runtime/node-runtime"
 
 import type { XFetch } from "./client"
@@ -181,12 +186,16 @@ describe("XApplicationService", () => {
 
   beforeEach(() => {
     setRuntimeDbType("sqlite")
-    raw.exec("DELETE FROM x_entry_replies; DELETE FROM entries; DELETE FROM feeds;")
+    raw.exec(`DELETE FROM x_entry_replies; DELETE FROM reading_queue; DELETE FROM collections;
+      DELETE FROM entry_notes; DELETE FROM entry_highlights; DELETE FROM unread;
+      DELETE FROM entries; DELETE FROM subscriptions; DELETE FROM feeds;`)
+    vi.spyOn(DBManager, "getDB").mockReturnValue(database.db)
     dataDir = mkdtempSync(join(tmpdir(), "suhui-x-service-"))
     nowMs = 1_760_000_000_000
   })
 
   afterEach(() => {
+    setActiveRole("standalone")
     vi.restoreAllMocks()
     resetRuntimeDbType()
     rmSync(dataDir, { recursive: true, force: true })
@@ -887,6 +896,242 @@ describe("XApplicationService", () => {
       // Rejects missing entry or non-X entry cleanly.
       await expect(service.fetchEntryReplies("missing-entry")).rejects.toThrow(/Entry not found/)
       await expect(service.fetchEntryReplies("entry-rss-1")).rejects.toThrow(XClientError)
+    })
+  })
+
+  describe("confirmed blockUser", () => {
+    const result = { id_str: "999", screen_name: "Alice_Dev", name: "Alice" }
+
+    it("removes only matching unprotected tweets, updates the queue and unread count, and broadcasts once", async () => {
+      const fetchMock = vi.fn<XFetch>(async () => jsonResponse(result))
+      const { service, trackedSpy } = setupService(fetchMock)
+      await service.saveSession({
+        userId: "111",
+        userHandle: "reader",
+        authToken: "tok",
+        ct0: "ct0",
+        verify: false,
+      })
+      const refresh = vi
+        .spyOn(getMainRuntime(), "broadcastFeedRefresh")
+        .mockImplementation(() => {})
+      const broadcast = vi.spyOn(RemoteServerManager, "broadcast").mockImplementation(() => {})
+      const feedId = "fx-foryou"
+      raw.exec(`INSERT INTO feeds (id, url, title) VALUES ('fx-foryou', 'x://timeline/for-you', 'X · For You');
+        INSERT INTO subscriptions (id, feed_id, type, user_id, view, is_private, hide_from_timeline, created_at)
+        VALUES ('feed/fx-foryou', 'fx-foryou', 'feed', 'local', 1, 0, 0, '2025-10-01');`)
+      const id = (tweet: string) => buildStableXEntryId(feedId, tweet)
+      const tweet = (
+        num: string,
+        authorUrl: string | null = "https://x.com/Alice_Dev",
+        url = `https://x.com/alice_dev/status/${num}`,
+      ) => ({
+        id: id(num),
+        feedId,
+        guid: `x:tweet:${num}`,
+        url,
+        authorUrl,
+        content: "<p>Tweet</p>",
+        insertedAt: nowMs - 2000,
+        publishedAt: nowMs - 3000,
+        read: false,
+      })
+      await EntryService.upsertMany([
+        tweet("101"),
+        tweet("102"),
+        tweet("103"),
+        tweet("104"),
+        tweet("105", null, "https://mobile.twitter.com/ALICE_DEV/status/105?s=20"),
+        tweet("106", null, "https://x.com/aliceXdev/status/106"),
+        tweet("107", "https://www.x.com/bob"),
+        tweet("108", null, "https://example.org/alice_dev/status/108"),
+        tweet("109", null, "https://x.com/alice_dev/status/not-a-tweet"),
+        { ...tweet("110"), deletedAt: nowMs - 1000 },
+        tweet("111", "https://www.twitter.com/Old_Name/", "https://x.com/i/status/111"),
+      ])
+      await database.db.insert(schema.collectionsTable).values([
+        { entryId: id("102"), feedId, view: X_DEFAULT_FEED_VIEW },
+        { entryId: id("101"), feedId, view: X_DEFAULT_FEED_VIEW, deletedAt: nowMs - 500 },
+      ])
+      const times = { createdAt: nowMs - 1000, updatedAt: nowMs - 500 }
+      await database.db.insert(schema.entryNotesTable).values([
+        { id: "note-1", entryId: id("103"), content: "Saved note", ...times },
+        { id: "note-2", entryId: id("102"), content: "Starred note", ...times },
+        {
+          id: "note-3",
+          entryId: id("105"),
+          content: "Removed note",
+          ...times,
+          deletedAt: nowMs - 500,
+        },
+      ])
+      await database.db.insert(schema.entryHighlightsTable).values({
+        id: "highlight-1",
+        entryId: id("104"),
+        source: "rss",
+        quote: "Tweet",
+        startOffset: 0,
+        endOffset: 5,
+        ...times,
+      })
+      await database.db.insert(schema.readingQueueTable).values(
+        ["101", "102"].map((num) => ({
+          entryId: id(num),
+          status: "pending",
+          addedAt: nowMs - 1000,
+          updatedAt: nowMs - 1000,
+        })),
+      )
+
+      const blocked = await service.blockUser({ accountId: "111", screenName: "@Old_Name" })
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(fetchMock.mock.calls[0]![1].body).toBe("screen_name=old_name")
+      expect(trackedSpy).toHaveBeenCalledTimes(1)
+      expect(blocked.removedEntryIds.sort()).toEqual(["101", "105", "111"].map(id).sort())
+      expect(blocked.preservedEntryCount).toBe(3)
+      const active = raw.prepare("SELECT id FROM entries WHERE deleted_at IS NULL").all()
+      expect(active.map((row) => row.id).sort()).toEqual(
+        ["102", "103", "104", "106", "107", "108", "109"].map(id).sort(),
+      )
+      expect(
+        raw.prepare("SELECT count(*) AS n FROM entries WHERE deleted_at IS NOT NULL").get(),
+      ).toEqual({ n: 4 })
+      const queue = raw.prepare(
+        "SELECT deleted_at, updated_at FROM reading_queue WHERE entry_id = ?",
+      )
+      expect(queue.get(id("101"))).toEqual({ deleted_at: nowMs, updated_at: nowMs })
+      expect(queue.get(id("102"))).toMatchObject({ deleted_at: null })
+      expect(raw.prepare("SELECT count FROM unread WHERE subscription_id = ?").get(feedId)).toEqual(
+        { count: 7 },
+      )
+      expect(refresh).toHaveBeenCalledTimes(1)
+      expect(refresh).toHaveBeenCalledWith(
+        expect.objectContaining({
+          reason: "refresh",
+          source: "main",
+          scope: "feeds",
+          feedIds: [feedId],
+          completedAt: nowMs,
+        }),
+      )
+      expect(broadcast.mock.calls).toEqual([
+        ["entries.updated", refresh.mock.calls[0]![0]],
+        ["reading-queue.updated"],
+      ])
+      nowMs += X_MIN_UNFOLLOW_INTERVAL_MS
+      await expect(service.blockUser({ userId: "999" })).resolves.toMatchObject({
+        removedEntryIds: [],
+        preservedEntryCount: 3,
+      })
+      expect(broadcast).toHaveBeenCalledTimes(2)
+    })
+
+    it("batches more than 500 removals across feeds and emits one refresh without queue changes", async () => {
+      const { service } = setupService(async () => jsonResponse(result))
+      await service.saveSession({ userId: "111", authToken: "tok", ct0: "ct0", verify: false })
+      const refresh = vi
+        .spyOn(getMainRuntime(), "broadcastFeedRefresh")
+        .mockImplementation(() => {})
+      const broadcast = vi.spyOn(RemoteServerManager, "broadcast").mockImplementation(() => {})
+      const remove = vi.spyOn(EntryService, "deleteMany")
+      raw.exec(`INSERT INTO feeds (id, url, title) VALUES ('fx-following', 'x://timeline/following', 'X · Following'),
+        ('fx-foryou', 'x://timeline/for-you', 'X · For You');`)
+      const entries = Array.from({ length: 501 }, (_, i) => {
+        const feedId = i % 2 ? "fx-following" : "fx-foryou"
+        const tweet = String(1000 + i)
+        return {
+          id: buildStableXEntryId(feedId, tweet),
+          feedId,
+          guid: `x:tweet:${tweet}`,
+          url: `https://x.com/alice_dev/status/${tweet}`,
+          insertedAt: nowMs - 1000,
+          publishedAt: nowMs - 2000,
+          read: false,
+        }
+      })
+      await EntryService.upsertMany(entries)
+      const blocked = await service.blockUser({ userId: "999" })
+      expect(blocked.removedEntryIds).toHaveLength(501)
+      expect(remove.mock.calls.map(([ids]) => ids.length)).toEqual([500, 1])
+      expect(await EntryService.getEntryAll()).toHaveLength(0)
+      expect(refresh).toHaveBeenCalledTimes(1)
+      expect(refresh.mock.calls[0]![0]).toMatchObject({
+        feedIds: expect.arrayContaining(["fx-following", "fx-foryou"]),
+      })
+      expect(broadcast.mock.calls).toEqual([["entries.updated", refresh.mock.calls[0]![0]]])
+    })
+
+    it("rejects self and invalid targets, throttles per account and isolates expired credentials", async () => {
+      const fetchMock = vi
+        .fn<XFetch>()
+        .mockResolvedValueOnce(jsonResponse(result))
+        .mockResolvedValueOnce(
+          jsonResponse(
+            { errors: [{ code: 32, message: "Could not authenticate you" }] },
+            { status: 401 },
+          ),
+        )
+      const { service } = setupService(fetchMock)
+      for (const userId of ["111", "222"]) {
+        await service.saveSession({
+          userId,
+          userHandle: `reader${userId}`,
+          authToken: `tok${userId}`,
+          ct0: `csrf${userId}`,
+          verify: false,
+        })
+      }
+      for (const target of [{ userId: "111" }, { screenName: "@Reader111" }]) {
+        await expect(service.blockUser(target)).rejects.toMatchObject({
+          code: "X_INVALID_SOURCE",
+          statusCode: 400,
+          message: "不能拉黑当前登录的 X 账号自身",
+        })
+      }
+      for (const target of [
+        {},
+        { userId: "bad" },
+        { screenName: "bad!" },
+        { accountId: "bad/id", userId: "999" },
+      ]) {
+        await expect(service.blockUser(target)).rejects.toThrow(XClientError)
+      }
+      expect(fetchMock).not.toHaveBeenCalled()
+      const first = service.blockUser({ userId: "999" })
+      await expect(service.blockUser({ userId: "998" })).rejects.toThrow(XPollThrottledError)
+      await expect(first).resolves.toMatchObject({
+        ok: true,
+        removedEntryIds: [],
+        preservedEntryCount: 0,
+      })
+      await expect(service.blockUser({ userId: "998" })).rejects.toThrow(XPollThrottledError)
+      await expect(service.blockUser({ userId: "999", accountId: "222" })).rejects.toThrow(
+        XAuthExpiredError,
+      )
+      expect(service.getAccountStatus("222").status).toBe("expired")
+      expect(service.getAccountStatus("111").status).toBe("connected")
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    })
+
+    it("proxies a disconnected replica account to the hub after validation", async () => {
+      const { service } = setupService(vi.fn<XFetch>())
+      setActiveRole("replica")
+      const response = {
+        ok: true,
+        userId: "999",
+        screenName: "alice_dev",
+        name: "Alice",
+        removedEntryIds: [],
+        preservedEntryCount: 0,
+      }
+      const proxy = vi.spyOn(replicaCoordinator, "proxy").mockResolvedValue(response)
+      await expect(service.blockUser({ accountId: "bad/id", userId: "999" })).rejects.toThrow(
+        XClientError,
+      )
+      expect(proxy).not.toHaveBeenCalled()
+      const target = { accountId: "222", screenName: "alice_dev" }
+      await expect(service.blockUser(target)).resolves.toEqual(response)
+      expect(proxy).toHaveBeenCalledWith("/api/x/block", target)
     })
   })
 

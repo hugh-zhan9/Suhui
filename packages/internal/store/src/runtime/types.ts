@@ -272,6 +272,21 @@ export interface RuntimeXUnfollowResult {
   alreadyUnfollowed: boolean
 }
 
+export interface RuntimeXBlockUserInput {
+  accountId?: string | null
+  userId?: string
+  screenName?: string
+}
+
+export interface RuntimeXBlockResult {
+  ok: true
+  userId: string
+  screenName: string
+  name: string
+  removedEntryIds: string[]
+  preservedEntryCount: number
+}
+
 export interface RuntimeXPreviewSourceResult {
   descriptor: {
     accountId?: string

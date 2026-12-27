@@ -37,6 +37,8 @@ import type {
   RuntimeXPreviewSourceResult,
   RuntimeXReplyOrderBy,
   RuntimeXSaveSessionInput,
+  RuntimeXBlockResult,
+  RuntimeXBlockUserInput,
   RuntimeXUnfollowResult,
   RuntimeXUnfollowUserInput,
   VocabContextWithEntry,
@@ -141,6 +143,7 @@ export type XIpc = {
     entryId: string,
     options?: RuntimeXFetchEntryArticleOptions,
   ) => Promise<RuntimeXArticleHydrateResult>
+  blockUser: (input: RuntimeXBlockUserInput) => Promise<RuntimeXBlockResult>
   unfollowUser: (input: RuntimeXUnfollowUserInput) => Promise<RuntimeXUnfollowResult>
 }
 

@@ -242,6 +242,32 @@ describe("runtimeClient", () => {
     })
   })
 
+  it("returns per-account block cleanup results over both IPC and HTTP", async () => {
+    const input = { accountId: "222", screenName: "alice_dev" }
+    const result = {
+      ok: true,
+      userId: "999",
+      screenName: "alice_dev",
+      name: "Alice",
+      removedEntryIds: ["entry-1"],
+      preservedEntryCount: 2,
+    }
+    const invoke = vi.fn().mockResolvedValue(result)
+    setIpc(invoke)
+    expect(await runtimeClient.x.blockUser(input)).toEqual(result)
+    expect(invoke).toHaveBeenCalledWith("x.blockUser", input)
+
+    setRemoteRuntime(true)
+    const fetchMock = vi.fn(async () => jsonResponse({ data: result }))
+    vi.stubGlobal("fetch", fetchMock)
+    expect(await runtimeClient.x.blockUser(input)).toEqual(result)
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/x/block",
+      expect.objectContaining({ method: "POST", body: JSON.stringify(input) }),
+    )
+    expect(invoke).toHaveBeenCalledTimes(1)
+  })
+
   it("passes X account options through IPC and preserves zero-argument calls", async () => {
     const invoke = vi.fn()
     setIpc(invoke)

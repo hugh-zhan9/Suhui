@@ -700,6 +700,33 @@ final class SQLiteStoreTests: XCTestCase {
         XCTAssertEqual(count, 1)
         XCTAssertEqual(entries.map(\.id), ["visible"])
     }
+
+    func testDeleteEntriesRemovesEntriesAndQueueAndRecalculatesUnread() async throws {
+        let temp = try TempDirectory()
+        let store = try SQLiteStore(url: temp.url.appending(path: "delete-entries.sqlite"))
+        try await store.applySyncDelta(makeDelta(
+            entries: [
+                summary("drop-unread", published: 30, read: false),
+                summary("drop-read", published: 20, read: true),
+                summary("keep-starred", published: 10, read: false),
+            ],
+            collections: [.init(entryId: "keep-starred", feedId: "f", view: 0)],
+            queue: [
+                .init(entryId: "drop-unread", status: .pending, addedAt: 5, updatedAt: 5),
+                .init(entryId: "keep-starred", status: .pending, addedAt: 6, updatedAt: 6),
+            ],
+            unreadCount: 2
+        ))
+
+        try await store.deleteEntries(ids: ["drop-unread", "drop-read"])
+
+        let remaining = try await store.loadEntries()
+        XCTAssertEqual(remaining.map(\.id), ["keep-starred"])
+        let queue = try await store.loadReadingQueue()
+        XCTAssertEqual(queue.map(\.entryId), ["keep-starred"])
+        let snapshot = try await store.loadSnapshot()
+        XCTAssertEqual(snapshot.unread, [.init(id: "f", count: 1)])
+    }
 }
 
 final class TempDirectory {

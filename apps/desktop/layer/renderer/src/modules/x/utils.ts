@@ -197,9 +197,6 @@ export function extractXAuthorHandle(input: {
   return null
 }
 
-const unfollowedXHandles = new Set<string>()
-const unfollowedXHandleListeners = new Set<() => void>()
-
 export function normalizeXHandleKey(handle: string): string {
   return handle.trim().replace(/^@+/, "").toLowerCase()
 }
@@ -208,41 +205,52 @@ export function extractXFeedAccountId(feedUrl?: string | null): string | undefin
   return parseXSourceUrl(feedUrl)?.accountId
 }
 
-function buildUnfollowedHandleKey(handle: string, accountId?: string | null): string {
+function buildAccountHandleKey(handle: string, accountId?: string | null): string {
   const handleKey = normalizeXHandleKey(handle)
   if (!handleKey) return ""
   const accountKey = accountId?.trim().toLowerCase() || "*"
   return `${accountKey}:${handleKey}`
 }
 
-export function isXHandleUnfollowed(handle: string, accountId?: string | null): boolean {
-  const key = buildUnfollowedHandleKey(handle, accountId)
-  return key ? unfollowedXHandles.has(key) : false
-}
-
-export function markXHandleUnfollowed(handle: string, accountId?: string | null): void {
-  const key = buildUnfollowedHandleKey(handle, accountId)
-  if (!key || unfollowedXHandles.has(key)) return
-  unfollowedXHandles.add(key)
-  for (const listener of unfollowedXHandleListeners) {
-    listener()
+function createHandleStore() {
+  const handles = new Set<string>()
+  const listeners = new Set<() => void>()
+  return {
+    has(handle: string, accountId?: string | null) {
+      return handles.has(buildAccountHandleKey(handle, accountId))
+    },
+    mark(handle: string, accountId?: string | null) {
+      const key = buildAccountHandleKey(handle, accountId)
+      if (!key || handles.has(key)) return
+      handles.add(key)
+      for (const listener of listeners) listener()
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+    reset() {
+      handles.clear()
+      for (const listener of listeners) listener()
+    },
   }
 }
 
-export function subscribeUnfollowedXHandles(listener: () => void): () => void {
-  unfollowedXHandleListeners.add(listener)
-  return () => {
-    unfollowedXHandleListeners.delete(listener)
-  }
-}
+export const {
+  has: isXHandleUnfollowed,
+  mark: markXHandleUnfollowed,
+  subscribe: subscribeUnfollowedXHandles,
+  reset: __resetUnfollowedXHandlesForTest,
+} = createHandleStore()
 
-/** Test-only helper to clear session-scoped unfollowed handles between test cases. */
-export function __resetUnfollowedXHandlesForTest(): void {
-  unfollowedXHandles.clear()
-  for (const listener of unfollowedXHandleListeners) {
-    listener()
-  }
-}
+export const {
+  has: isXHandleBlocked,
+  mark: markXHandleBlocked,
+  subscribe: subscribeBlockedXHandles,
+  reset: __resetBlockedXHandlesForTest,
+} = createHandleStore()
 
 export function normalizeEpochMs(timestamp: number | null | undefined): number | null {
   if (typeof timestamp !== "number" || !Number.isFinite(timestamp) || timestamp <= 0) return null

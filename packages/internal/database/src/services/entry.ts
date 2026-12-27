@@ -142,6 +142,7 @@ class EntryServiceStatic implements Resetable {
     entries: EntrySchema[],
     options?: {
       preserveReadability?: boolean
+      preserveDeleted?: boolean
       preserveRead?: boolean
       preserveExtra?: boolean
       preserveCorrectedPublishedAt?: boolean
@@ -152,6 +153,7 @@ class EntryServiceStatic implements Resetable {
     // Preserve local updates made after the feed refresh started.
     const excluded: (keyof EntrySchema)[] = ["id"]
     if (options?.preserveReadability) excluded.push("readabilityContent", "readabilityUpdatedAt")
+    if (options?.preserveDeleted) excluded.push("deletedAt")
     if (options?.preserveRead) excluded.push("read", "readUpdatedAt", "localSyncedAt")
     if (options?.preserveExtra) excluded.push("extra")
     const conflictSet = conflictUpdateAllExcept(entriesTable, excluded) as Record<string, unknown>
