@@ -1,7 +1,7 @@
 # AI-CONTEXT.md
 
 > 单一事实源（Single Source of Truth）
-> 最后更新时间：2026-12-27（X 只读客户端多账号并存与按账号独立订阅 `?account=<accountId>`、双机 Hub/Replica 跨方言异步同步引擎、桌面「多设备同步」设置页、`.suhui-backup` 纳入 `x_entry_replies` 与基线元数据，以及 iOS 按物理节点游标与防旧副本回退的局域网无感切换；已移除旧版 Git 同步原型）
+> 最后更新时间：2026-12-27（X 只读客户端平权多账号与按账号独立订阅 `?account=<accountId>`、iOS 5 次连击开发者隐藏面板支持多内容类型与多 X 账号分别独立隐藏、双机 Hub/Replica 跨方言异步同步引擎、桌面「多设备同步」设置页、`.suhui-backup` 纳入 `x_entry_replies` 与基线元数据，以及 iOS 按物理节点游标与防旧副本回退的局域网无感切换；已移除旧版 Git 同步原型）
 
 ## 上下文委派策略
 
@@ -430,11 +430,12 @@
 - 输入防抖 200ms，过期请求不再发布结果，关闭窗口终止 worker 并释放索引。每类最多返回 100 个轻量结果（ID、标题、feedId），达到上限提示细化关键词。
 - 本轮代码尚未替换本机应用；没有数据库迁移或持久化搜索索引。
 
-### X（Twitter）多账号只读客户端（2026-12-27）
+### X（Twitter）平权多账号只读客户端与 iOS 隐藏模式（2026-12-27）
 
-- 加密会话存储由单槽位 `xSession` 扩展为 `xAccounts`（`version: 1`，每账号独立 `accountId`、加密 `auth_token` / `ct0`、限流与失效状态及临时 ID 升级别名 `aliases`），自动迁移旧 `xSession` 为默认主账号并将当前主账号回写镜像至 `xSession`。
-- 个人时间线与列表支持按账号绑定（`x://timeline/following?account=<accountId>`、`x://timeline/for-you?account=<accountId>`、`x://bookmarks?account=<accountId>`、`x://list/<listId>?account=<accountId>`），未带 `?account=` 的历史订阅继续走主账号；绑定账号的订阅严格使用对应账号抓取与取关，绝不静默降级到其他账号，异常 `?account=` 参数直接拒绝解析。
-- Remote HTTP 新增 `GET /api/x/accounts`、`POST /api/x/accounts/primary`、`DELETE /api/x/accounts/:accountId`，既有 `/api/x/status`、`/api/x/session`、`/api/x/lists`、`/api/x/unfollow` 支持可选 `accountId`；Desktop（`modules/x`）与 iOS（`SuhuiCore` + `SuhuiApp`）均支持多账号添加、按账号重登、主账号切换、移除及选号一键订阅。
+- 加密会话存储由单槽位 `xSession` 扩展为 `xAccounts`（`version: 1`，每账号独立 `accountId`、加密 `auth_token` / `ct0`、限流与失效状态及临时 ID 升级别名 `aliases`），自动迁移旧 `xSession` 并回写镜像兼容槽位；所有绑定账号在产品层完全平权（无主/副账号层级开关）。
+- 个人时间线与列表支持按账号绑定（`x://timeline/following?account=<accountId>`、`x://timeline/for-you?account=<accountId>`、`x://bookmarks?account=<accountId>`、`x://list/<listId>?account=<accountId>`），未带 `?account=` 的历史个人订阅兼容回退到默认首账号；公开 `@博主`（`x://user/<handle>`）以及未绑定账号的推文回复与长文读取，由所有可用 `connected` 账号按 Round-Robin 平权轮询分担并自动跳过限流/失效账号；绑定账号的订阅严格使用对应账号抓取与取关，绝不静默降级到其他账号；浏览公开源且存在多个已连接 X 账号时，桌面端取关确认弹窗支持选择执行取关的具体账号。
+- Remote HTTP 提供 `GET /api/x/accounts`、`DELETE /api/x/accounts/:accountId`（保留 `POST /api/x/accounts/primary` 与 `isPrimary` 协议字段向后兼容），既有 `/api/x/status`、`/api/x/session`、`/api/x/lists`、`/api/x/unfollow` 支持可选 `accountId`；Desktop（`modules/x`）与 iOS（`SuhuiCore` + `SuhuiApp`）均支持平权多账号添加、按账号重登、移除及选号一键订阅。
+- iOS「设置 → 关于」连击 5 次「溯洄版本」临时解锁隐藏控制面板（离开设置页或退后台自动重锁），支持分别独立勾选隐藏全部 6 种内容类型（`文章`、`社交`、`图片`、`视频`、`音频`、`通知`，平滑迁移旧 `reader.hideNotificationsView`）以及任意已绑定 X 账号；开启隐藏后在订阅列表、视图标签栏、概览计数、文章流、收藏、稍后读、在线/离线搜索、笔记高亮汇总以及 X 账号管理与告警入口全链路零泄漏过滤（`SQLiteStore` 支持 `excludedViews` + `excludedFeedIDs` 联合过滤）。
 
 ### 代码入口
 
