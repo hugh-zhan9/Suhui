@@ -29,6 +29,7 @@ import { extractSurroundingSentence } from "~/lib/vocab-echo"
 import { EntryVocabEchoLayer } from "~/modules/vocab/EntryVocabEchoLayer"
 import { VocabLookupPopover } from "~/modules/vocab/VocabLookupPopover"
 import {
+  extractXFeedAccountId,
   getQuotedXArticleState,
   getXArticleContentState,
   isXArticleContent,
@@ -194,6 +195,7 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
     guid: entry.guid,
     feedUrl: feed.url,
   })
+  const boundXAccountId = xEntry ? extractXFeedAccountId(feed.url) : undefined
   const xExternalUrl = xEntry ? resolveXExternalUrl(entry) : null
   const effectiveContent = resolvedContent ?? entry.content
   const isArticle = xEntry && isXArticleContent(effectiveContent)
@@ -210,7 +212,7 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
 
   return (
     <div className={cn(readableContentMaxWidthClassName, "mx-auto space-y-5 pb-20 pt-12")}>
-      {xEntry && <XAccountBanner />}
+      {xEntry && <XAccountBanner accountId={boundXAccountId} />}
 
       {/* Author header + actions (translation, and for X: manual confirmed unfollow & external X link) */}
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -233,6 +235,7 @@ export const SocialMediaLayout: React.FC<EntryLayoutProps> = ({
             {xEntry && (
               <>
                 <XUnfollowButton
+                  accountId={boundXAccountId}
                   entryUrl={entry.url}
                   author={entry.author}
                   authorUrl={entry.authorUrl}

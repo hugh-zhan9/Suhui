@@ -18,22 +18,31 @@ import {
   X_ACCOUNT_UPDATED_EVENT,
 } from "./utils"
 
-let cachedXAccountStatus: RuntimeXAccountStatus | null = null
-const xAccountStatusListeners = new Set<(status: RuntimeXAccountStatus | null) => void>()
+const PRIMARY_ACCOUNT_CACHE_KEY = "__primary__"
+const cachedXAccountStatusByKey = new Map<string, RuntimeXAccountStatus | null>()
+const xAccountStatusListeners = new Set<
+  (cacheKey: string, status: RuntimeXAccountStatus | null) => void
+>()
 
-function updateCachedXAccountStatus(next: RuntimeXAccountStatus | null): void {
-  cachedXAccountStatus = next
+function resolveAccountCacheKey(accountId?: string | null): string {
+  return accountId?.trim().toLowerCase() || PRIMARY_ACCOUNT_CACHE_KEY
+}
+
+function updateCachedXAccountStatus(cacheKey: string, next: RuntimeXAccountStatus | null): void {
+  cachedXAccountStatusByKey.set(cacheKey, next)
   for (const listener of xAccountStatusListeners) {
-    listener(next)
+    listener(cacheKey, next)
   }
 }
 
 /** Test-only helper to clear the module-level X account status cache between test cases. */
 export function __resetXAccountStatusCacheForTest(): void {
-  cachedXAccountStatus = null
+  cachedXAccountStatusByKey.clear()
 }
 
 export interface XUnfollowButtonProps {
+  /** Optional bound X accountId when viewing an entry from an account-scoped feed. */
+  accountId?: string | null
   entryUrl?: string | null
   author?: string | null
   authorUrl?: string | null
@@ -43,14 +52,17 @@ export interface XUnfollowButtonProps {
 }
 
 export const XUnfollowButton = ({
+  accountId,
   entryUrl,
   author,
   authorUrl,
   accountStatus: controlledStatus,
   className,
 }: XUnfollowButtonProps) => {
+  const cleanAccountId = accountId?.trim() || null
+  const cacheKey = resolveAccountCacheKey(cleanAccountId)
   const [fetchedStatus, setFetchedStatus] = useState<RuntimeXAccountStatus | null>(
-    () => cachedXAccountStatus,
+    () => cachedXAccountStatusByKey.get(cacheKey) ?? null,
   )
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [isSubmitting, setIsSubmitting] = useState(false)
@@ -66,10 +78,11 @@ export const XUnfollowButton = ({
     author,
   })
   const handleKey = handle ? normalizeXHandleKey(handle) : ""
+  const unfollowScopeId = cleanAccountId ?? status?.accountId ?? null
 
   const isUnfollowed = useSyncExternalStore(
     subscribeUnfollowedXHandles,
-    () => (handle ? isXHandleUnfollowed(handle) : false),
+    () => (handle ? isXHandleUnfollowed(handle, unfollowScopeId) : false),
     () => false,
   )
 
@@ -80,41 +93,58 @@ export const XUnfollowButton = ({
     }
   }, [])
 
+  const fetchTargetAccountStatus = useCallback(
+    () =>
+      cleanAccountId
+        ? runtimeClient.x.getAccountStatus({ accountId: cleanAccountId })
+        : runtimeClient.x.getAccountStatus(),
+    [cleanAccountId],
+  )
+
   const loadStatus = useCallback(async () => {
     try {
-      const next = await runtimeClient.x.getAccountStatus()
-      updateCachedXAccountStatus(next)
+      const next = await fetchTargetAccountStatus()
+      updateCachedXAccountStatus(cacheKey, next)
       if (mountedRef.current) setFetchedStatus(next)
     } catch {
       // Non-blocking: hide button gracefully if status check fails transiently.
     }
-  }, [])
+  }, [cacheKey, fetchTargetAccountStatus])
 
   useEffect(() => {
     if (isControlled || !handle) return
 
     let active = true
-    const handleCacheUpdate = (next: RuntimeXAccountStatus | null) => {
-      if (active) setFetchedStatus(next)
+    const handleCacheUpdate = (updatedKey: string, next: RuntimeXAccountStatus | null) => {
+      if (active && updatedKey === cacheKey) setFetchedStatus(next)
     }
     xAccountStatusListeners.add(handleCacheUpdate)
 
-    if (cachedXAccountStatus !== null) {
-      setFetchedStatus(cachedXAccountStatus)
+    const existingCached = cachedXAccountStatusByKey.get(cacheKey)
+    if (existingCached !== undefined) {
+      setFetchedStatus(existingCached)
+    } else {
+      setFetchedStatus(null)
     }
 
-    void runtimeClient.x
-      .getAccountStatus()
+    void fetchTargetAccountStatus()
       .then((next) => {
-        updateCachedXAccountStatus(next)
+        updateCachedXAccountStatus(cacheKey, next)
         if (active) setFetchedStatus(next)
       })
       .catch(() => {})
 
     const handleUpdated = (event: Event) => {
       const { detail } = event as CustomEvent<RuntimeXAccountStatus | null>
-      if (detail) {
-        updateCachedXAccountStatus(detail)
+      if (
+        detail &&
+        (!cleanAccountId || detail.accountId?.toLowerCase() === cleanAccountId.toLowerCase())
+      ) {
+        if (!cleanAccountId && detail.isPrimary === false) {
+          void loadStatus()
+        } else {
+          updateCachedXAccountStatus(cacheKey, detail)
+        }
       } else {
         void loadStatus()
       }
@@ -134,35 +164,37 @@ export const XUnfollowButton = ({
         window.removeEventListener(X_ACCOUNT_UPDATED_EVENT, handleUpdated)
       }
     }
-  }, [handle, isControlled, loadStatus])
+  }, [cacheKey, cleanAccountId, fetchTargetAccountStatus, handle, isControlled, loadStatus])
 
   const handleConfirmUnfollow = useCallback(async () => {
     if (!handle || submittingRef.current) return
     submittingRef.current = true
     setIsSubmitting(true)
     try {
-      const result = await runtimeClient.x.unfollowUser({ screenName: handle })
+      const result = cleanAccountId
+        ? await runtimeClient.x.unfollowUser({ screenName: handle, accountId: cleanAccountId })
+        : await runtimeClient.x.unfollowUser({ screenName: handle })
       const resolvedHandle = result.screenName || handle
-      markXHandleUnfollowed(handle)
+      markXHandleUnfollowed(handle, unfollowScopeId)
       if (result.screenName) {
-        markXHandleUnfollowed(result.screenName)
+        markXHandleUnfollowed(result.screenName, unfollowScopeId)
       }
       if (mountedRef.current) {
         setConfirmOpen(false)
       }
+      const acctTag = cleanAccountId && status?.userHandle ? ` @${status.userHandle}` : ""
       if (result.alreadyUnfollowed) {
-        toast.info(`你当前并未关注 @${resolvedHandle}`)
+        toast.info(`你当前并未${acctTag ? `在${acctTag}中` : ""}关注 @${resolvedHandle}`)
       } else {
-        toast.success(`已在 X 账号中取消关注 @${resolvedHandle}`)
+        toast.success(`已在 X 账号${acctTag}中取消关注 @${resolvedHandle}`)
       }
     } catch (error) {
       toast.error("取消关注失败", {
         description: getErrorMessage(error),
       })
-      void runtimeClient.x
-        .getAccountStatus()
+      void fetchTargetAccountStatus()
         .then((fresh) => {
-          updateCachedXAccountStatus(fresh)
+          updateCachedXAccountStatus(cacheKey, fresh)
           if (mountedRef.current && !isControlled) setFetchedStatus(fresh)
           dispatchXAccountUpdated(fresh)
         })
@@ -173,11 +205,21 @@ export const XUnfollowButton = ({
         setIsSubmitting(false)
       }
     }
-  }, [handle, isControlled])
+  }, [
+    cacheKey,
+    cleanAccountId,
+    fetchTargetAccountStatus,
+    handle,
+    isControlled,
+    status?.userHandle,
+    unfollowScopeId,
+  ])
 
   if (!handle) return null
   if (!status?.connected) return null
   if (status.userHandle && normalizeXHandleKey(status.userHandle) === handleKey) return null
+
+  const boundHandleLabel = cleanAccountId && status.userHandle ? ` @${status.userHandle}` : ""
 
   if (isUnfollowed) {
     return (
@@ -244,7 +286,7 @@ export const XUnfollowButton = ({
             </div>
 
             <Dialog.Description className="mt-3 text-sm leading-relaxed text-text-secondary">
-              {`这会直接在你的 X 账号中取消关注 @${handle}（属于账号写操作）。后续「X · Following」同步将不再拉取 TA 的新推文，本地已保存的文章与笔记不会被删除。`}
+              {`这会直接在你的 X 账号${boundHandleLabel}中取消关注 @${handle}（属于账号写操作）。后续「X · Following」同步将不再拉取 TA 的新推文，本地已保存的文章与笔记不会被删除。`}
             </Dialog.Description>
 
             <div className="mt-5 flex items-center justify-end gap-2.5">

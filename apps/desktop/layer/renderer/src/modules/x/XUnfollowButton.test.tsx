@@ -334,4 +334,82 @@ describe("XUnfollowButton", () => {
     )
     expect(container.querySelector('[data-testid="x-unfollow-button"]')).not.toBeNull()
   })
+
+  it("isolates unfollow calls and unfollowed state per bound accountId", async () => {
+    const aliceStatus: RuntimeXAccountStatus = {
+      ...connectedStatus,
+      accountId: "111",
+      isPrimary: true,
+      userId: "111",
+      userHandle: "alice",
+    }
+    const bobStatus: RuntimeXAccountStatus = {
+      ...connectedStatus,
+      accountId: "222",
+      isPrimary: false,
+      userId: "222",
+      userHandle: "bob",
+    }
+
+    unfollowUserSpy.mockResolvedValueOnce({
+      ok: true,
+      userId: "44196397",
+      screenName: "karpathy",
+      name: "Andrej Karpathy",
+      alreadyUnfollowed: false,
+    })
+
+    await act(async () =>
+      root.render(
+        <div>
+          <div data-testid="alice-tweet">
+            <XUnfollowButton
+              accountId="111"
+              entryUrl="https://x.com/karpathy/status/1800000001"
+              accountStatus={aliceStatus}
+            />
+          </div>
+          <div data-testid="bob-tweet">
+            <XUnfollowButton
+              accountId="222"
+              entryUrl="https://x.com/karpathy/status/1800000001"
+              accountStatus={bobStatus}
+            />
+          </div>
+        </div>,
+      ),
+    )
+
+    const bobBtn = container.querySelector(
+      '[data-testid="bob-tweet"] [data-testid="x-unfollow-button"]',
+    ) as HTMLButtonElement
+    await act(async () => {
+      bobBtn.click()
+    })
+
+    const dialog = document.body.querySelector('[data-testid="x-unfollow-confirm-dialog"]')
+    expect(dialog?.textContent).toContain("@bob")
+
+    await act(async () => {
+      ;(
+        document.body.querySelector('[data-testid="x-unfollow-confirm"]') as HTMLButtonElement
+      ).click()
+    })
+
+    expect(unfollowUserSpy).toHaveBeenCalledWith({ screenName: "karpathy", accountId: "222" })
+    expect(
+      (
+        container.querySelector(
+          '[data-testid="bob-tweet"] [data-testid="x-unfollow-button"]',
+        ) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true)
+    expect(
+      (
+        container.querySelector(
+          '[data-testid="alice-tweet"] [data-testid="x-unfollow-button"]',
+        ) as HTMLButtonElement
+      ).disabled,
+    ).toBe(false)
+  })
 })

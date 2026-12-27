@@ -5,6 +5,9 @@ import { FeedViewType } from "@suhui/constants"
 import { IN_ELECTRON } from "@suhui/shared/constants"
 import type { XAccountConnectionState } from "@suhui/shared/x"
 import {
+  buildXBookmarksUrl,
+  buildXListUrl,
+  buildXTimelineUrl,
   buildXUserUrl,
   normalizeXHandle,
   normalizeXSourceInput,
@@ -13,12 +16,16 @@ import {
   X_TIMELINE_FOR_YOU_URL,
 } from "@suhui/shared/x"
 import { useFeedStore } from "@suhui/store/feed/store"
-import type { RuntimeXAccountStatus, RuntimeXListSummary } from "@suhui/store/runtime"
+import type {
+  RuntimeXAccountItem,
+  RuntimeXAccountStatus,
+  RuntimeXListSummary,
+} from "@suhui/store/runtime"
 import { runtimeClient } from "@suhui/store/runtime"
 import { subscriptionSyncService, useSubscriptionStore } from "@suhui/store/subscription/store"
 import { cn } from "@suhui/utils/utils"
 import type { FormEvent } from "react"
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 
 import { toast } from "~/lib/toast"
 import { SettingSectionTitle } from "~/modules/settings/section"
@@ -28,30 +35,34 @@ import {
   formatXRateLimitReset,
   getErrorMessage,
   getXConnectionState,
+  isXAccountWarningState,
   X_ACCOUNT_UPDATED_EVENT,
 } from "./utils"
 import { XAccountBanner } from "./XAccountBanner"
 
 const QUICK_SOURCES = [
   {
-    url: X_TIMELINE_FOLLOWING_URL,
-    title: "X · Following",
+    kind: "following" as const,
+    unscopedUrl: X_TIMELINE_FOLLOWING_URL,
+    baseTitle: "X · Following",
     label: "Following（正在关注）",
     description: "按时间线拉取关注对象的最新推文与长推串",
     icon: "i-mgc-user-3-cute-re",
     badge: null as string | null,
   },
   {
-    url: X_TIMELINE_FOR_YOU_URL,
-    title: "X · For You",
+    kind: "for-you" as const,
+    unscopedUrl: X_TIMELINE_FOR_YOU_URL,
+    baseTitle: "X · For You",
     label: "For You（为你推荐）",
     description: "算法推荐流，仅在进入或手动刷新时拉取，按推文 ID 自动去重",
     icon: "i-mgc-fire-cute-re",
     badge: "手动刷新 / 按需拉取，避免后台空转",
   },
   {
-    url: X_BOOKMARKS_URL,
-    title: "X · Bookmarks",
+    kind: "bookmarks" as const,
+    unscopedUrl: X_BOOKMARKS_URL,
+    baseTitle: "X · Bookmarks",
     label: "Bookmarks（书签）",
     description: "将你在 X 收藏的书签推文归档到本地库，支持全文检索",
     icon: "i-mgc-bookmark-cute-re",
@@ -65,6 +76,7 @@ const SEARCH_KEYWORDS = [
   "推文",
   "推特",
   "书签",
+  "多账号",
   "following",
   "for you",
   "lists",
@@ -78,23 +90,59 @@ function matchesXSearch(searchQuery?: string): boolean {
   return SEARCH_KEYWORDS.some((kw) => kw.includes(q) || q.includes(kw))
 }
 
-function renderStatusBadge(state: XAccountConnectionState, status: RuntimeXAccountStatus | null) {
+function formatAccountDisplayLabel(account: RuntimeXAccountStatus | null | undefined): string {
+  if (!account) return "X 账号"
+  if (account.userHandle) return `@${account.userHandle}`
+  if (account.userName) return account.userName
+  if (account.accountId) return account.accountId
+  return "X 账号"
+}
+
+function buildQuickSourceUrl(
+  kind: "following" | "for-you" | "bookmarks",
+  accountId: string | null,
+): string {
+  if (!accountId) {
+    if (kind === "following") return X_TIMELINE_FOLLOWING_URL
+    if (kind === "for-you") return X_TIMELINE_FOR_YOU_URL
+    return X_BOOKMARKS_URL
+  }
+  if (kind === "bookmarks") return buildXBookmarksUrl(accountId)
+  return buildXTimelineUrl(kind, accountId)
+}
+
+function buildAccountScopedTitle(baseTitle: string, account: RuntimeXAccountItem | null): string {
+  if (!account?.accountId) return baseTitle
+  const suffix = account.userHandle ? `@${account.userHandle}` : account.accountId
+  return `${baseTitle} (${suffix})`
+}
+
+function renderStatusBadge(
+  state: XAccountConnectionState,
+  status: RuntimeXAccountStatus | null,
+  options?: { testId?: string; includeHandle?: boolean },
+) {
+  const testId = options?.testId
+  const includeHandle = options?.includeHandle ?? true
+
   switch (state) {
     case "connected": {
       return (
         <span
-          data-testid="x-status-badge"
+          data-testid={testId}
           className="inline-flex items-center gap-1.5 rounded-full bg-green/10 px-2.5 py-0.5 text-xs font-medium text-green"
         >
           <i className="i-mgc-check-circle-cute-re size-3.5" />
-          <span>{status?.userHandle ? `已连接 @${status.userHandle}` : "已连接"}</span>
+          <span>
+            {includeHandle && status?.userHandle ? `已连接 @${status.userHandle}` : "已连接"}
+          </span>
         </span>
       )
     }
     case "expired": {
       return (
         <span
-          data-testid="x-status-badge"
+          data-testid={testId}
           className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 px-2.5 py-0.5 text-xs font-medium text-amber-600 dark:text-amber-400"
         >
           <i className="i-mgc-warning-cute-re size-3.5" />
@@ -105,7 +153,7 @@ function renderStatusBadge(state: XAccountConnectionState, status: RuntimeXAccou
     case "verification_required": {
       return (
         <span
-          data-testid="x-status-badge"
+          data-testid={testId}
           className="inline-flex items-center gap-1.5 rounded-full bg-red/10 px-2.5 py-0.5 text-xs font-medium text-red"
         >
           <i className="i-mgc-safe-alert-cute-re size-3.5" />
@@ -117,7 +165,7 @@ function renderStatusBadge(state: XAccountConnectionState, status: RuntimeXAccou
       const resetText = formatXRateLimitReset(status?.rateLimitResetAt ?? status?.retryAfter)
       return (
         <span
-          data-testid="x-status-badge"
+          data-testid={testId}
           className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 px-2.5 py-0.5 text-xs font-medium text-amber-600 dark:text-amber-400"
         >
           <i className="i-mgc-time-cute-re size-3.5" />
@@ -128,7 +176,7 @@ function renderStatusBadge(state: XAccountConnectionState, status: RuntimeXAccou
     default: {
       return (
         <span
-          data-testid="x-status-badge"
+          data-testid={testId}
           className="inline-flex items-center gap-1.5 rounded-full bg-fill-secondary px-2.5 py-0.5 text-xs font-medium text-text-secondary"
         >
           <span className="size-1.5 rounded-full bg-text-quaternary" />
@@ -139,30 +187,97 @@ function renderStatusBadge(state: XAccountConnectionState, status: RuntimeXAccou
   }
 }
 
+function renderTopHeaderBadge(
+  accounts: RuntimeXAccountItem[],
+  fallbackStatus: RuntimeXAccountStatus | null,
+) {
+  if (accounts.length <= 1) {
+    const single = accounts[0] ?? fallbackStatus
+    return renderStatusBadge(getXConnectionState(single), single, {
+      testId: "x-status-badge",
+      includeHandle: true,
+    })
+  }
+
+  const warningCount = accounts.filter((acct) => isXAccountWarningState(acct)).length
+  if (warningCount > 0) {
+    return (
+      <span
+        data-testid="x-status-badge"
+        className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 px-2.5 py-0.5 text-xs font-medium text-amber-600 dark:text-amber-400"
+      >
+        <i className="i-mgc-warning-cute-re size-3.5" />
+        <span>{`已绑定 ${accounts.length} 个账号 · ${warningCount} 个需重新登录`}</span>
+      </span>
+    )
+  }
+
+  const connectedCount = accounts.filter((acct) => acct.connected).length
+  return (
+    <span
+      data-testid="x-status-badge"
+      className="inline-flex items-center gap-1.5 rounded-full bg-green/10 px-2.5 py-0.5 text-xs font-medium text-green"
+    >
+      <i className="i-mgc-check-circle-cute-re size-3.5" />
+      <span>{`已连接 ${connectedCount}/${accounts.length} 个 X 账号`}</span>
+    </span>
+  )
+}
+
+function toAccountItem(
+  raw: RuntimeXAccountStatus,
+  fallbackId = "",
+  isPrimary = true,
+): RuntimeXAccountItem {
+  return {
+    ...raw,
+    accountId: raw.accountId ?? fallbackId,
+    isPrimary: raw.isPrimary ?? isPrimary,
+  }
+}
+
 export interface XSettingsSectionProps {
   searchQuery?: string
 }
 
 export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
   const [status, setStatus] = useState<RuntimeXAccountStatus | null>(null)
+  const [accounts, setAccounts] = useState<RuntimeXAccountItem[]>([])
+  const [primaryAccountId, setPrimaryAccountId] = useState<string | null>(null)
+  const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null)
   const [isLoadingStatus, setIsLoadingStatus] = useState(true)
-  const [isOpeningLogin, setIsOpeningLogin] = useState(false)
-  const [isClearingSession, setIsClearingSession] = useState(false)
+  const [loginBusyKey, setLoginBusyKey] = useState<string | null>(null)
+  const [accountActionBusyKey, setAccountActionBusyKey] = useState<string | null>(null)
 
   const [cookiePanelOpen, setCookiePanelOpen] = useState(false)
+  const [cookieTargetAccountId, setCookieTargetAccountId] = useState<string | null>(null)
   const [cookieHeader, setCookieHeader] = useState("")
   const [authToken, setAuthToken] = useState("")
   const [ct0, setCt0] = useState("")
   const [isSavingCookie, setIsSavingCookie] = useState(false)
 
-  const [userLists, setUserLists] = useState<RuntimeXListSummary[] | null>(null)
-  const [isLoadingLists, setIsLoadingLists] = useState(false)
+  const [userListsByAccount, setUserListsByAccount] = useState<
+    Record<string, RuntimeXListSummary[] | null>
+  >({})
+  const [loadingListsKey, setLoadingListsKey] = useState<string | null>(null)
   const [subscribingUrls, setSubscribingUrls] = useState<Record<string, boolean>>({})
   const [locallySubscribedUrls, setLocallySubscribedUrls] = useState<Set<string>>(() => new Set())
   const [handleInput, setHandleInput] = useState("")
+  const selfDispatchedUpdateRef = useRef(false)
+
+  const notifyExternalAccountListeners = useCallback((next?: RuntimeXAccountStatus) => {
+    selfDispatchedUpdateRef.current = true
+    try {
+      dispatchXAccountUpdated(next)
+    } finally {
+      selfDispatchedUpdateRef.current = false
+    }
+  }, [])
 
   const feeds = useFeedStore((state) => state.feeds)
   const subscriptions = useSubscriptionStore((state) => state.data)
+
+  const supportsMultiAccountApi = typeof runtimeClient.x.listAccounts === "function"
 
   const subscribedCanonicalUrls = useMemo(() => {
     const urls = new Set<string>(locallySubscribedUrls)
@@ -178,27 +293,84 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
     return urls
   }, [feeds, subscriptions, locallySubscribedUrls])
 
-  const loadAccountStatus = useCallback(async () => {
-    setIsLoadingStatus(true)
-    try {
-      const next = await runtimeClient.x.getAccountStatus()
-      setStatus(next)
-    } catch (error) {
-      toast.error("读取 X 账号状态失败", {
-        description: getErrorMessage(error),
+  const applyAccountsList = useCallback(
+    (
+      nextAccounts: RuntimeXAccountItem[],
+      nextPrimaryId: string | null,
+      preferSelectId?: string | null,
+    ) => {
+      setAccounts(nextAccounts)
+      const resolvedPrimary =
+        nextAccounts.find((acct) => acct.accountId === nextPrimaryId) ??
+        nextAccounts.find((acct) => acct.isPrimary) ??
+        nextAccounts[0] ??
+        null
+      const effectivePrimaryId = resolvedPrimary?.accountId || null
+      setPrimaryAccountId(effectivePrimaryId)
+      setStatus(resolvedPrimary)
+      setSelectedAccountId((prev) => {
+        if (preferSelectId && nextAccounts.some((acct) => acct.accountId === preferSelectId)) {
+          return preferSelectId
+        }
+        if (prev !== null && nextAccounts.some((acct) => acct.accountId === prev)) {
+          return prev
+        }
+        return resolvedPrimary?.accountId ?? nextAccounts[0]?.accountId ?? null
       })
-    } finally {
-      setIsLoadingStatus(false)
+    },
+    [],
+  )
+
+  const applySingleStatus = useCallback((next: RuntimeXAccountStatus | null) => {
+    setStatus(next)
+    if (!next || getXConnectionState(next) === "disconnected") {
+      setAccounts([])
+      setPrimaryAccountId(null)
+      setSelectedAccountId(null)
+      return
     }
+    const item = toAccountItem(next, next.accountId ?? "", true)
+    setAccounts([item])
+    setPrimaryAccountId(item.accountId || null)
+    setSelectedAccountId(item.accountId)
   }, [])
+
+  const loadAccountStatus = useCallback(
+    async (preferSelectId?: string | null) => {
+      setIsLoadingStatus(true)
+      try {
+        if (supportsMultiAccountApi) {
+          const snapshot = await runtimeClient.x.listAccounts()
+          applyAccountsList(
+            snapshot.accounts ?? [],
+            snapshot.primaryAccountId ?? null,
+            preferSelectId,
+          )
+        } else {
+          const next = await runtimeClient.x.getAccountStatus()
+          applySingleStatus(next)
+        }
+      } catch (error) {
+        toast.error("读取 X 账号状态失败", {
+          description: getErrorMessage(error),
+        })
+      } finally {
+        setIsLoadingStatus(false)
+      }
+    },
+    [applyAccountsList, applySingleStatus, supportsMultiAccountApi],
+  )
 
   useEffect(() => {
     void loadAccountStatus()
 
     const handleAccountUpdated = (event: Event) => {
+      if (selfDispatchedUpdateRef.current) return
       const { detail } = event as CustomEvent<RuntimeXAccountStatus | null>
-      if (detail) {
-        setStatus(detail)
+      if (supportsMultiAccountApi) {
+        void loadAccountStatus(detail?.accountId ?? undefined)
+      } else if (detail) {
+        applySingleStatus(detail)
       } else {
         void loadAccountStatus()
       }
@@ -215,36 +387,83 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
         window.removeEventListener(X_ACCOUNT_UPDATED_EVENT, handleAccountUpdated)
       }
     }
-  }, [loadAccountStatus])
+  }, [applySingleStatus, loadAccountStatus, supportsMultiAccountApi])
 
-  const state = getXConnectionState(status)
-  const isConnected = Boolean(status?.connected) && state === "connected"
-  const hasSession = state !== "disconnected"
-  const rateLimitResetText = formatXRateLimitReset(status?.rateLimitResetAt ?? status?.retryAfter)
+  const selectedAccount = useMemo(
+    () =>
+      accounts.find((acct) => acct.accountId === selectedAccountId) ??
+      accounts.find((acct) => acct.accountId === primaryAccountId) ??
+      accounts[0] ??
+      null,
+    [accounts, primaryAccountId, selectedAccountId],
+  )
 
-  const handleOpenLoginWindow = useCallback(async () => {
-    if (!IN_ELECTRON) {
-      toast.info("独立登录窗口仅支持桌面端，请展开下方「手动粘贴 Cookie」进行绑定")
-      setCookiePanelOpen(true)
-      return
-    }
-    setIsOpeningLogin(true)
-    try {
-      const result = await runtimeClient.x.openLoginWindow()
-      if (result.status === "authenticated") {
-        setStatus(result.account)
-        dispatchXAccountUpdated(result.account)
-        const handleLabel = result.account.userHandle ? ` @${result.account.userHandle}` : ""
-        toast.success(`已连接 X 账号${handleLabel}`)
+  const primaryAccount = useMemo(
+    () => accounts.find((acct) => acct.isPrimary) ?? accounts[0] ?? null,
+    [accounts],
+  )
+
+  const effectivePrimaryStatus = primaryAccount ?? status
+  const primaryState = getXConnectionState(effectivePrimaryStatus)
+  const hasAnySession = accounts.length > 0 || primaryState !== "disconnected"
+  const hasAnyConnectedAccount = accounts.some(
+    (acct) => Boolean(acct.connected) && getXConnectionState(acct) === "connected",
+  )
+
+  const selectedAccountKey = selectedAccount?.accountId || "__primary__"
+  const currentUserLists = userListsByAccount[selectedAccountKey] ?? null
+  const isLoadingLists = loadingListsKey === selectedAccountKey
+
+  const refreshAfterMutation = useCallback(
+    async (updatedAccount: RuntimeXAccountStatus) => {
+      if (supportsMultiAccountApi) {
+        const snapshot = await runtimeClient.x.listAccounts()
+        applyAccountsList(
+          snapshot.accounts ?? [],
+          snapshot.primaryAccountId ?? null,
+          updatedAccount.accountId ?? null,
+        )
+      } else {
+        applySingleStatus(updatedAccount)
       }
-    } catch (error) {
-      toast.error("打开 X 登录窗口失败", {
-        description: getErrorMessage(error),
-      })
-    } finally {
-      setIsOpeningLogin(false)
-    }
-  }, [])
+      notifyExternalAccountListeners(updatedAccount)
+    },
+    [applyAccountsList, applySingleStatus, notifyExternalAccountListeners, supportsMultiAccountApi],
+  )
+
+  const handleOpenLoginWindow = useCallback(
+    async (targetAccountId?: string | null) => {
+      const cleanTargetId = targetAccountId?.trim() || null
+      if (!IN_ELECTRON) {
+        toast.info("独立登录窗口仅支持桌面端，请展开下方「手动粘贴 Cookie」进行绑定")
+        setCookieTargetAccountId(cleanTargetId)
+        setCookiePanelOpen(true)
+        return
+      }
+      const busyKey = cleanTargetId ?? "__new__"
+      setLoginBusyKey(busyKey)
+      try {
+        const result = cleanTargetId
+          ? await runtimeClient.x.openLoginWindow({ accountId: cleanTargetId })
+          : await runtimeClient.x.openLoginWindow()
+        if (result.status === "authenticated") {
+          if (result.account.accountId) {
+            setUserListsByAccount((prev) => ({ ...prev, [result.account.accountId!]: null }))
+          }
+          await refreshAfterMutation(result.account)
+          const handleLabel = result.account.userHandle ? ` @${result.account.userHandle}` : ""
+          toast.success(`已连接 X 账号${handleLabel}`)
+        }
+      } catch (error) {
+        toast.error("打开 X 登录窗口失败", {
+          description: getErrorMessage(error),
+        })
+      } finally {
+        setLoginBusyKey(null)
+      }
+    },
+    [refreshAfterMutation],
+  )
 
   const handleSaveManualCookie = useCallback(
     async (event: FormEvent) => {
@@ -260,16 +479,22 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
 
       setIsSavingCookie(true)
       try {
-        const payload =
+        const basePayload =
           trimmedAuthToken && trimmedCt0
             ? { authToken: trimmedAuthToken, ct0: trimmedCt0 }
             : { cookieHeader: trimmedHeader }
+        const payload = cookieTargetAccountId
+          ? { ...basePayload, accountId: cookieTargetAccountId }
+          : basePayload
         const next = await runtimeClient.x.saveSession(payload)
-        setStatus(next)
-        dispatchXAccountUpdated(next)
+        if (next.accountId) {
+          setUserListsByAccount((prev) => ({ ...prev, [next.accountId!]: null }))
+        }
+        await refreshAfterMutation(next)
         setCookieHeader("")
         setAuthToken("")
         setCt0("")
+        setCookieTargetAccountId(null)
         setCookiePanelOpen(false)
         const nextState = getXConnectionState(next)
         if (nextState === "connected") {
@@ -287,25 +512,70 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
         setIsSavingCookie(false)
       }
     },
-    [authToken, cookieHeader, ct0],
+    [authToken, cookieHeader, cookieTargetAccountId, ct0, refreshAfterMutation],
   )
 
-  const handleClearSession = useCallback(async () => {
-    setIsClearingSession(true)
-    try {
-      const next = await runtimeClient.x.clearSession()
-      setStatus(next)
-      setUserLists(null)
-      dispatchXAccountUpdated(next)
-      toast.success("已断开 X 账号连接")
-    } catch (error) {
-      toast.error("断开 X 账号失败", {
-        description: getErrorMessage(error),
-      })
-    } finally {
-      setIsClearingSession(false)
-    }
-  }, [])
+  const handleSetPrimaryAccount = useCallback(
+    async (account: RuntimeXAccountItem) => {
+      if (!account.accountId || typeof runtimeClient.x.setPrimaryAccount !== "function") return
+      setAccountActionBusyKey(`primary:${account.accountId}`)
+      try {
+        const snapshot = await runtimeClient.x.setPrimaryAccount(account.accountId)
+        applyAccountsList(
+          snapshot.accounts ?? [],
+          snapshot.primaryAccountId ?? null,
+          account.accountId,
+        )
+        const nextPrimary =
+          snapshot.accounts.find((item) => item.accountId === snapshot.primaryAccountId) ?? account
+        notifyExternalAccountListeners(nextPrimary)
+        toast.success(`已将 ${formatAccountDisplayLabel(account)} 设为主账号`)
+      } catch (error) {
+        toast.error("切换主账号失败", {
+          description: getErrorMessage(error),
+        })
+      } finally {
+        setAccountActionBusyKey(null)
+      }
+    },
+    [applyAccountsList, notifyExternalAccountListeners],
+  )
+
+  const handleRemoveOrClearAccount = useCallback(
+    async (account?: RuntimeXAccountItem | null) => {
+      const targetId = account?.accountId || null
+      const busyKey = `remove:${targetId ?? "__all__"}`
+      setAccountActionBusyKey(busyKey)
+      try {
+        if (targetId && typeof runtimeClient.x.removeAccount === "function") {
+          const snapshot = await runtimeClient.x.removeAccount(targetId)
+          setUserListsByAccount((prev) => {
+            const next = { ...prev }
+            delete next[targetId]
+            return next
+          })
+          applyAccountsList(snapshot.accounts ?? [], snapshot.primaryAccountId ?? null)
+          const nextPrimary =
+            snapshot.accounts.find((item) => item.accountId === snapshot.primaryAccountId) ?? null
+          notifyExternalAccountListeners(nextPrimary ?? undefined)
+          toast.success(`已断开 ${formatAccountDisplayLabel(account)} 连接`)
+        } else {
+          const next = await runtimeClient.x.clearSession()
+          setUserListsByAccount({})
+          applySingleStatus(next)
+          notifyExternalAccountListeners(next)
+          toast.success("已断开 X 账号连接")
+        }
+      } catch (error) {
+        toast.error("断开 X 账号失败", {
+          description: getErrorMessage(error),
+        })
+      } finally {
+        setAccountActionBusyKey(null)
+      }
+    },
+    [applyAccountsList, applySingleStatus, notifyExternalAccountListeners],
+  )
 
   const subscribeToXSource = useCallback(
     async (url: string, title?: string | null): Promise<boolean> => {
@@ -346,18 +616,22 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
   )
 
   const handleLoadUserLists = useCallback(async () => {
-    setIsLoadingLists(true)
+    const targetId = selectedAccount?.accountId || null
+    const cacheKey = targetId || "__primary__"
+    setLoadingListsKey(cacheKey)
     try {
-      const lists = await runtimeClient.x.listUserLists()
-      setUserLists(lists)
+      const lists = targetId
+        ? await runtimeClient.x.listUserLists({ accountId: targetId })
+        : await runtimeClient.x.listUserLists()
+      setUserListsByAccount((prev) => ({ ...prev, [cacheKey]: lists }))
     } catch (error) {
       toast.error("加载 X Lists 失败", {
         description: getErrorMessage(error),
       })
     } finally {
-      setIsLoadingLists(false)
+      setLoadingListsKey(null)
     }
-  }, [])
+  }, [selectedAccount?.accountId])
 
   const handleSubscribeHandle = useCallback(
     async (event: FormEvent) => {
@@ -398,7 +672,31 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
     [handleInput, subscribeToXSource],
   )
 
+  const isSourceAlreadySubscribed = useCallback(
+    (scopedUrl: string, unscopedUrl: string, isPrimarySelected: boolean) => {
+      if (subscribedCanonicalUrls.has(scopedUrl.toLowerCase())) return true
+      if (isPrimarySelected && subscribedCanonicalUrls.has(unscopedUrl.toLowerCase())) return true
+      return false
+    },
+    [subscribedCanonicalUrls],
+  )
+
   if (!matchesXSearch(searchQuery)) return null
+
+  const singleAccount = accounts.length === 1 ? accounts[0]! : null
+  const singleRateLimitResetText = singleAccount
+    ? formatXRateLimitReset(singleAccount.rateLimitResetAt ?? singleAccount.retryAfter)
+    : formatXRateLimitReset(
+        effectivePrimaryStatus?.rateLimitResetAt ?? effectivePrimaryStatus?.retryAfter,
+      )
+
+  const selectedScopedAccountId = selectedAccount?.accountId || null
+  const isSelectedPrimary = Boolean(selectedAccount?.isPrimary ?? accounts.length <= 1)
+  const isSelectedAccountConnected = Boolean(
+    selectedAccount &&
+    selectedAccount.connected &&
+    getXConnectionState(selectedAccount) === "connected",
+  )
 
   return (
     <section className="space-y-4" data-testid="x-settings-section">
@@ -410,7 +708,7 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
             <span>检查状态中…</span>
           </span>
         ) : (
-          renderStatusBadge(state, status)
+          renderTopHeaderBadge(accounts, effectivePrimaryStatus)
         )}
       </div>
 
@@ -418,10 +716,14 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
         {/* Account header */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex min-w-0 items-center gap-3">
-            {status?.userAvatar ? (
+            {accounts.length <= 1 && effectivePrimaryStatus?.userAvatar ? (
               <img
-                src={status.userAvatar}
-                alt={status.userHandle ? `@${status.userHandle}` : "X avatar"}
+                src={effectivePrimaryStatus.userAvatar}
+                alt={
+                  effectivePrimaryStatus.userHandle
+                    ? `@${effectivePrimaryStatus.userHandle}`
+                    : "X avatar"
+                }
                 className="size-10 shrink-0 rounded-full border border-border object-cover"
               />
             ) : (
@@ -431,48 +733,97 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
             )}
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-1.5 text-sm font-semibold text-text">
-                <span>
-                  {status?.userName ||
-                    (status?.userHandle ? `@${status.userHandle}` : "X（Twitter）")}
-                </span>
-                {status?.userHandle && status?.userName && (
-                  <span className="font-normal text-text-secondary">@{status.userHandle}</span>
+                {accounts.length > 1 ? (
+                  <span>{`X 多账号管理（已绑定 ${accounts.length} 个账号）`}</span>
+                ) : (
+                  <>
+                    <span>
+                      {effectivePrimaryStatus?.userName ||
+                        (effectivePrimaryStatus?.userHandle
+                          ? `@${effectivePrimaryStatus.userHandle}`
+                          : "X（Twitter）")}
+                    </span>
+                    {effectivePrimaryStatus?.userHandle && effectivePrimaryStatus?.userName && (
+                      <span className="font-normal text-text-secondary">
+                        @{effectivePrimaryStatus.userHandle}
+                      </span>
+                    )}
+                    {singleAccount?.accountId && (
+                      <span className="rounded-full bg-accent/10 px-2 py-0.5 text-[11px] font-medium text-accent">
+                        主账号
+                      </span>
+                    )}
+                  </>
                 )}
               </div>
               <p className="text-xs text-text-secondary">
-                将 Following、For You、书签、X Lists 与指定博主归入本地 SocialMedia 视图阅读与归档。
+                支持绑定多个 X 账号，同时独立订阅各账号的 Following、For You、书签与私密/公开
+                Lists。
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <Button
-              size="sm"
-              variant="primary"
-              isLoading={isOpeningLogin}
-              onClick={() => void handleOpenLoginWindow()}
-            >
-              <i className="i-mgc-social-x-cute-re mr-1.5 size-3.5" />
-              <span>{hasSession ? "重新登录 X 账号" : "登录 X 账号"}</span>
-            </Button>
+            {!hasAnySession ? (
+              <Button
+                size="sm"
+                variant="primary"
+                isLoading={loginBusyKey === "__new__"}
+                onClick={() => void handleOpenLoginWindow()}
+              >
+                <i className="i-mgc-social-x-cute-re mr-1.5 size-3.5" />
+                <span>登录 X 账号</span>
+              </Button>
+            ) : (
+              <>
+                {accounts.length <= 1 && (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    isLoading={loginBusyKey === (singleAccount?.accountId || "__new__")}
+                    onClick={() => void handleOpenLoginWindow(singleAccount?.accountId)}
+                  >
+                    <i className="i-mgc-social-x-cute-re mr-1.5 size-3.5" />
+                    <span>重新登录 X 账号</span>
+                  </Button>
+                )}
+
+                {supportsMultiAccountApi && (
+                  <Button
+                    size="sm"
+                    variant={accounts.length > 1 ? "primary" : "outline"}
+                    type="button"
+                    data-testid="x-add-account-btn"
+                    isLoading={loginBusyKey === "__new__" && accounts.length > 0}
+                    onClick={() => void handleOpenLoginWindow(null)}
+                  >
+                    <i className="i-mgc-add-cute-re mr-1 size-3.5" />
+                    <span>添加 X 账号</span>
+                  </Button>
+                )}
+              </>
+            )}
 
             <Button
               size="sm"
               variant="outline"
               type="button"
-              onClick={() => setCookiePanelOpen((open) => !open)}
+              onClick={() => {
+                setCookieTargetAccountId(null)
+                setCookiePanelOpen((open) => !open)
+              }}
               aria-expanded={cookiePanelOpen}
             >
               <i className="i-mgc-key-2-cute-re mr-1.5 size-3.5" />
               手动粘贴 Cookie
             </Button>
 
-            {hasSession && (
+            {hasAnySession && accounts.length <= 1 && (
               <Button
                 size="sm"
                 variant="ghost"
-                isLoading={isClearingSession}
-                onClick={() => void handleClearSession()}
+                isLoading={accountActionBusyKey !== null}
+                onClick={() => void handleRemoveOrClearAccount(singleAccount)}
                 buttonClassName="text-red hover:bg-red/10 hover:text-red"
               >
                 断开连接
@@ -481,37 +832,149 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
           </div>
         </div>
 
+        {/* Multi-account card list when >= 2 accounts exist */}
+        {accounts.length > 1 && (
+          <div className="space-y-2.5" data-testid="x-accounts-list">
+            {accounts.map((acct) => {
+              const acctState = getXConnectionState(acct)
+              const acctResetText = formatXRateLimitReset(acct.rateLimitResetAt ?? acct.retryAfter)
+              const isPrimaryBusy = accountActionBusyKey === `primary:${acct.accountId}`
+              const isRemoveBusy = accountActionBusyKey === `remove:${acct.accountId}`
+              const isReloginBusy = loginBusyKey === acct.accountId
+
+              return (
+                <div
+                  key={acct.accountId}
+                  data-testid="x-account-card"
+                  data-account-id={acct.accountId}
+                  className="space-y-2 rounded-lg border border-border/80 bg-material-ultra-thin p-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      {acct.userAvatar ? (
+                        <img
+                          src={acct.userAvatar}
+                          alt={acct.userHandle ? `@${acct.userHandle}` : acct.accountId}
+                          className="size-8 shrink-0 rounded-full border border-border object-cover"
+                        />
+                      ) : (
+                        <div className="flex size-8 shrink-0 items-center justify-center rounded-full border border-border bg-fill-tertiary text-text">
+                          <i className="i-mgc-social-x-cute-re size-4" />
+                        </div>
+                      )}
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5 text-sm font-medium text-text">
+                          <span className="truncate">
+                            {acct.userName || formatAccountDisplayLabel(acct)}
+                          </span>
+                          {acct.userHandle && acct.userName && (
+                            <span className="text-xs text-text-secondary">@{acct.userHandle}</span>
+                          )}
+                          {acct.isPrimary && (
+                            <span className="rounded-full bg-accent/10 px-2 py-0.5 text-[10px] font-semibold text-accent">
+                              主账号
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-text-tertiary">ID: {acct.accountId}</div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {renderStatusBadge(acctState, acct, { includeHandle: false })}
+
+                      {!acct.isPrimary && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          type="button"
+                          isLoading={isPrimaryBusy}
+                          disabled={accountActionBusyKey !== null}
+                          onClick={() => void handleSetPrimaryAccount(acct)}
+                        >
+                          设为主账号
+                        </Button>
+                      )}
+
+                      <Button
+                        size="sm"
+                        variant={isXAccountWarningState(acct) ? "primary" : "outline"}
+                        type="button"
+                        isLoading={isReloginBusy}
+                        onClick={() => void handleOpenLoginWindow(acct.accountId)}
+                      >
+                        重新登录
+                      </Button>
+
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        type="button"
+                        isLoading={isRemoveBusy}
+                        disabled={accountActionBusyKey !== null}
+                        onClick={() => void handleRemoveOrClearAccount(acct)}
+                        buttonClassName="text-red hover:bg-red/10 hover:text-red"
+                      >
+                        移除
+                      </Button>
+                    </div>
+                  </div>
+
+                  {(isXAccountWarningState(acct) || acctState === "rate_limited") && (
+                    <div
+                      className={cn(
+                        "rounded-md border px-2.5 py-1.5 text-xs",
+                        acctState === "verification_required"
+                          ? "border-red/30 bg-red/5 text-red"
+                          : "border-amber-500/30 bg-amber-500/5 text-text-secondary",
+                      )}
+                    >
+                      {acctState === "rate_limited" && acctResetText
+                        ? `触发限流（${acctResetText}）${acct.lastError ? ` · ${acct.lastError}` : ""}`
+                        : acct.lastError || "该账号登录态异常，请重新登录或更新 Cookie。"}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        )}
+
         {/* Read-only safety note */}
         <div className="flex items-start gap-2 rounded-lg border border-border/70 bg-fill-quaternary px-3 py-2 text-xs text-text-secondary">
           <i className="i-mgc-safety-certificate-cute-re mt-0.5 size-4 shrink-0 text-text-secondary" />
           <p className="leading-relaxed">
             <span className="font-medium text-text">只读不写安全原则：</span>
-            溯洄仅执行低频只读拉取，绝不代发推文、回复、点赞、转发或私信；凭据仅使用应用本地密钥加密保存。需要互动时请在推文右上角点击「在
-            X 中打开」。
+            溯洄仅执行低频只读拉取，绝不代发推文、回复、点赞、转发或私信；凭据仅使用应用本地密钥加密保存。未指定账号的旧订阅自动使用主账号。
           </p>
         </div>
 
-        {/* Session warning banner (expired / verification_required) */}
-        <XAccountBanner
-          status={status}
-          onAccountUpdated={(next) => {
-            setStatus(next)
-          }}
-        />
+        {/* Single-account warning banner & rate limit detail */}
+        {accounts.length <= 1 && (
+          <>
+            <XAccountBanner
+              status={effectivePrimaryStatus}
+              onAccountUpdated={(next) => {
+                void refreshAfterMutation(next)
+              }}
+            />
 
-        {/* Rate limit detail notice */}
-        {state === "rate_limited" && (
-          <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs text-text-secondary">
-            <i className="i-mgc-time-cute-re mt-0.5 size-4 shrink-0 text-amber-500" />
-            <div className="select-text space-y-0.5">
-              <div className="font-medium text-text">
-                {rateLimitResetText
-                  ? `X 接口触发速率限制（${rateLimitResetText}）`
-                  : "X 接口触发速率限制"}
+            {primaryState === "rate_limited" && (
+              <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs text-text-secondary">
+                <i className="i-mgc-time-cute-re mt-0.5 size-4 shrink-0 text-amber-500" />
+                <div className="select-text space-y-0.5">
+                  <div className="font-medium text-text">
+                    {singleRateLimitResetText
+                      ? `X 接口触发速率限制（${singleRateLimitResetText}）`
+                      : "X 接口触发速率限制"}
+                  </div>
+                  {effectivePrimaryStatus?.lastError && (
+                    <p className="break-words">{effectivePrimaryStatus.lastError}</p>
+                  )}
+                </div>
               </div>
-              {status?.lastError && <p className="break-words">{status.lastError}</p>}
-            </div>
-          </div>
+            )}
+          </>
         )}
 
         {/* Collapsible Manual Cookie Fallback */}
@@ -521,6 +984,27 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
             data-testid="x-manual-cookie-form"
             className="space-y-3 rounded-lg border border-border bg-material-thin p-3.5"
           >
+            {accounts.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-medium text-text">
+                  {cookieTargetAccountId
+                    ? `更新指定账号 Cookie：${formatAccountDisplayLabel(
+                        accounts.find((a) => a.accountId === cookieTargetAccountId),
+                      )}`
+                    : "新增或更新 X 账号（将按 Cookie 自动识别账号，不会覆盖其他账号）"}
+                </span>
+                {cookieTargetAccountId && (
+                  <button
+                    type="button"
+                    onClick={() => setCookieTargetAccountId(null)}
+                    className="text-accent hover:underline"
+                  >
+                    改为添加新账号
+                  </button>
+                )}
+              </div>
+            )}
+
             <div className="space-y-1">
               <label
                 htmlFor="x-cookie-header-input"
@@ -581,7 +1065,10 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
                   type="button"
                   size="sm"
                   variant="ghost"
-                  onClick={() => setCookiePanelOpen(false)}
+                  onClick={() => {
+                    setCookieTargetAccountId(null)
+                    setCookiePanelOpen(false)
+                  }}
                 >
                   收起
                 </Button>
@@ -593,72 +1080,239 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
           </form>
         )}
 
-        {/* Quick-subscribe section when connected */}
-        {isConnected && (
+        {/* Quick-subscribe section when at least one account is connected */}
+        {hasAnyConnectedAccount && selectedAccount && (
           <div className="space-y-4 border-t border-border pt-4" data-testid="x-quick-subscribe">
-            <div>
-              <h4 className="text-sm font-semibold text-text">快速订阅 X 内容源</h4>
-              <p className="mt-0.5 text-xs text-text-secondary">
-                一键添加到「社交媒体（SocialMedia）」视图，保留本地已读状态与全文搜索。
-              </p>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h4 className="text-sm font-semibold text-text">快速订阅 X 内容源</h4>
+                <p className="mt-0.5 text-xs text-text-secondary">
+                  一键添加到「社交媒体（SocialMedia）」视图，不同账号的订阅源各自独立刷新与去重。
+                </p>
+              </div>
             </div>
 
-            {/* Core timelines & bookmarks */}
-            <div className="space-y-2">
-              {QUICK_SOURCES.map((source) => {
-                const key = source.url.toLowerCase()
-                const isSubscribed = subscribedCanonicalUrls.has(key)
-                const isSubscribing = Boolean(subscribingUrls[key])
+            {/* Account switcher pills when multiple accounts exist */}
+            {accounts.length > 1 && (
+              <div
+                className="flex flex-wrap items-center gap-2 rounded-lg border border-border/70 bg-fill-quaternary p-2"
+                data-testid="x-account-switcher"
+              >
+                <span className="px-1.5 text-xs font-medium text-text-secondary">
+                  选择订阅账号：
+                </span>
+                {accounts.map((acct) => {
+                  const isSelected = acct.accountId === selectedAccount.accountId
+                  const acctConnected =
+                    Boolean(acct.connected) && getXConnectionState(acct) === "connected"
 
-                return (
-                  <div
-                    key={source.url}
-                    className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/70 bg-material-ultra-thin px-3.5 py-2.5"
-                  >
-                    <div className="flex min-w-0 items-start gap-2.5">
-                      <i
-                        className={cn(source.icon, "mt-0.5 size-4 shrink-0 text-text-secondary")}
+                  return (
+                    <button
+                      key={acct.accountId}
+                      type="button"
+                      data-testid={`x-select-account-${acct.accountId}`}
+                      aria-pressed={isSelected}
+                      onClick={() => setSelectedAccountId(acct.accountId)}
+                      className={cn(
+                        "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors",
+                        isSelected
+                          ? "border-accent bg-accent/10 text-accent"
+                          : "border-border/70 bg-background text-text-secondary hover:bg-fill-tertiary hover:text-text",
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          "size-1.5 rounded-full",
+                          acctConnected ? "bg-green" : "bg-amber-500",
+                        )}
                       />
-                      <div className="min-w-0 space-y-0.5">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-sm font-medium text-text">{source.label}</span>
-                          {source.badge && (
-                            <span className="inline-flex items-center rounded-full bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-600 dark:text-amber-400">
-                              {source.badge}
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-xs text-text-secondary">{source.description}</p>
-                        <code className="block text-[11px] text-text-tertiary">{source.url}</code>
-                      </div>
-                    </div>
+                      <span>{formatAccountDisplayLabel(acct)}</span>
+                      {acct.isPrimary && <span className="text-[10px] opacity-75">(主)</span>}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
 
+            {!isSelectedAccountConnected ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3.5 py-2.5 text-xs text-text-secondary">
+                <span>
+                  {`当前所选账号 ${formatAccountDisplayLabel(selectedAccount)} 登录态不可用，请重新登录后再订阅其专属内容源。`}
+                </span>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  isLoading={loginBusyKey === selectedAccount.accountId}
+                  onClick={() => void handleOpenLoginWindow(selectedAccount.accountId)}
+                >
+                  重新登录
+                </Button>
+              </div>
+            ) : (
+              <>
+                {/* Core timelines & bookmarks */}
+                <div className="space-y-2">
+                  {QUICK_SOURCES.map((source) => {
+                    const targetUrl = buildQuickSourceUrl(source.kind, selectedScopedAccountId)
+                    const targetTitle = buildAccountScopedTitle(source.baseTitle, selectedAccount)
+                    const key = targetUrl.toLowerCase()
+                    const isSubscribed = isSourceAlreadySubscribed(
+                      targetUrl,
+                      source.unscopedUrl,
+                      isSelectedPrimary,
+                    )
+                    const isSubscribing = Boolean(subscribingUrls[key])
+
+                    return (
+                      <div
+                        key={targetUrl}
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/70 bg-material-ultra-thin px-3.5 py-2.5"
+                      >
+                        <div className="flex min-w-0 items-start gap-2.5">
+                          <i
+                            className={cn(
+                              source.icon,
+                              "mt-0.5 size-4 shrink-0 text-text-secondary",
+                            )}
+                          />
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-sm font-medium text-text">{source.label}</span>
+                              {selectedScopedAccountId && selectedAccount.userHandle && (
+                                <span className="rounded bg-fill-secondary px-1.5 py-0.5 text-[11px] font-medium text-text-secondary">
+                                  @{selectedAccount.userHandle}
+                                </span>
+                              )}
+                              {source.badge && (
+                                <span className="inline-flex items-center rounded-full bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                                  {source.badge}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-xs text-text-secondary">{source.description}</p>
+                            <code className="block text-[11px] text-text-tertiary">
+                              {targetUrl}
+                            </code>
+                          </div>
+                        </div>
+
+                        <Button
+                          size="sm"
+                          variant={isSubscribed ? "outline" : "primary"}
+                          disabled={isSubscribed}
+                          isLoading={isSubscribing}
+                          onClick={() => void subscribeToXSource(targetUrl, targetTitle)}
+                          buttonClassName="shrink-0"
+                        >
+                          {isSubscribed ? (
+                            <>
+                              <i className="i-mgc-check-cute-re mr-1 size-3.5" />
+                              已订阅
+                            </>
+                          ) : (
+                            <>
+                              <i className="i-mgc-add-cute-re mr-1 size-3.5" />
+                              订阅
+                            </>
+                          )}
+                        </Button>
+                      </div>
+                    )
+                  })}
+                </div>
+
+                {/* X Lists loader & subscribe */}
+                <div className="space-y-2.5 rounded-lg border border-border/70 bg-material-ultra-thin p-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-sm font-medium text-text">
+                      <i className="i-mgc-list-check-3-cute-re size-4 text-text-secondary" />
+                      <span>
+                        {accounts.length > 1
+                          ? `${formatAccountDisplayLabel(selectedAccount)} 的 X Lists`
+                          : "我的 X Lists"}
+                      </span>
+                    </div>
                     <Button
                       size="sm"
-                      variant={isSubscribed ? "outline" : "primary"}
-                      disabled={isSubscribed}
-                      isLoading={isSubscribing}
-                      onClick={() => void subscribeToXSource(source.url, source.title)}
-                      buttonClassName="shrink-0"
+                      variant="outline"
+                      isLoading={isLoadingLists}
+                      onClick={() => void handleLoadUserLists()}
                     >
-                      {isSubscribed ? (
-                        <>
-                          <i className="i-mgc-check-cute-re mr-1 size-3.5" />
-                          已订阅
-                        </>
-                      ) : (
-                        <>
-                          <i className="i-mgc-add-cute-re mr-1 size-3.5" />
-                          订阅
-                        </>
-                      )}
+                      <i className="i-mgc-refresh-2-cute-re mr-1.5 size-3.5" />
+                      <span>{currentUserLists === null ? "加载我的 X Lists" : "刷新 Lists"}</span>
                     </Button>
                   </div>
-                )
-              })}
-            </div>
 
-            {/* Quick @handle subscribe */}
+                  {currentUserLists === null ? (
+                    <p className="text-xs text-text-tertiary">
+                      按需拉取所选账号创建或关注的 X Lists，可勾选作为独立订阅源。
+                    </p>
+                  ) : currentUserLists.length === 0 ? (
+                    <p className="text-xs text-text-tertiary">当前账号暂未找到可订阅的 X Lists。</p>
+                  ) : (
+                    <div className="space-y-2">
+                      {currentUserLists.map((list) => {
+                        const unscopedListUrl = buildXListUrl(list.id)
+                        const targetListUrl = selectedScopedAccountId
+                          ? buildXListUrl(list.id, selectedScopedAccountId)
+                          : list.sourceUrl
+                        const targetListTitle = buildAccountScopedTitle(list.name, selectedAccount)
+                        const key = targetListUrl.toLowerCase()
+                        const isSubscribed = isSourceAlreadySubscribed(
+                          targetListUrl,
+                          unscopedListUrl,
+                          isSelectedPrimary,
+                        )
+                        const isSubscribing = Boolean(subscribingUrls[key])
+
+                        return (
+                          <div
+                            key={`${selectedAccountKey}:${list.id}`}
+                            className="flex items-center justify-between gap-3 rounded-md border border-border/60 bg-background px-3 py-2"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5 text-sm font-medium text-text">
+                                <span className="truncate">{list.name}</span>
+                                {list.isPrivate && (
+                                  <span className="rounded bg-fill-secondary px-1.5 py-0.5 text-[10px] font-normal text-text-secondary">
+                                    私密
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1.5 text-xs text-text-tertiary">
+                                {list.ownerHandle && <span>@{list.ownerHandle}</span>}
+                                {list.ownerHandle && <span>·</span>}
+                                <span>{list.memberCount} 位成员</span>
+                              </div>
+                              {list.description && (
+                                <p className="mt-0.5 line-clamp-1 text-xs text-text-secondary">
+                                  {list.description}
+                                </p>
+                              )}
+                            </div>
+
+                            <Button
+                              size="sm"
+                              variant={isSubscribed ? "outline" : "primary"}
+                              disabled={isSubscribed}
+                              isLoading={isSubscribing}
+                              onClick={() =>
+                                void subscribeToXSource(targetListUrl, targetListTitle)
+                              }
+                              buttonClassName="shrink-0"
+                            >
+                              {isSubscribed ? "已订阅" : "订阅"}
+                            </Button>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+
+            {/* Quick @handle subscribe (account-independent public handle) */}
             <div className="space-y-2 rounded-lg border border-border/70 bg-material-ultra-thin p-3.5">
               <div className="flex items-center gap-1.5 text-sm font-medium text-text">
                 <i className="i-mgc-social-x-cute-li size-4 text-text-secondary" />
@@ -688,80 +1342,6 @@ export const XSettingsSection = ({ searchQuery }: XSettingsSectionProps) => {
                   订阅博主
                 </Button>
               </form>
-            </div>
-
-            {/* X Lists loader & subscribe */}
-            <div className="space-y-2.5 rounded-lg border border-border/70 bg-material-ultra-thin p-3.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 text-sm font-medium text-text">
-                  <i className="i-mgc-list-check-3-cute-re size-4 text-text-secondary" />
-                  <span>我的 X Lists</span>
-                </div>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  isLoading={isLoadingLists}
-                  onClick={() => void handleLoadUserLists()}
-                >
-                  <i className="i-mgc-refresh-2-cute-re mr-1.5 size-3.5" />
-                  <span>{userLists === null ? "加载我的 X Lists" : "刷新 Lists"}</span>
-                </Button>
-              </div>
-
-              {userLists === null ? (
-                <p className="text-xs text-text-tertiary">
-                  按需拉取当前账号创建或关注的 X Lists，可勾选作为独立订阅源。
-                </p>
-              ) : userLists.length === 0 ? (
-                <p className="text-xs text-text-tertiary">当前账号暂未找到可订阅的 X Lists。</p>
-              ) : (
-                <div className="space-y-2">
-                  {userLists.map((list) => {
-                    const key = list.sourceUrl.toLowerCase()
-                    const isSubscribed = subscribedCanonicalUrls.has(key)
-                    const isSubscribing = Boolean(subscribingUrls[key])
-
-                    return (
-                      <div
-                        key={list.id}
-                        className="flex items-center justify-between gap-3 rounded-md border border-border/60 bg-background px-3 py-2"
-                      >
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-1.5 text-sm font-medium text-text">
-                            <span className="truncate">{list.name}</span>
-                            {list.isPrivate && (
-                              <span className="rounded bg-fill-secondary px-1.5 py-0.5 text-[10px] font-normal text-text-secondary">
-                                私密
-                              </span>
-                            )}
-                          </div>
-                          <div className="flex flex-wrap items-center gap-1.5 text-xs text-text-tertiary">
-                            {list.ownerHandle && <span>@{list.ownerHandle}</span>}
-                            {list.ownerHandle && <span>·</span>}
-                            <span>{list.memberCount} 位成员</span>
-                          </div>
-                          {list.description && (
-                            <p className="mt-0.5 line-clamp-1 text-xs text-text-secondary">
-                              {list.description}
-                            </p>
-                          )}
-                        </div>
-
-                        <Button
-                          size="sm"
-                          variant={isSubscribed ? "outline" : "primary"}
-                          disabled={isSubscribed}
-                          isLoading={isSubscribing}
-                          onClick={() => void subscribeToXSource(list.sourceUrl, list.name)}
-                          buttonClassName="shrink-0"
-                        >
-                          {isSubscribed ? "已订阅" : "订阅"}
-                        </Button>
-                      </div>
-                    )
-                  })}
-                </div>
-              )}
             </div>
           </div>
         )}

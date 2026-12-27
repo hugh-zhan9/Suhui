@@ -1,5 +1,5 @@
 import type { XAccountConnectionState } from "@suhui/shared/x"
-import { isXSourceUrl } from "@suhui/shared/x"
+import { isXSourceUrl, parseXSourceUrl } from "@suhui/shared/x"
 import type { RuntimeXAccountStatus } from "@suhui/store/runtime"
 import { runtimeClient } from "@suhui/store/runtime"
 
@@ -204,13 +204,24 @@ export function normalizeXHandleKey(handle: string): string {
   return handle.trim().replace(/^@+/, "").toLowerCase()
 }
 
-export function isXHandleUnfollowed(handle: string): boolean {
-  const key = normalizeXHandleKey(handle)
+export function extractXFeedAccountId(feedUrl?: string | null): string | undefined {
+  return parseXSourceUrl(feedUrl)?.accountId
+}
+
+function buildUnfollowedHandleKey(handle: string, accountId?: string | null): string {
+  const handleKey = normalizeXHandleKey(handle)
+  if (!handleKey) return ""
+  const accountKey = accountId?.trim().toLowerCase() || "*"
+  return `${accountKey}:${handleKey}`
+}
+
+export function isXHandleUnfollowed(handle: string, accountId?: string | null): boolean {
+  const key = buildUnfollowedHandleKey(handle, accountId)
   return key ? unfollowedXHandles.has(key) : false
 }
 
-export function markXHandleUnfollowed(handle: string): void {
-  const key = normalizeXHandleKey(handle)
+export function markXHandleUnfollowed(handle: string, accountId?: string | null): void {
+  const key = buildUnfollowedHandleKey(handle, accountId)
   if (!key || unfollowedXHandles.has(key)) return
   unfollowedXHandles.add(key)
   for (const listener of unfollowedXHandleListeners) {

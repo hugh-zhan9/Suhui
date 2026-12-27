@@ -16,13 +16,34 @@ import {
 } from "./utils"
 
 export interface XAccountBannerProps {
+  /** Optional bound X accountId for account-scoped feeds. */
+  accountId?: string | null
   /** Optional controlled status; when omitted, fetches and subscribes automatically. */
   status?: RuntimeXAccountStatus | null
   onAccountUpdated?: (next: RuntimeXAccountStatus) => void
   className?: string
 }
 
+async function fetchEffectiveBannerStatus(
+  accountId?: string | null,
+): Promise<RuntimeXAccountStatus | null> {
+  const cleanId = accountId?.trim() || null
+  if (cleanId) {
+    return runtimeClient.x.getAccountStatus({ accountId: cleanId })
+  }
+  if (typeof runtimeClient.x.listAccounts === "function") {
+    const { accounts } = await runtimeClient.x.listAccounts()
+    const primaryWarning = accounts.find((acct) => acct.isPrimary && isXAccountWarningState(acct))
+    if (primaryWarning) return primaryWarning
+    const anyWarning = accounts.find((acct) => isXAccountWarningState(acct))
+    if (anyWarning) return anyWarning
+    return accounts.find((acct) => acct.isPrimary) ?? accounts[0] ?? null
+  }
+  return runtimeClient.x.getAccountStatus()
+}
+
 export const XAccountBanner = ({
+  accountId,
   status: controlledStatus,
   onAccountUpdated,
   className,
@@ -35,19 +56,18 @@ export const XAccountBanner = ({
 
   const loadStatus = useCallback(async () => {
     try {
-      const next = await runtimeClient.x.getAccountStatus()
+      const next = await fetchEffectiveBannerStatus(accountId)
       setFetchedStatus(next)
     } catch {
       // Non-blocking banner: avoid surfacing noisy errors if status check fails transiently.
     }
-  }, [])
+  }, [accountId])
 
   useEffect(() => {
     if (isControlled) return
 
     let active = true
-    void runtimeClient.x
-      .getAccountStatus()
+    void fetchEffectiveBannerStatus(accountId)
       .then((next) => {
         if (active) setFetchedStatus(next)
       })
@@ -55,8 +75,12 @@ export const XAccountBanner = ({
 
     const handleUpdated = (event: Event) => {
       const { detail } = event as CustomEvent<RuntimeXAccountStatus | null>
-      if (detail) {
-        setFetchedStatus(detail)
+      if (detail && (!accountId || !detail.accountId || detail.accountId === accountId)) {
+        if (!accountId && typeof runtimeClient.x.listAccounts === "function") {
+          void loadStatus()
+        } else {
+          setFetchedStatus(detail)
+        }
       } else {
         void loadStatus()
       }
@@ -75,7 +99,9 @@ export const XAccountBanner = ({
         window.removeEventListener(X_ACCOUNT_UPDATED_EVENT, handleUpdated)
       }
     }
-  }, [isControlled, loadStatus])
+  }, [accountId, isControlled, loadStatus])
+
+  const targetAccountId = status?.accountId ?? accountId ?? null
 
   const handleRelogin = useCallback(async () => {
     if (!IN_ELECTRON) {
@@ -84,7 +110,9 @@ export const XAccountBanner = ({
     }
     setIsLoggingIn(true)
     try {
-      const result = await runtimeClient.x.openLoginWindow()
+      const result = targetAccountId
+        ? await runtimeClient.x.openLoginWindow({ accountId: targetAccountId })
+        : await runtimeClient.x.openLoginWindow()
       if (result.status === "authenticated") {
         if (!isControlled) setFetchedStatus(result.account)
         dispatchXAccountUpdated(result.account)
@@ -99,12 +127,13 @@ export const XAccountBanner = ({
     } finally {
       setIsLoggingIn(false)
     }
-  }, [isControlled, onAccountUpdated])
+  }, [isControlled, onAccountUpdated, targetAccountId])
 
   if (!isXAccountWarningState(status)) return null
 
   const state = getXConnectionState(status)
   const isVerification = state === "verification_required"
+  const handleTag = status?.userHandle ? `@${status.userHandle}` : null
 
   return (
     <div
@@ -130,8 +159,8 @@ export const XAccountBanner = ({
         <div className="min-w-0 space-y-0.5">
           <div className="font-medium leading-snug">
             {isVerification
-              ? "X 账号需要人工安全验证，已暂停自动刷新"
-              : "X 登录态已失效，已暂停自动刷新"}
+              ? `${handleTag ? `X 账号 ${handleTag} ` : "X 账号"}需要人工安全验证，已暂停自动刷新`
+              : `${handleTag ? `${handleTag} 的 ` : ""}X 登录态已失效，已暂停自动刷新`}
           </div>
           <p className="select-text break-words text-xs text-text-secondary">
             {status?.lastError ||
@@ -149,7 +178,7 @@ export const XAccountBanner = ({
         onClick={() => void handleRelogin()}
         buttonClassName="shrink-0"
       >
-        重新登录 X
+        {handleTag ? `重新登录 X (${handleTag})` : "重新登录 X"}
       </Button>
     </div>
   )

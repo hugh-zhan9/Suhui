@@ -900,4 +900,31 @@ describe("SocialMediaLayout", () => {
     expect(container.querySelector("article")?.dataset.xArticleState).toBe("full")
     expect(mediaSpy).not.toHaveBeenCalled()
   })
+
+  it("forwards feed bound accountId to XAccountBanner and XUnfollowButton for account-scoped X feeds", async () => {
+    accountBannerSpy.mockClear()
+    unfollowButtonSpy.mockClear()
+    mockFeed = {
+      id: "feed-x-bob",
+      url: "x://timeline/following?account=222",
+      title: "X · Following (@bob)",
+    }
+    mockEntry = {
+      feedId: "feed-x-bob",
+      url: "https://x.com/karpathy/status/1800000055",
+      guid: "x:tweet:1800000055",
+      author: "Andrej Karpathy (@karpathy)",
+      authorUrl: "https://x.com/karpathy",
+    }
+
+    await act(async () => root.render(<SocialMediaLayout entryId="entry-x-bob" />))
+
+    expect(accountBannerSpy).toHaveBeenLastCalledWith(expect.objectContaining({ accountId: "222" }))
+    expect(unfollowButtonSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        accountId: "222",
+        entryUrl: "https://x.com/karpathy/status/1800000055",
+      }),
+    )
+  })
 })

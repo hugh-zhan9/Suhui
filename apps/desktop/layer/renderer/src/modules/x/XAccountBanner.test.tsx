@@ -141,4 +141,38 @@ describe("XAccountBanner", () => {
     expect(banner?.textContent).toContain("需要人工安全验证")
     expect(banner?.textContent).toContain("Arkose challenge required")
   })
+
+  it("scopes status check and re-login window to a bound accountId when provided", async () => {
+    getAccountStatusSpy.mockResolvedValueOnce(
+      makeStatus({
+        accountId: "222",
+        userHandle: "bob",
+        state: "expired",
+        status: "expired",
+        lastError: "Bob token expired",
+      }),
+    )
+    openLoginWindowSpy.mockResolvedValueOnce({
+      status: "authenticated",
+      account: makeStatus({
+        accountId: "222",
+        connected: true,
+        state: "connected",
+        status: "connected",
+        userHandle: "bob",
+      }),
+    })
+
+    await act(async () => root.render(<XAccountBanner accountId="222" />))
+
+    expect(getAccountStatusSpy).toHaveBeenCalledWith({ accountId: "222" })
+    const banner = container.querySelector('[data-testid="x-account-banner"]')
+    expect(banner?.textContent).toContain("@bob")
+    expect(banner?.textContent).toContain("Bob token expired")
+
+    await act(async () => {
+      ;(container.querySelector("button") as HTMLButtonElement).click()
+    })
+    expect(openLoginWindowSpy).toHaveBeenCalledWith({ accountId: "222" })
+  })
 })
