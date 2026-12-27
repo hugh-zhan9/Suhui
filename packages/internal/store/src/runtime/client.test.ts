@@ -242,6 +242,58 @@ describe("runtimeClient", () => {
     })
   })
 
+  it("passes X account options through IPC and preserves zero-argument calls", async () => {
+    const invoke = vi.fn()
+    setIpc(invoke)
+    const options = { accountId: "222" }
+    await runtimeClient.x.listAccounts()
+    await runtimeClient.x.setPrimaryAccount("222")
+    await runtimeClient.x.removeAccount("222")
+    expect(invoke).toHaveBeenCalledWith("x.listAccounts")
+    expect(invoke).toHaveBeenCalledWith("x.setPrimaryAccount", options)
+    expect(invoke).toHaveBeenCalledWith("x.removeAccount", options)
+    for (const method of [
+      "getAccountStatus",
+      "clearSession",
+      "listUserLists",
+      "openLoginWindow",
+    ] as const) {
+      await runtimeClient.x[method]()
+      expect(invoke).toHaveBeenLastCalledWith(`x.${method}`)
+      await runtimeClient.x[method](options)
+      expect(invoke).toHaveBeenLastCalledWith(`x.${method}`, options)
+    }
+  })
+
+  it("uses account routes and query parameters in remote mode", async () => {
+    const result = { accounts: [], primaryAccountId: null }
+    const fetchMock = vi.fn(async () => jsonResponse({ data: result }))
+    vi.stubGlobal("fetch", fetchMock)
+    setRemoteRuntime(true)
+    const options = { accountId: "222" }
+    expect(await runtimeClient.x.listAccounts()).toEqual(result)
+    expect(await runtimeClient.x.setPrimaryAccount("222")).toEqual(result)
+    expect(await runtimeClient.x.removeAccount("222")).toEqual(result)
+    await runtimeClient.x.getAccountStatus(options)
+    await runtimeClient.x.listUserLists(options)
+    await runtimeClient.x.clearSession(options)
+    expect(fetchMock).toHaveBeenCalledWith("/api/x/accounts", expect.anything())
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/x/accounts/primary",
+      expect.objectContaining({ method: "POST", body: JSON.stringify(options) }),
+    )
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/x/accounts/222",
+      expect.objectContaining({ method: "DELETE" }),
+    )
+    expect(fetchMock).toHaveBeenCalledWith("/api/x/status?accountId=222", expect.anything())
+    expect(fetchMock).toHaveBeenCalledWith("/api/x/lists?accountId=222", expect.anything())
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/x/session?accountId=222",
+      expect.objectContaining({ method: "DELETE" }),
+    )
+  })
+
   it("routes vocab and x operations through IPC on desktop", async () => {
     const invoke = vi.fn(async (channel: string) => {
       if (channel === "vocab.listDictionaryPacks") return [{ lang: "en", installed: true }]

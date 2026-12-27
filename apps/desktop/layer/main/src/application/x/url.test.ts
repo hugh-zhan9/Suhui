@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest"
 
 import {
+  buildXBookmarksSourceUrl,
+  buildXFollowingSourceUrl,
+  buildXForYouSourceUrl,
   buildXListSourceUrl,
   buildXSourceTitle,
   buildXUserSourceUrl,
@@ -8,6 +11,7 @@ import {
   isCanonicalXSourceUrl,
   isValidXHandle,
   isXSourceUrl,
+  normalizeXAccountId,
   normalizeXHandle,
   normalizeXSourceUrl,
   parseXSourceUrl,
@@ -61,6 +65,47 @@ describe("X URL parsing and normalization", () => {
       webUrl: "https://x.com/openai",
       defaultPollMode: "background",
     })
+  })
+
+  it.each([
+    ["timeline/following", "following", "X · Following"],
+    ["timeline/for_you", "for_you", "X · For You"],
+    ["bookmarks", "bookmarks", "X · Bookmarks"],
+    ["list/42", "list", "X List #42"],
+  ])("preserves the account on %s and labels the source", (path, kind, title) => {
+    const descriptor = parseXSourceUrl(`x://${path}///?account=%20Team.A-2_1%20`)!
+    expect(descriptor).toMatchObject({
+      kind,
+      accountId: "team.a-2_1",
+      canonicalUrl: `x://${path.replace("for_you", "for-you")}?account=team.a-2_1`,
+    })
+    expect(buildXSourceTitle(descriptor, "@Alice")).toBe(`${title} (@alice)`)
+    expect(buildXSourceTitle(descriptor)).toBe(`${title} (team.a-2_1)`)
+  })
+
+  it("validates account IDs and never drops invalid query parameters", () => {
+    expect(normalizeXAccountId(" A_b.9- ")).toBe("a_b.9-")
+    expect(normalizeXAccountId("a".repeat(64))).toBe("a".repeat(64))
+    for (const id of ["", "@name", "a/b", "a b", "用户", "a".repeat(65)]) {
+      expect(normalizeXAccountId(id)).toBeNull()
+      expect(() => buildXFollowingSourceUrl(id)).toThrow("Invalid X account ID")
+    }
+    expect(buildXForYouSourceUrl(" A ")).toBe("x://timeline/for-you?account=a")
+    expect(buildXBookmarksSourceUrl("22")).toBe("x://bookmarks?account=22")
+    expect(buildXListSourceUrl("42", "22")).toBe("x://list/42?account=22")
+    for (const query of [
+      "account",
+      "account=",
+      "account=%20",
+      "account=aa/b",
+      "account=a&account=b",
+      "foo=2",
+      "account=a&foo=2",
+    ]) {
+      expect(parseXSourceUrl(`x://timeline/following/?${query}`)).toBeNull()
+    }
+    expect(parseXSourceUrl("x://user/alice?account=222")).toBeNull()
+    expect(buildXSourceTitle(parseXSourceUrl(X_FOLLOWING_URL)!, "alice")).toBe("X · Following")
   })
 
   it("normalizes @handle and x.com / twitter.com web URLs", () => {

@@ -85,9 +85,11 @@ import {
   type VocabExplainInContextInput,
   type VocabExportFormat,
 } from "~/application/vocab/service"
-import { xApplicationService, type XSaveSessionInput } from "~/application/x/service"
+import type { XAccountsListResult, XSaveSessionInput } from "~/application/x/service"
+import { xApplicationService } from "~/application/x/service"
 import { redactXSecrets } from "~/application/x/session"
 import { XClientError } from "~/application/x/types"
+import { normalizeXAccountId } from "~/application/x/url"
 import { broadcastLocalFeedRefreshCompleted } from "~/manager/local-feed-refresh-events"
 import { DBManager } from "~/manager/db"
 import { getMainRuntime, hasMainRuntime } from "~/runtime/registry"
@@ -282,11 +284,18 @@ type RemoteServerDependencies = {
   reviewVocab: typeof vocabApplicationService.review
   explainVocabInContext: typeof vocabApplicationService.explainInContext
   exportVocab: typeof vocabApplicationService.exportVocab
-  getXStatus: () =>
+  listXAccounts: () => XAccountsListResult | Promise<XAccountsListResult>
+  setPrimaryXAccount: (accountId: string) => XAccountsListResult | Promise<XAccountsListResult>
+  removeXAccount: (accountId: string) => XAccountsListResult | Promise<XAccountsListResult>
+  getXStatus: (
+    accountId?: string | null,
+  ) =>
     | Promise<ReturnType<typeof xApplicationService.getAccountStatus>>
     | ReturnType<typeof xApplicationService.getAccountStatus>
   saveXSession: typeof xApplicationService.saveSession
-  clearXSession: () =>
+  clearXSession: (
+    accountId?: string | null,
+  ) =>
     | Promise<ReturnType<typeof xApplicationService.clearSession>>
     | ReturnType<typeof xApplicationService.clearSession>
   listXLists: typeof xApplicationService.listUserLists
@@ -1473,6 +1482,7 @@ ${renderQrSvg(pairUri)}
 
     if (url.pathname === "/api/x" || url.pathname.startsWith("/api/x/")) {
       const isReadOrFetch =
+        (method === "GET" && url.pathname === "/api/x/accounts") ||
         (method === "GET" && url.pathname === "/api/x/status") ||
         (method === "GET" && url.pathname === "/api/x/lists") ||
         ((method === "GET" || method === "POST") &&
@@ -2829,9 +2839,50 @@ ${renderQrSvg(pairUri)}
     if (url.pathname.startsWith("/api/x/")) {
       let xSecretsToRedact: { authToken?: string; ct0?: string; cookieHeader?: string } | undefined
       try {
+        response.setHeader("Cache-Control", "no-store")
+        const accountIds = url.searchParams.getAll("accountId")
+        const accountId = normalizeXAccountId(accountIds[0])
+        if (accountIds.length > 1 || (accountIds.length > 0 && !accountId)) {
+          json(response, 400, {
+            error: { code: "INVALID_X_ACCOUNT_PAYLOAD", message: "Invalid X account ID" },
+          })
+          return
+        }
+        if (method === "GET" && url.pathname === "/api/x/accounts") {
+          json(response, 200, { data: await deps.listXAccounts() })
+          return
+        }
+        if (method === "POST" && url.pathname === "/api/x/accounts/primary") {
+          const payload = await readJsonBody<unknown>(request, undefined, {})
+          const id =
+            isPlainObject(payload) && typeof payload.accountId === "string"
+              ? normalizeXAccountId(payload.accountId)
+              : null
+          if (!id) {
+            json(response, 400, {
+              error: { code: "INVALID_X_ACCOUNT_PAYLOAD", message: "Invalid X account ID" },
+            })
+            return
+          }
+          json(response, 200, { data: await deps.setPrimaryXAccount(id) })
+          return
+        }
+        if (method === "DELETE" && url.pathname.startsWith("/api/x/accounts/")) {
+          const id = normalizeXAccountId(
+            safeDecodePathSegment(url.pathname.slice("/api/x/accounts/".length)),
+          )
+          if (!id) {
+            json(response, 400, {
+              error: { code: "INVALID_X_ACCOUNT_PAYLOAD", message: "Invalid X account ID" },
+            })
+            return
+          }
+          json(response, 200, { ok: true, data: await deps.removeXAccount(id) })
+          return
+        }
+
         if (method === "GET" && url.pathname === "/api/x/status") {
-          response.setHeader("Cache-Control", "no-store")
-          json(response, 200, { data: await deps.getXStatus() })
+          json(response, 200, { data: await deps.getXStatus(accountId ?? undefined) })
           return
         }
 
@@ -2846,14 +2897,17 @@ ${renderQrSvg(pairUri)}
             })
             return
           }
+          const requestedId =
+            typeof payload.accountId === "string" ? normalizeXAccountId(payload.accountId) : null
           if (
+            (payload.accountId != null && !requestedId) ||
             (payload.userId !== undefined && typeof payload.userId !== "string") ||
             (payload.screenName !== undefined && typeof payload.screenName !== "string")
           ) {
             json(response, 400, {
               error: {
                 code: "INVALID_X_UNFOLLOW_PAYLOAD",
-                message: "userId and screenName must be strings",
+                message: "Invalid accountId, userId or screenName",
               },
             })
             return
@@ -2870,8 +2924,8 @@ ${renderQrSvg(pairUri)}
             })
             return
           }
-          response.setHeader("Cache-Control", "no-store")
           const data = await deps.unfollowXUser({
+            ...(requestedId ? { accountId: requestedId } : {}),
             ...(userId ? { userId } : {}),
             ...(screenName ? { screenName } : {}),
           })
@@ -2886,6 +2940,19 @@ ${renderQrSvg(pairUri)}
               error: {
                 code: "INVALID_X_SESSION_PAYLOAD",
                 message: "X session payload must be a JSON object",
+              },
+            })
+            return
+          }
+          if (
+            (payload.accountId != null &&
+              (typeof payload.accountId !== "string" || !normalizeXAccountId(payload.accountId))) ||
+            (payload.setPrimary !== undefined && typeof payload.setPrimary !== "boolean")
+          ) {
+            json(response, 400, {
+              error: {
+                code: "INVALID_X_SESSION_PAYLOAD",
+                message: "Invalid accountId or setPrimary",
               },
             })
             return
@@ -2908,21 +2975,21 @@ ${renderQrSvg(pairUri)}
             return
           }
 
-          response.setHeader("Cache-Control", "no-store")
           const data = await deps.saveXSession(payload as unknown as XSaveSessionInput)
           json(response, 200, { data })
           return
         }
 
         if (method === "DELETE" && url.pathname === "/api/x/session") {
-          response.setHeader("Cache-Control", "no-store")
-          const data = await deps.clearXSession()
+          const data = await deps.clearXSession(accountId ?? undefined)
           json(response, 200, { ok: true, data })
           return
         }
 
         if (method === "GET" && url.pathname === "/api/x/lists") {
-          json(response, 200, { data: await deps.listXLists() })
+          json(response, 200, {
+            data: await deps.listXLists(accountId ? { accountId } : undefined),
+          })
           return
         }
 
@@ -3062,7 +3129,6 @@ ${renderQrSvg(pairUri)}
             })
             return
           }
-          response.setHeader("Cache-Control", "no-store")
           const data = await deps.fetchXEntryArticle(
             entryId,
             forceRefresh !== undefined || target !== undefined
@@ -3297,10 +3363,13 @@ class RemoteServerManagerStatic {
       explainVocabInContext: (input, options) =>
         vocabApplicationService.explainInContext(input, options),
       exportVocab: (input) => vocabApplicationService.exportVocab(input),
-      getXStatus: () => xApplicationService.getAccountStatus(),
+      listXAccounts: () => xApplicationService.listAccounts(),
+      setPrimaryXAccount: (id) => xApplicationService.setPrimaryAccount(id),
+      removeXAccount: (id) => xApplicationService.removeAccount(id),
+      getXStatus: (id) => xApplicationService.getAccountStatus(id),
       saveXSession: (input) => xApplicationService.saveSession(input),
-      clearXSession: () => xApplicationService.clearSession(),
-      listXLists: () => xApplicationService.listUserLists(),
+      clearXSession: (id) => xApplicationService.clearSession(id),
+      listXLists: (options) => xApplicationService.listUserLists(options),
       getXCachedReplies: (entryId, options) =>
         xApplicationService.getCachedReplies(entryId, options),
       fetchXEntryReplies: (entryId, options) =>
@@ -3464,6 +3533,9 @@ class RemoteServerManagerStatic {
         ? { explainVocabInContext: options.explainVocabInContext }
         : {}),
       ...(options?.exportVocab ? { exportVocab: options.exportVocab } : {}),
+      ...(options?.listXAccounts ? { listXAccounts: options.listXAccounts } : {}),
+      ...(options?.setPrimaryXAccount ? { setPrimaryXAccount: options.setPrimaryXAccount } : {}),
+      ...(options?.removeXAccount ? { removeXAccount: options.removeXAccount } : {}),
       ...(options?.getXStatus ? { getXStatus: options.getXStatus } : {}),
       ...(options?.saveXSession ? { saveXSession: options.saveXSession } : {}),
       ...(options?.clearXSession ? { clearXSession: options.clearXSession } : {}),

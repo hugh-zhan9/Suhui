@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 
 import { join } from "pathe"
@@ -12,9 +12,10 @@ import {
   createXSessionStore,
   parseXCookieInput,
   redactXSecrets,
+  X_ACCOUNTS_STORE_KEY,
   X_SESSION_STORE_KEY,
 } from "./session"
-import { XAuthExpiredError } from "./types"
+import { XAuthExpiredError, XNotConnectedError } from "./types"
 
 describe("X encrypted session store", () => {
   let dataDir: string
@@ -98,6 +99,133 @@ describe("X encrypted session store", () => {
     store2.clearSession()
     expect(store2.getSession()).toBeNull()
     expect(store2.getStatus().status).toBe("disconnected")
+  })
+
+  it("migrates legacy ciphertext, mirrors the selected account and promotes in insertion order", () => {
+    const runtime = createNodeRuntime({ dataDir })
+    const path = join(dataDir, "config.json")
+    const config = () => JSON.parse(readFileSync(path, "utf8"))
+    const legacy = {
+      encryptedAuthToken: runtime.encryptSecret("legacy_secret_auth"),
+      encryptedCt0: runtime.encryptSecret("legacy_secret_csrf"),
+      userId: "111",
+      userHandle: "Alice",
+      status: "connected",
+      updatedAt: nowMs,
+    }
+    writeFileSync(path, JSON.stringify({ [X_SESSION_STORE_KEY]: legacy }))
+    const migratedRuntime = createNodeRuntime({ dataDir })
+    const store = createXSessionStore({ getRuntime: () => migratedRuntime, now: () => nowMs })
+    expect(store.getAccountsSnapshot()).toMatchObject({
+      primaryAccountId: "111",
+      accounts: [{ accountId: "111", isPrimary: true }],
+    })
+    expect(config()[X_ACCOUNTS_STORE_KEY]).toEqual({
+      version: 1,
+      primaryAccountId: "111",
+      accounts: [{ ...legacy, accountId: "111" }],
+    })
+    expect(store.getSession(" ALICE ")).toMatchObject({
+      authToken: "legacy_secret_auth",
+      accountId: "111",
+    })
+    const second = {
+      authToken: "second_secret_auth",
+      ct0: "second_secret_csrf",
+      userId: "222",
+      userHandle: "Bob",
+    }
+    expect(store.saveAccount({ ...second, accountId: "111" })).toMatchObject({
+      accountId: "222",
+      isPrimary: false,
+      userHandle: "Bob",
+    })
+    expect(store.getSession("missing")).toBeNull()
+    expect(store.getStatus("missing").status).toBe("disconnected")
+    expect(store.markStatus("expired", { accountId: "missing" })).toBeNull()
+    expect(store.getStatus()).toMatchObject({ userHandle: "Alice", status: "connected" })
+    expect(() => store.setPrimaryAccount("missing")).toThrow(XNotConnectedError)
+    expect(store.setPrimaryAccount("bob").primaryAccountId).toBe("222")
+    expect(config()[X_SESSION_STORE_KEY]).toMatchObject({ userId: "222" })
+    expect(config()[X_SESSION_STORE_KEY]).not.toHaveProperty("accountId")
+    nowMs += 1000
+    store.markStatus("expired", {
+      accountId: "222",
+      lastError: "failure second_secret_auth second_secret_csrf",
+      secretsToRedact: second,
+    })
+    expect(store.listAccounts().map((a) => [a.accountId, a.status])).toEqual([
+      ["111", "connected"],
+      ["222", "expired"],
+    ])
+    expect(store.getAccount("222")?.lastError).toBe("failure [REDACTED] [REDACTED]")
+    expect(readFileSync(path, "utf8")).not.toMatch(/(second|legacy)_secret_(auth|csrf)/)
+    const reopenedRuntime = createNodeRuntime({ dataDir })
+    const reopened = createXSessionStore({ getRuntime: () => reopenedRuntime })
+    expect(reopened.getSession()?.authToken).toBe(second.authToken)
+    expect(reopened.removeAccount("BOB").primaryAccountId).toBe("111")
+    expect(config()[X_SESSION_STORE_KEY]).toEqual(legacy)
+    reopened.clearSession("111")
+    expect(config()).not.toHaveProperty(X_SESSION_STORE_KEY)
+    expect(config()).not.toHaveProperty(X_ACCOUNTS_STORE_KEY)
+  })
+
+  it("upgrades a provisional primary and merges fresh login credentials into an existing secondary", () => {
+    const runtime = createNodeRuntime({ dataDir })
+    const store = createXSessionStore({ getRuntime: () => runtime, now: () => nowMs })
+    const credentials = { authToken: "first_auth_token", ct0: "first_csrf_token" }
+    const tmp = store.saveAccount(credentials)
+    expect(tmp.accountId).toMatch(/^acct_/)
+    expect(store.saveAccount(credentials).accountId).toBe(tmp.accountId)
+    expect(
+      store.reconcileAccountProfile(tmp.accountId, { userId: "111", userHandle: "alice" }),
+    ).toMatchObject({ accountId: "111", isPrimary: true })
+    expect(store.getAccount(tmp.accountId)).toBeNull()
+    store.saveAccount({
+      authToken: "old_auth_token",
+      ct0: "old_csrf_token",
+      userId: "222",
+      userHandle: "bob",
+    })
+    store.markStatus("expired", { accountId: "222", lastError: "expired" })
+    const fresh = store.saveAccount({ authToken: "new_auth_token", ct0: "new_csrf_token" })
+    expect(
+      store.reconcileAccountProfile(fresh.accountId, {
+        userId: "222",
+        userHandle: "BobNew",
+        userName: "Bob",
+      }),
+    ).toMatchObject({
+      accountId: "222",
+      isPrimary: false,
+      userHandle: "BobNew",
+      status: "connected",
+      lastError: null,
+    })
+    expect(store.getSession("bobnew")).toMatchObject({
+      authToken: "new_auth_token",
+      ct0: "new_csrf_token",
+    })
+    expect(store.getSession()).toMatchObject(credentials)
+    expect(store.getAccountsSnapshot().accounts.map((a) => a.accountId)).toEqual(["111", "222"])
+    expect(
+      store.saveAccount({ ...credentials, userHandle: "BOBNEW", setPrimary: true }),
+    ).toMatchObject({ accountId: "222", isPrimary: true })
+    expect(store.listAccounts()).toHaveLength(2)
+    store.clearSession()
+    expect(store.getAccountsSnapshot()).toEqual({ accounts: [], primaryAccountId: null })
+  })
+
+  it("expires only the account whose ciphertext cannot be decrypted", () => {
+    const runtime = createNodeRuntime({ dataDir })
+    const store = createXSessionStore({ getRuntime: () => runtime })
+    store.saveAccount({ authToken: "primary_auth", ct0: "primary_csrf", userId: "111" })
+    store.saveAccount({ authToken: "secondary_auth", ct0: "secondary_csrf", userId: "222" })
+    const other = createNodeRuntime({ dataDir, secretKey: "wrong-secret" })
+    const reopened = createXSessionStore({ getRuntime: () => other })
+    expect(() => reopened.getSession("222")).toThrow(XAuthExpiredError)
+    expect(reopened.getStatus("222").status).toBe("expired")
+    expect(reopened.getStatus().status).toBe("connected")
   })
 
   it("parses manual Cookie header, multiline, and JSON fallback inputs safely", () => {

@@ -19,13 +19,17 @@ const ALLOWED_AUTH_POPUP_HOSTS = new Set([
 ])
 
 export type XLoginWindowResult =
-  | { status: "authenticated"; account: XAccountStatus }
+  | {
+      status: "authenticated"
+      account: XAccountStatus & { accountId?: string; isPrimary?: boolean }
+    }
   | { status: "cancelled" }
 
 export type OpenXLoginWindowOptions = {
   parent?: BrowserWindow | null
   clearExistingCookies?: boolean
-  sessionStore?: XSessionStore
+  accountId?: string | null
+  sessionStore?: Pick<XSessionStore, "saveSession"> & Partial<Pick<XSessionStore, "saveAccount">>
   electron?: Pick<typeof electronModule, "BrowserWindow" | "session">
 }
 
@@ -230,7 +234,9 @@ export async function openXLoginWindow(
           const { authToken, ct0, userId } = await readXAuthCookies(loginSession)
           if (settled) return
           if (authToken && ct0) {
-            const account = store.saveSession({ authToken, ct0, userId })
+            const account = store.saveAccount
+              ? store.saveAccount({ authToken, ct0, userId, accountId: options.accountId })
+              : store.saveSession({ authToken, ct0, userId })
             finishResolve({ status: "authenticated", account })
             return
           }

@@ -230,6 +230,17 @@ describe("FeedRefreshService X feed refresh policy & persistence", () => {
       .run(`feed/${id}`, id)
   }
 
+  it("skips account-bound For You before consulting the background poller", async () => {
+    subscribeFeed("fx-scoped", "x://timeline/for-you?account=222", "X · For You (@bob)")
+    const poll = vi.spyOn(xApplicationService, "canPollSource")
+    const fetch = vi.spyOn(xApplicationService, "fetchFeedEntries")
+    await expect(
+      FeedRefreshService.refreshFeed("fx-scoped", { mode: "auto" }),
+    ).resolves.toMatchObject({ skipped: true, entriesCount: 0 })
+    expect(poll).not.toHaveBeenCalled()
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
   it("skips x://timeline/for-you and paused/throttled x:// feeds cleanly during auto refresh without error spam", async () => {
     subscribeFeed("fx-foryou", "x://timeline/for-you", "X · For You")
     subscribeFeed("fx-following", "x://timeline/following", "X · Following")

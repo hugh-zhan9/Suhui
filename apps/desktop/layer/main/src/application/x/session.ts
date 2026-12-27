@@ -10,7 +10,10 @@ import type {
   XSessionRecord,
   XSessionStatus,
 } from "./types"
-import { XAuthExpiredError } from "./types"
+import { XAuthExpiredError, XNotConnectedError } from "./types"
+import { normalizeXAccountId } from "./url"
+
+export const X_ACCOUNTS_STORE_KEY = "xAccounts" as const
 
 export const X_SESSION_STORE_KEY = "xSession" as const
 
@@ -126,29 +129,97 @@ function isStoredXSessionRecord(value: unknown): value is StoredXSessionRecord {
   const candidate = value as Partial<StoredXSessionRecord>
   return (
     typeof candidate.encryptedAuthToken === "string" &&
-    candidate.encryptedAuthToken.length > 0 &&
     typeof candidate.encryptedCt0 === "string" &&
-    candidate.encryptedCt0.length > 0 &&
     typeof candidate.updatedAt === "number" &&
     typeof candidate.status === "string"
   )
 }
 
+type StoredXAccountRecord = StoredXSessionRecord & { accountId: string }
+type StoredXAccounts = {
+  version: 1
+  primaryAccountId: string | null
+  accounts: StoredXAccountRecord[]
+}
+
+export type XAccountRecordStatus = XAccountStatus & { accountId: string; isPrimary: boolean }
+export type XAccountsSnapshot = {
+  accounts: XAccountRecordStatus[]
+  primaryAccountId: string | null
+}
+
+type SaveAccountInput = XSessionCredentials &
+  XSessionProfile & {
+    accountId?: string | null
+    setPrimary?: boolean
+  }
+
+function resolveStoredAccount(state: StoredXAccounts, raw: string | null) {
+  const id = normalizeXAccountId(raw)
+  if (!id) return null
+  return (
+    state.accounts.find((a) => a.accountId === id) ??
+    state.accounts.find(
+      (a) => normalizeXAccountId(a.userId) === id || normalizeXAccountId(a.userHandle) === id,
+    ) ??
+    null
+  )
+}
+
+function mergeProfile(profile: XSessionProfile, previous?: XSessionProfile): XSessionProfile {
+  return {
+    userId:
+      profile.userId === undefined ? (previous?.userId ?? null) : cleanOptionalText(profile.userId),
+    userHandle:
+      profile.userHandle === undefined
+        ? (previous?.userHandle ?? null)
+        : cleanOptionalText(profile.userHandle)?.replace(/^@+/, "") || null,
+    userName:
+      profile.userName === undefined
+        ? (previous?.userName ?? null)
+        : cleanOptionalText(profile.userName),
+    userAvatar:
+      profile.userAvatar === undefined
+        ? (previous?.userAvatar ?? null)
+        : cleanOptionalText(profile.userAvatar),
+  }
+}
+
+function withoutAccount({ accountId, isPrimary, ...status }: XAccountRecordStatus): XAccountStatus {
+  return status
+}
+
 export interface XSessionStore {
-  saveSession: (input: XSessionCredentials & XSessionProfile) => XAccountStatus
+  listAccounts: () => XAccountRecordStatus[]
+  getAccountsSnapshot: () => XAccountsSnapshot
+  getAccount: (accountId?: string | null) => XAccountRecordStatus | null
+  saveAccount: (input: SaveAccountInput) => XAccountRecordStatus
+  setPrimaryAccount: (accountId: string) => XAccountsSnapshot
+  removeAccount: (accountId: string) => XAccountsSnapshot
+  reconcileAccountProfile: (
+    accountId: string,
+    profile: XSessionProfile,
+  ) => XAccountRecordStatus | null
+  saveSession: (input: SaveAccountInput) => XAccountStatus
   saveFromCookieHeader: (cookieInput: string, profile?: XSessionProfile) => XAccountStatus
-  getSession: () => XSessionRecord | null
-  getStatus: () => XAccountStatus
-  updateProfile: (profile: XSessionProfile) => XAccountStatus | null
+  getSession: (
+    accountId?: string | null,
+  ) => (XSessionRecord & { accountId: string; isPrimary: boolean }) | null
+  getStatus: (accountId?: string | null) => XAccountStatus
+  updateProfile: (
+    profile: XSessionProfile,
+    options?: { accountId?: string | null },
+  ) => XAccountStatus | null
   markStatus: (
     status: Exclude<XSessionStatus, "disconnected">,
     options?: {
+      accountId?: string | null
       lastError?: string | null
       rateLimitResetAt?: number | null
       secretsToRedact?: Partial<XSessionCredentials>
     },
   ) => XAccountStatus | null
-  clearSession: () => void
+  clearSession: (accountId?: string | null) => void
 }
 
 export function createXSessionStore(deps: XSessionRuntimeDeps = {}): XSessionStore {
@@ -157,15 +228,50 @@ export function createXSessionStore(deps: XSessionRuntimeDeps = {}): XSessionSto
 
   const getDynamicStore = () => resolveRuntime().store as unknown as DynamicStore
 
-  const readStored = (): StoredXSessionRecord | null => {
-    const raw = getDynamicStore().get(X_SESSION_STORE_KEY)
-    return isStoredXSessionRecord(raw) ? raw : null
+  const writeStored = (state: StoredXAccounts) => {
+    const store = getDynamicStore()
+    if (state.accounts.length === 0) {
+      store.delete(X_SESSION_STORE_KEY)
+      store.delete(X_ACCOUNTS_STORE_KEY)
+      return
+    }
+    const { accountId, ...legacy } = state.accounts.find(
+      (a) => a.accountId === state.primaryAccountId,
+    )!
+    store.set(X_ACCOUNTS_STORE_KEY, state)
+    store.set(X_SESSION_STORE_KEY, legacy)
   }
 
-  const writeStored = (record: StoredXSessionRecord) => {
-    getDynamicStore().set(X_SESSION_STORE_KEY, record)
+  const readStored = (): StoredXAccounts => {
+    const store = getDynamicStore()
+    const raw = store.get(X_ACCOUNTS_STORE_KEY) as StoredXAccounts | undefined
+    if (raw !== undefined) {
+      if (
+        raw?.version !== 1 ||
+        !Array.isArray(raw.accounts) ||
+        !raw.accounts.every(
+          (a) => isStoredXSessionRecord(a) && normalizeXAccountId(a.accountId) === a.accountId,
+        ) ||
+        !raw.accounts.some((a) => a.accountId === raw.primaryAccountId)
+      ) {
+        throw new Error("X 账号配置无效")
+      }
+      return { ...raw, accounts: [...raw.accounts] }
+    }
+    const legacy = store.get(X_SESSION_STORE_KEY)
+    if (!isStoredXSessionRecord(legacy)) return { version: 1, primaryAccountId: null, accounts: [] }
+    const accountId =
+      normalizeXAccountId(legacy.userId) ?? normalizeXAccountId(legacy.userHandle) ?? "primary"
+    const state: StoredXAccounts = {
+      version: 1,
+      primaryAccountId: accountId,
+      accounts: [{ ...legacy, accountId }],
+    }
+    writeStored(state)
+    return state
   }
 
+  let counter = 0
   const encrypt = (plain: string): string => {
     const runtime = resolveRuntime()
     if (!runtime.isSecretEncryptionAvailable()) {
@@ -228,45 +334,116 @@ export function createXSessionStore(deps: XSessionRuntimeDeps = {}): XSessionSto
     }
   }
 
+  const accountStatus = (
+    state: StoredXAccounts,
+    account: StoredXAccountRecord,
+  ): XAccountRecordStatus => ({
+    ...toAccountStatus(account),
+    accountId: account.accountId,
+    isPrimary: account.accountId === state.primaryAccountId,
+  })
+
+  const snapshot = (state: StoredXAccounts): XAccountsSnapshot => ({
+    primaryAccountId: state.primaryAccountId,
+    accounts: state.accounts.map((a) => accountStatus(state, a)),
+  })
+
+  const reconcile = (accountId: string | null | undefined, profile: XSessionProfile) => {
+    const state = readStored()
+    const target = resolveStoredAccount(state, accountId ?? state.primaryAccountId)
+    if (!target) return null
+    const id = normalizeXAccountId(profile.userId)
+    const other =
+      id &&
+      state.accounts.find(
+        (a) => a !== target && (a.accountId === id || normalizeXAccountId(a.userId) === id),
+      )
+    const destination = other || target
+    const next: StoredXAccountRecord = {
+      ...target,
+      ...mergeProfile(profile, destination),
+      accountId:
+        !other && id && (!target.userId || target.accountId.startsWith("acct_"))
+          ? id
+          : destination.accountId,
+      status: "connected",
+      lastError: null,
+      rateLimitResetAt: null,
+      updatedAt: now(),
+    }
+    state.accounts[state.accounts.indexOf(destination)] = next
+    if (other) state.accounts.splice(state.accounts.indexOf(target), 1)
+    if (state.primaryAccountId === target.accountId) state.primaryAccountId = next.accountId
+    writeStored(state)
+    return accountStatus(state, next)
+  }
+
   return {
-    saveSession(input) {
+    getAccountsSnapshot() {
+      return snapshot(readStored())
+    },
+    listAccounts() {
+      return this.getAccountsSnapshot().accounts
+    },
+    getAccount(accountId) {
+      const state = readStored()
+      const account = resolveStoredAccount(state, accountId ?? state.primaryAccountId)
+      return account && accountStatus(state, account)
+    },
+
+    saveAccount(input) {
       const authToken = cleanSecretToken(input.authToken, "auth_token")
       const ct0 = cleanSecretToken(input.ct0, "ct0")
-      const existing = readStored()
+      const state = readStored()
+      const { accounts } = state
+      const profile = mergeProfile(input)
+      const id = normalizeXAccountId(profile.userId)
+      const handle = normalizeXAccountId(profile.userHandle)
+      let existing = input.accountId == null ? null : resolveStoredAccount(state, input.accountId)
+      if (existing?.userId && profile.userId && normalizeXAccountId(existing.userId) !== id) {
+        existing = null
+      }
+      if (!existing && id) {
+        existing =
+          accounts.find((a) => a.accountId === id || normalizeXAccountId(a.userId) === id) ?? null
+      }
+      if (!existing && handle) {
+        existing =
+          accounts.find(
+            (a) =>
+              normalizeXAccountId(a.userHandle) === handle &&
+              (!id || !a.userId || normalizeXAccountId(a.userId) === id),
+          ) ?? null
+      }
+      if (!existing && !profile.userId && !profile.userHandle) {
+        existing = accounts.find((a) => !a.userId && !a.userHandle) ?? null
+      }
 
-      const nextUserId = cleanOptionalText(input.userId)
-      const nextUserHandle = cleanOptionalText(input.userHandle)?.replace(/^@+/, "") || null
-      const isAccountSwitch = Boolean(
-        existing &&
-        ((nextUserId && existing.userId && nextUserId !== existing.userId) ||
-          (nextUserHandle &&
-            existing.userHandle &&
-            nextUserHandle.toLowerCase() !== existing.userHandle.toLowerCase())),
-      )
-      const fallbackProfile = isAccountSwitch ? null : existing
-
-      const record: StoredXSessionRecord = {
+      let accountId = existing?.accountId ?? id ?? handle
+      while (!accountId || (!existing && accounts.some((a) => a.accountId === accountId))) {
+        accountId = `acct_${now().toString(36)}_${counter++}`
+      }
+      const record: StoredXAccountRecord = {
+        accountId,
+        ...mergeProfile(input, existing ?? undefined),
         encryptedAuthToken: encrypt(authToken),
         encryptedCt0: encrypt(ct0),
-        userId: input.userId !== undefined ? nextUserId : (fallbackProfile?.userId ?? null),
-        userHandle:
-          input.userHandle !== undefined ? nextUserHandle : (fallbackProfile?.userHandle ?? null),
-        userName:
-          input.userName !== undefined
-            ? cleanOptionalText(input.userName)
-            : (fallbackProfile?.userName ?? null),
-        userAvatar:
-          input.userAvatar !== undefined
-            ? cleanOptionalText(input.userAvatar)
-            : (fallbackProfile?.userAvatar ?? null),
         updatedAt: now(),
         lastError: null,
         status: "connected",
         rateLimitResetAt: null,
       }
+      if (existing) accounts[accounts.indexOf(existing)] = record
+      else accounts.push(record)
+      if (!state.primaryAccountId || input.setPrimary === true) {
+        state.primaryAccountId = record.accountId
+      }
+      writeStored(state)
+      return accountStatus(state, record)
+    },
 
-      writeStored(record)
-      return toAccountStatus(record)
+    saveSession(input) {
+      return withoutAccount(this.saveAccount(input))
     },
 
     saveFromCookieHeader(cookieInput, profile) {
@@ -281,8 +458,9 @@ export function createXSessionStore(deps: XSessionRuntimeDeps = {}): XSessionSto
       })
     },
 
-    getSession() {
-      const stored = readStored()
+    getSession(accountId) {
+      const state = readStored()
+      const stored = resolveStoredAccount(state, accountId ?? state.primaryAccountId)
       if (!stored) return null
 
       let authToken: string
@@ -291,25 +469,15 @@ export function createXSessionStore(deps: XSessionRuntimeDeps = {}): XSessionSto
         authToken = decrypt(stored.encryptedAuthToken)
         ct0 = decrypt(stored.encryptedCt0)
       } catch (error) {
-        writeStored({
-          ...stored,
-          status: "expired",
-          lastError: "X 登录凭据无法解密，请重新登录",
-          rateLimitResetAt: null,
-          updatedAt: now(),
-        })
-        throw new XAuthExpiredError("X 登录凭据无法解密，请重新登录", { cause: error })
+        const lastError = "X 登录凭据无法解密，请重新登录"
+        this.markStatus("expired", { accountId: stored.accountId, lastError })
+        throw new XAuthExpiredError(lastError, { cause: error })
       }
 
       if (!authToken || !ct0) {
-        writeStored({
-          ...stored,
-          status: "expired",
-          lastError: "X 登录凭据为空或已损坏，请重新登录",
-          rateLimitResetAt: null,
-          updatedAt: now(),
-        })
-        throw new XAuthExpiredError("X 登录凭据为空或已损坏，请重新登录")
+        const lastError = "X 登录凭据为空或已损坏，请重新登录"
+        this.markStatus("expired", { accountId: stored.accountId, lastError })
+        throw new XAuthExpiredError(lastError)
       }
 
       // Best-effort migration of any legacy non-v1 ciphertext into local v1 AES-256-GCM format.
@@ -318,11 +486,12 @@ export function createXSessionStore(deps: XSessionRuntimeDeps = {}): XSessionSto
         !isLocalSecretCipher(stored.encryptedCt0)
       ) {
         try {
-          writeStored({
+          state.accounts[state.accounts.indexOf(stored)] = {
             ...stored,
             encryptedAuthToken: encrypt(authToken),
             encryptedCt0: encrypt(ct0),
-          })
+          }
+          writeStored(state)
         } catch {
           // Never interrupt a valid read if re-encryption fails.
         }
@@ -332,6 +501,8 @@ export function createXSessionStore(deps: XSessionRuntimeDeps = {}): XSessionSto
       return {
         authToken,
         ct0,
+        accountId: stored.accountId,
+        isPrimary: stored.accountId === state.primaryAccountId,
         userId: statusView.userId,
         userHandle: statusView.userHandle,
         userName: statusView.userName,
@@ -343,39 +514,21 @@ export function createXSessionStore(deps: XSessionRuntimeDeps = {}): XSessionSto
       }
     },
 
-    getStatus() {
-      return toAccountStatus(readStored())
+    getStatus(accountId) {
+      const state = readStored()
+      return toAccountStatus(resolveStoredAccount(state, accountId ?? state.primaryAccountId))
     },
 
-    updateProfile(profile) {
-      const stored = readStored()
-      if (!stored) return null
-      const next: StoredXSessionRecord = {
-        ...stored,
-        userId:
-          profile.userId !== undefined
-            ? cleanOptionalText(profile.userId)
-            : (stored.userId ?? null),
-        userHandle:
-          profile.userHandle !== undefined
-            ? cleanOptionalText(profile.userHandle)?.replace(/^@+/, "") || null
-            : (stored.userHandle ?? null),
-        userName:
-          profile.userName !== undefined
-            ? cleanOptionalText(profile.userName)
-            : (stored.userName ?? null),
-        userAvatar:
-          profile.userAvatar !== undefined
-            ? cleanOptionalText(profile.userAvatar)
-            : (stored.userAvatar ?? null),
-        updatedAt: now(),
-      }
-      writeStored(next)
-      return toAccountStatus(next)
+    reconcileAccountProfile: reconcile,
+
+    updateProfile(profile, options) {
+      const record = reconcile(options?.accountId, profile)
+      return record && withoutAccount(record)
     },
 
     markStatus(status, options) {
-      const stored = readStored()
+      const state = readStored()
+      const stored = resolveStoredAccount(state, options?.accountId ?? state.primaryAccountId)
       if (!stored) return null
 
       const sanitizedError =
@@ -385,7 +538,7 @@ export function createXSessionStore(deps: XSessionRuntimeDeps = {}): XSessionSto
             : null
           : (stored.lastError ?? null)
 
-      const next: StoredXSessionRecord = {
+      const next: StoredXAccountRecord = {
         ...stored,
         status,
         lastError: status === "connected" ? null : sanitizedError,
@@ -395,14 +548,43 @@ export function createXSessionStore(deps: XSessionRuntimeDeps = {}): XSessionSto
             : null,
         updatedAt: now(),
       }
-      writeStored(next)
+      state.accounts[state.accounts.indexOf(stored)] = next
+      writeStored(state)
       return toAccountStatus(next)
     },
 
-    clearSession() {
-      getDynamicStore().delete(X_SESSION_STORE_KEY)
+    setPrimaryAccount(accountId) {
+      const state = readStored()
+      const target = resolveStoredAccount(state, accountId)
+      if (!target) throw new XNotConnectedError("未找到指定的 X 账号")
+      state.primaryAccountId = target.accountId
+      writeStored(state)
+      return snapshot(state)
+    },
+
+    removeAccount(accountId) {
+      const state = readStored()
+      const target = resolveStoredAccount(state, accountId)
+      if (!target) return snapshot(state)
+      state.accounts.splice(state.accounts.indexOf(target), 1)
+      if (target.accountId === state.primaryAccountId) {
+        state.primaryAccountId = state.accounts[0]?.accountId ?? null
+      }
+      writeStored(state)
+      return snapshot(state)
+    },
+
+    clearSession(accountId) {
+      if (accountId != null) this.removeAccount(accountId)
+      else writeStored({ version: 1, accounts: [], primaryAccountId: null })
     },
   }
+}
+
+export function resolveXReadAccountId(store: XSessionStore): string | undefined {
+  const primary = store.getAccount()
+  if (primary?.status === "connected") return primary.accountId
+  return store.listAccounts().find((a) => a.status === "connected")?.accountId
 }
 
 export const xSessionStore = createXSessionStore()

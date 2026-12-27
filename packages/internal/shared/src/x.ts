@@ -5,19 +5,17 @@ export const X_TIMELINE_FOLLOWING_URL = "x://timeline/following" as const
 export const X_TIMELINE_FOR_YOU_URL = "x://timeline/for-you" as const
 export const X_BOOKMARKS_URL = "x://bookmarks" as const
 
-export type XSourceUrl =
-  | typeof X_TIMELINE_FOLLOWING_URL
-  | typeof X_TIMELINE_FOR_YOU_URL
-  | typeof X_BOOKMARKS_URL
-  | `x://list/${string}`
-  | `x://user/${string}`
+type AccountUrl<T extends string> = T | `${T}?account=${string}`
 
-export type ParsedXSource =
-  | { kind: "following"; url: typeof X_TIMELINE_FOLLOWING_URL }
-  | { kind: "for-you"; url: typeof X_TIMELINE_FOR_YOU_URL }
-  | { kind: "bookmarks"; url: typeof X_BOOKMARKS_URL }
+export type XSourceUrl = ParsedXSource["url"]
+
+export type ParsedXSource = { accountId?: string } & (
+  | { kind: "following"; url: AccountUrl<typeof X_TIMELINE_FOLLOWING_URL> }
+  | { kind: "for-you"; url: AccountUrl<typeof X_TIMELINE_FOR_YOU_URL> }
+  | { kind: "bookmarks"; url: AccountUrl<typeof X_BOOKMARKS_URL> }
   | { kind: "list"; listId: string; url: `x://list/${string}` }
   | { kind: "user"; handle: string; url: `x://user/${string}` }
+)
 
 export type XAccountConnectionState =
   | "disconnected"
@@ -117,20 +115,41 @@ export function normalizeXListId(raw: string): string | null {
   return cleaned
 }
 
-export function buildXTimelineUrl(kind: "following" | "for-you"): XSourceUrl {
-  return kind === "following" ? X_TIMELINE_FOLLOWING_URL : X_TIMELINE_FOR_YOU_URL
+export function normalizeXAccountId(raw: string | null | undefined): string | null {
+  const id = typeof raw === "string" ? raw.trim().toLowerCase() : ""
+  return /^[a-z0-9_.-]{1,64}$/.test(id) ? id : null
 }
 
-export function buildXBookmarksUrl(): typeof X_BOOKMARKS_URL {
-  return X_BOOKMARKS_URL
+export function xAccountQuery(accountId?: string | null): "" | `?account=${string}` {
+  if (accountId == null) return ""
+  const id = normalizeXAccountId(accountId)
+  if (!id) throw new Error("Invalid X account ID")
+  return `?account=${id}`
 }
 
-export function buildXListUrl(listId: string): `x://list/${string}` {
+export function parseXAccountQuery(params: URLSearchParams): { accountId?: string } | null {
+  if (params.size === 0) return {}
+  const accountId = normalizeXAccountId(params.get("account"))
+  return params.size === 1 && accountId ? { accountId } : null
+}
+
+export function buildXTimelineUrl<K extends "following" | "for-you">(
+  kind: K,
+  accountId?: string | null,
+): AccountUrl<`x://timeline/${K}`> {
+  return `x://timeline/${kind}${xAccountQuery(accountId)}`
+}
+
+export function buildXBookmarksUrl(accountId?: string | null): AccountUrl<typeof X_BOOKMARKS_URL> {
+  return `${X_BOOKMARKS_URL}${xAccountQuery(accountId)}`
+}
+
+export function buildXListUrl(listId: string, accountId?: string | null): `x://list/${string}` {
   const normalized = normalizeXListId(listId)
   if (!normalized) {
     throw new Error(`Invalid X list ID: ${listId}`)
   }
-  return `x://list/${normalized}`
+  return `x://list/${normalized}${xAccountQuery(accountId)}`
 }
 
 export function buildXUserUrl(handle: string): `x://user/${string}` {
@@ -146,7 +165,15 @@ export function parseXSourceUrl(url: string | null | undefined): ParsedXSource |
   const trimmed = url.trim()
   if (!/^x:\/\//i.test(trimmed)) return null
 
-  const rest = trimmed.slice(X_URL_SCHEME.length).replace(/\/+$/, "")
+  if (trimmed.includes("#")) return null
+  const queryStart = trimmed.indexOf("?")
+  const account = parseXAccountQuery(
+    new URLSearchParams(queryStart === -1 ? "" : trimmed.slice(queryStart)),
+  )
+  if (!account) return null
+  const rest = trimmed
+    .slice(X_URL_SCHEME.length, queryStart === -1 ? undefined : queryStart)
+    .replace(/\/+$/, "")
   const segments = rest.split("/").filter(Boolean)
   if (segments.length === 0) return null
 
@@ -154,25 +181,29 @@ export function parseXSourceUrl(url: string | null | undefined): ParsedXSource |
   if (head === "timeline" && segments.length === 2) {
     const sub = segments[1]!.toLowerCase()
     if (sub === "following") {
-      return { kind: "following", url: X_TIMELINE_FOLLOWING_URL }
+      return {
+        kind: "following",
+        url: buildXTimelineUrl("following", account.accountId),
+        ...account,
+      }
     }
-    if (sub === "for-you") {
-      return { kind: "for-you", url: X_TIMELINE_FOR_YOU_URL }
+    if (sub === "for-you" || sub === "for_you" || sub === "foryou") {
+      return { kind: "for-you", url: buildXTimelineUrl("for-you", account.accountId), ...account }
     }
     return null
   }
 
   if (head === "bookmarks" && segments.length === 1) {
-    return { kind: "bookmarks", url: X_BOOKMARKS_URL }
+    return { kind: "bookmarks", url: buildXBookmarksUrl(account.accountId), ...account }
   }
 
   if (head === "list" && segments.length === 2) {
     const listId = normalizeXListId(segments[1]!)
     if (!listId) return null
-    return { kind: "list", listId, url: `x://list/${listId}` }
+    return { kind: "list", listId, url: buildXListUrl(listId, account.accountId), ...account }
   }
 
-  if (head === "user" && segments.length === 2) {
+  if (head === "user" && !account.accountId && segments.length === 2) {
     const handle = normalizeXHandle(segments[1]!)
     if (!handle) return null
     return { kind: "user", handle, url: `x://user/${handle}` }

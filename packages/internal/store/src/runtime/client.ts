@@ -31,6 +31,7 @@ import type {
   RuntimeVocabListInput,
   RuntimeVocabListPageResult,
   RuntimeVocabLookupResult,
+  RuntimeXAccountsListResult,
   RuntimeXAccountStatus,
   RuntimeXArticleHydrateResult,
   RuntimeXFetchEntryArticleOptions,
@@ -149,7 +150,13 @@ const requireIpc = (): IpcRendererLike => {
   return ipc
 }
 
+function xAccountQuery(options?: { accountId?: string | null }) {
+  return options?.accountId == null ? "" : `?accountId=${encodeURIComponent(options.accountId)}`
+}
+
 const DEFAULT_DISCONNECTED_X_STATUS: RuntimeXAccountStatus = {
+  accountId: null,
+  isPrimary: false,
   connected: false,
   state: "disconnected",
   status: "disconnected",
@@ -1403,23 +1410,73 @@ export const runtimeClient = {
   },
 
   x: {
-    async getAccountStatus(): Promise<RuntimeXAccountStatus> {
+    async listAccounts(): Promise<RuntimeXAccountsListResult> {
       if (getRuntimeEnv().isRemote) {
-        const { data } = await apiJsonRequest<{ data: RuntimeXAccountStatus }>("/api/x/status")
+        const { data } = await apiJsonRequest<{ data: RuntimeXAccountsListResult }>(
+          "/api/x/accounts",
+        )
+        return data
+      }
+      return (await requireIpc().invoke("x.listAccounts")) as RuntimeXAccountsListResult
+    },
+
+    async setPrimaryAccount(accountId: string): Promise<RuntimeXAccountsListResult> {
+      if (getRuntimeEnv().isRemote) {
+        const { data } = await apiJsonRequest<{ data: RuntimeXAccountsListResult }>(
+          "/api/x/accounts/primary",
+          {
+            method: "POST",
+            body: JSON.stringify({ accountId }),
+          },
+        )
+        return data
+      }
+      return (await requireIpc().invoke("x.setPrimaryAccount", {
+        accountId,
+      })) as RuntimeXAccountsListResult
+    },
+
+    async removeAccount(accountId: string): Promise<RuntimeXAccountsListResult> {
+      if (getRuntimeEnv().isRemote) {
+        const { data } = await apiJsonRequest<{ ok: true; data: RuntimeXAccountsListResult }>(
+          `/api/x/accounts/${encodeURIComponent(accountId)}`,
+          { method: "DELETE" },
+        )
+        return data
+      }
+      return (await requireIpc().invoke("x.removeAccount", {
+        accountId,
+      })) as RuntimeXAccountsListResult
+    },
+
+    async getAccountStatus(options?: {
+      accountId?: string | null
+    }): Promise<RuntimeXAccountStatus> {
+      if (getRuntimeEnv().isRemote) {
+        const { data } = await apiJsonRequest<{ data: RuntimeXAccountStatus }>(
+          `/api/x/status${xAccountQuery(options)}`,
+        )
         return data
       }
       const ipc = getIpc()
       if (!ipc) return DEFAULT_DISCONNECTED_X_STATUS
-      return (await ipc.invoke("x.getAccountStatus")) as RuntimeXAccountStatus
+      return (await ipc.invoke(
+        "x.getAccountStatus",
+        ...(options ? [options] : []),
+      )) as RuntimeXAccountStatus
     },
 
     async openLoginWindow(options?: {
+      accountId?: string | null
       clearExistingCookies?: boolean
     }): Promise<RuntimeXLoginWindowResult> {
       if (getRuntimeEnv().isRemote) {
         throw new Error("Interactive X login window is only available on Desktop")
       }
-      return (await requireIpc().invoke("x.openLoginWindow", options)) as RuntimeXLoginWindowResult
+      return (await requireIpc().invoke(
+        "x.openLoginWindow",
+        ...(options ? [options] : []),
+      )) as RuntimeXLoginWindowResult
     },
 
     async saveSession(input: RuntimeXSaveSessionInput): Promise<RuntimeXAccountStatus> {
@@ -1433,25 +1490,33 @@ export const runtimeClient = {
       return (await requireIpc().invoke("x.saveSession", input)) as RuntimeXAccountStatus
     },
 
-    async clearSession(): Promise<RuntimeXAccountStatus> {
+    async clearSession(options?: { accountId?: string | null }): Promise<RuntimeXAccountStatus> {
       if (getRuntimeEnv().isRemote) {
         const res = await apiJsonRequest<{ ok: boolean; data?: RuntimeXAccountStatus }>(
-          "/api/x/session",
+          `/api/x/session${xAccountQuery(options)}`,
           { method: "DELETE" },
         )
         return res.data ?? DEFAULT_DISCONNECTED_X_STATUS
       }
-      return (await requireIpc().invoke("x.clearSession")) as RuntimeXAccountStatus
+      return (await requireIpc().invoke(
+        "x.clearSession",
+        ...(options ? [options] : []),
+      )) as RuntimeXAccountStatus
     },
 
-    async listUserLists(): Promise<RuntimeXListSummary[]> {
+    async listUserLists(options?: { accountId?: string | null }): Promise<RuntimeXListSummary[]> {
       if (getRuntimeEnv().isRemote) {
-        const { data } = await apiJsonRequest<{ data: RuntimeXListSummary[] }>("/api/x/lists")
+        const { data } = await apiJsonRequest<{ data: RuntimeXListSummary[] }>(
+          `/api/x/lists${xAccountQuery(options)}`,
+        )
         return data ?? []
       }
       const ipc = getIpc()
       if (!ipc) return []
-      return (await ipc.invoke("x.listUserLists")) as RuntimeXListSummary[]
+      return (await ipc.invoke(
+        "x.listUserLists",
+        ...(options ? [options] : []),
+      )) as RuntimeXListSummary[]
     },
 
     async previewSource(

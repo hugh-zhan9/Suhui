@@ -184,12 +184,22 @@ export type RuntimePickAndImportDictionaryPackResult =
   | { canceled: false; pack: RuntimeDictionaryPackStatus }
 
 export interface RuntimeXAccountStatus extends XAccountStatus {
+  accountId?: string | null
+  isPrimary?: boolean
   status: XAccountConnectionState
   userId?: string | null
   rateLimitResetAt: number | null
 }
 
+export type RuntimeXAccountItem = RuntimeXAccountStatus & { accountId: string; isPrimary: boolean }
+export type RuntimeXAccountsListResult = {
+  accounts: RuntimeXAccountItem[]
+  primaryAccountId: string | null
+}
+
 export interface RuntimeXSaveSessionInput {
+  accountId?: string | null
+  setPrimary?: boolean
   authToken?: string
   ct0?: string
   cookieHeader?: string
@@ -249,6 +259,7 @@ export interface RuntimeXArticleHydrateResult {
 }
 
 export interface RuntimeXUnfollowUserInput {
+  accountId?: string | null
   userId?: string
   screenName?: string
 }
@@ -263,6 +274,7 @@ export interface RuntimeXUnfollowResult {
 
 export interface RuntimeXPreviewSourceResult {
   descriptor: {
+    accountId?: string
     kind: "following" | "for_you" | "bookmarks" | "list" | "user"
     canonicalUrl: string
     webUrl: string

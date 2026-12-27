@@ -133,6 +133,18 @@ describe("x:// 源的去重键与身份隔离", () => {
     expect(normalizeFeedUrlForDedup("x://list/123456/")).toBe("x://list/123456")
   })
 
+  it("同一时间线在不同账号和未绑定订阅之间保留独立身份", () => {
+    const siteUrl = "https://x.com/home"
+    const existing = [{ id: "following-a", url: "x://timeline/following?account=alice", siteUrl }]
+    expect(findDuplicateFeed(existing, "x://timeline/following/?account=ALICE", siteUrl)?.id).toBe(
+      "following-a",
+    )
+    expect(
+      findDuplicateFeed(existing, "x://timeline/following?account=bob", siteUrl),
+    ).toBeUndefined()
+    expect(findDuplicateFeed(existing, "x://timeline/following", siteUrl)).toBeUndefined()
+  })
+
   it("不同 X 内容源即使共享相同 siteUrl 也绝不合并去重", () => {
     const existing = [
       { id: "f-following", url: "x://timeline/following", siteUrl: "https://x.com/home" },

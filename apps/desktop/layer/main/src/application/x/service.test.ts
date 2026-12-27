@@ -258,6 +258,8 @@ describe("XApplicationService", () => {
 
       const status = await service.saveSession({ authToken, ct0 })
       expect(status).toEqual({
+        accountId: "9001",
+        isPrimary: true,
         connected: true,
         status: "connected",
         state: "connected",
@@ -281,6 +283,127 @@ describe("XApplicationService", () => {
         state: "disconnected",
         userHandle: null,
       })
+    })
+
+    it("verifies only newly saved credentials, merges a second login and labels the bound feed", async () => {
+      const fetchMock = vi.fn<XFetch>(async (url, init) => {
+        expect(new Headers(init.headers).get("x-csrf-token")).toBe("new_bob_csrf")
+        if (url.endsWith("/account/settings.json")) return jsonResponse({ screen_name: "bob" })
+        if (url.includes("/UserByScreenName"))
+          return jsonResponse({
+            data: {
+              user: {
+                result: {
+                  __typename: "User",
+                  rest_id: "222",
+                  legacy: {
+                    screen_name: "bob",
+                    name: "Bob",
+                    profile_image_url_https: "https://pbs.twimg.com/bob.jpg",
+                  },
+                },
+              },
+            },
+          })
+        return jsonResponse({ data: {} })
+      })
+      const { service, sessionStore } = setupService(fetchMock)
+      await service.saveSession({
+        userId: "111",
+        userHandle: "alice",
+        authToken: "alice_token",
+        ct0: "alice_csrf",
+        verify: false,
+      })
+      await service.saveSession({
+        userId: "222",
+        authToken: "old_bob_token",
+        ct0: "old_bob_csrf",
+        verify: false,
+      })
+      const saved = await service.saveSession({
+        cookieHeader: "auth_token=new_bob_token; ct0=new_bob_csrf",
+      })
+      expect(saved).toMatchObject({ accountId: "222", isPrimary: false, userHandle: "bob" })
+      expect(sessionStore.getSession("222")?.authToken).toBe("new_bob_token")
+      expect(service.getAccountStatus()).toMatchObject({
+        accountId: "111",
+        isPrimary: true,
+        userHandle: "alice",
+      })
+      expect(service.listAccounts().accounts.map((a) => a.accountId)).toEqual(["111", "222"])
+      const preview = await service.fetchFeedEntries("x://timeline/following?account=222")
+      expect(preview.feed).toMatchObject({
+        title: "X · Following (@bob)",
+        image: "https://pbs.twimg.com/bob.jpg",
+      })
+      expect(fetchMock).toHaveBeenCalledTimes(3)
+      expect(service.setPrimaryAccount("bob").primaryAccountId).toBe("222")
+      expect(service.removeAccount("222").primaryAccountId).toBe("111")
+      expect(service.getAccountStatus("222")).toMatchObject({
+        accountId: null,
+        isPrimary: false,
+        state: "disconnected",
+      })
+    })
+
+    it("uses the entry feed binding for replies and articles, and only switches accounts for unbound reads", async () => {
+      raw.exec(`INSERT INTO feeds (id,url) VALUES ('feed-1','x://list/42?account=222');
+        INSERT INTO entries (id,feed_id,guid,title,inserted_at,published_at) VALUES ('entry-1','feed-1','x:tweet:123','Post',1760000000000,1760000000000)`)
+      const { client, sessionStore } = setupService(vi.fn<XFetch>())
+      sessionStore.saveAccount({ userId: "111", authToken: "alice_token", ct0: "alice_csrf" })
+      sessionStore.saveAccount({ userId: "222", authToken: "bob_token", ct0: "bob_csrf" })
+      const getFeedById = vi.fn(
+        async (id: string) =>
+          raw.prepare("SELECT url FROM feeds WHERE id=?").get(id) as { url: string },
+      )
+      const service = createXApplicationService({
+        client,
+        sessionStore,
+        feedService: { getFeedById },
+      })
+      const replies = vi.spyOn(client, "fetchTweetReplies").mockRejectedValue(new Error("offline"))
+      const article = vi.spyOn(client, "fetchArticleByTweetId").mockResolvedValue(null)
+      await expect(service.fetchEntryArticle("entry-1")).rejects.toMatchObject({
+        code: "X_ARTICLE_NOT_FOUND",
+      })
+      expect(article).toHaveBeenCalledWith("123", { accountId: "222" })
+      await expect(service.fetchEntryReplies("entry-1", { forceRefresh: true })).rejects.toThrow(
+        "offline",
+      )
+      expect(replies).toHaveBeenCalledWith("123", { accountId: "222" })
+      raw.exec("UPDATE feeds SET url='x://user/alice' WHERE id='feed-1'")
+      sessionStore.markStatus("rate_limited", {
+        accountId: "111",
+        rateLimitResetAt: nowMs + 60_000,
+      })
+      await expect(service.fetchEntryArticle("entry-1")).rejects.toMatchObject({
+        code: "X_ARTICLE_NOT_FOUND",
+      })
+      expect(article).toHaveBeenLastCalledWith("123", { accountId: "222" })
+      expect(getFeedById).toHaveBeenCalledWith("feed-1")
+    })
+
+    it("isolates unfollow cooldown and auth failures by account", async () => {
+      const fetchMock = vi
+        .fn<XFetch>()
+        .mockResolvedValueOnce(new Response("Unauthorized", { status: 401 }))
+        .mockResolvedValueOnce(jsonResponse({ id_str: "999", screen_name: "someone" }))
+      const { service, sessionStore } = setupService(fetchMock)
+      sessionStore.saveAccount({ userId: "111", authToken: "alice_token", ct0: "alice_csrf" })
+      sessionStore.saveAccount({ userId: "222", authToken: "bob_token", ct0: "bob_csrf" })
+      await expect(service.unfollowUser({ accountId: " ", userId: "999" })).rejects.toMatchObject({
+        code: "X_INVALID_SOURCE",
+        statusCode: 400,
+      })
+      await expect(service.unfollowUser({ accountId: "222", userId: "999" })).rejects.toThrow(
+        XAuthExpiredError,
+      )
+      expect(service.getAccountStatus("222").status).toBe("expired")
+      await expect(service.unfollowUser({ userId: "999" })).resolves.toMatchObject({ ok: true })
+      expect(
+        fetchMock.mock.calls.map(([, init]) => new Headers(init.headers).get("x-csrf-token")),
+      ).toEqual(["bob_csrf", "alice_csrf"])
     })
 
     it("supports cookieHeader fallback and stays connected when offline during verification", async () => {
@@ -369,6 +492,16 @@ describe("XApplicationService", () => {
         isPrivate: true,
         sourceUrl: "x://list/123456",
       })
+      await service.saveSession({
+        userId: "222",
+        userHandle: "bob",
+        authToken: "bob_token",
+        ct0: "bob_csrf",
+        verify: false,
+      })
+      expect((await service.listUserLists({ accountId: "BOB" }))[0]?.sourceUrl).toBe(
+        "x://list/123456?account=222",
+      )
     })
   })
 

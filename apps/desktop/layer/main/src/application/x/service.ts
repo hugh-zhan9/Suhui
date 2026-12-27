@@ -6,6 +6,7 @@ import type {
   XAccountStatus as SharedXAccountStatus,
   XReplyItem as SharedXReplyItem,
 } from "@suhui/shared/x"
+import { eq } from "drizzle-orm"
 
 import { isReplica } from "~/application/sync/replica-config"
 import { replicaCoordinator } from "~/application/sync/replica-coordinator"
@@ -24,8 +25,8 @@ import {
   renderHydratedEntryArticleHtml,
   renderHydratedQuoteArticleInEntryHtml,
 } from "./parser"
-import type { XSessionStore } from "./session"
-import { xSessionStore } from "./session"
+import type { XAccountRecordStatus, XAccountsSnapshot, XSessionStore } from "./session"
+import { parseXCookieInput, resolveXReadAccountId, xSessionStore } from "./session"
 import type {
   XAccountStatus,
   XArticleData,
@@ -51,7 +52,13 @@ import {
   XRateLimitedError,
   XVerificationRequiredError,
 } from "./types"
-import { buildXSourceTitle, normalizeXHandle, parseXSourceUrl, parseXTweetUrl } from "./url"
+import {
+  buildXSourceTitle,
+  normalizeXAccountId,
+  normalizeXHandle,
+  parseXSourceUrl,
+  parseXTweetUrl,
+} from "./url"
 
 /**
  * Matches `FeedViewType.SocialMedia` (`1`) without importing `@follow-app/client-sdk`
@@ -72,9 +79,20 @@ const AUTO_HYDRATE_ARTICLES_CONCURRENCY = 2
 
 const X_TWEET_GUID_PATTERN = /^x:tweet:(\d{1,32})$/i
 
-export type XServiceAccountStatus = XAccountStatus & SharedXAccountStatus
+export type XServiceAccountStatus = XAccountStatus &
+  SharedXAccountStatus & {
+    accountId?: string | null
+    isPrimary?: boolean
+  }
+export type XServiceAccountItem = XServiceAccountStatus & { accountId: string; isPrimary: boolean }
+export type XAccountsListResult = {
+  accounts: XServiceAccountItem[]
+  primaryAccountId: string | null
+}
 
 export type XSaveSessionInput = {
+  accountId?: string | null
+  setPrimary?: boolean
   authToken?: string
   ct0?: string
   cookieHeader?: string
@@ -156,6 +174,9 @@ export type XApplicationServiceDeps = {
   now?: () => number
   repliesCacheTtlMs?: number
   minUnfollowIntervalMs?: number
+  feedService?: {
+    getFeedById?: (id: string) => Promise<{ url?: string | null } | null | undefined>
+  }
   entryService?: Pick<typeof EntryService, "getEntryMany" | "patch">
   replyService?: Pick<
     typeof XReplyService,
@@ -181,8 +202,14 @@ function quoteNeedsArticleHydration(quote: XQuotedTweet): boolean {
   )
 }
 
-function toSafeAccountStatus(raw: XAccountStatus): XServiceAccountStatus {
+function toSafeAccountStatus(raw: XAccountRecordStatus): XServiceAccountItem
+function toSafeAccountStatus(raw: XAccountStatus): XServiceAccountStatus
+function toSafeAccountStatus(
+  raw: XAccountStatus & Partial<XAccountRecordStatus>,
+): XServiceAccountStatus {
   return {
+    accountId: raw.accountId ?? null,
+    isPrimary: raw.isPrimary ?? false,
     connected: raw.connected,
     status: raw.status,
     state: raw.status,
@@ -195,6 +222,10 @@ function toSafeAccountStatus(raw: XAccountStatus): XServiceAccountStatus {
     rateLimitResetAt: raw.rateLimitResetAt,
     retryAfter: raw.rateLimitResetAt,
   }
+}
+
+function toAccountList(snapshot: XAccountsSnapshot): XAccountsListResult {
+  return { ...snapshot, accounts: snapshot.accounts.map((account) => toSafeAccountStatus(account)) }
 }
 
 export function buildStableXEntryId(feedId: string, rootTweetId: string): string {
@@ -277,7 +308,7 @@ function buildXFeedMetadata(
   accountStatus: XServiceAccountStatus,
   userProfile?: XUserProfile | null,
 ): XPreviewFeedMetadata {
-  const defaultTitle = buildXSourceTitle(descriptor)
+  const defaultTitle = buildXSourceTitle(descriptor, accountStatus.userHandle)
 
   if (descriptor.kind === "user") {
     const matchedAuthor = entries.find(
@@ -338,7 +369,7 @@ function buildXFeedMetadata(
     title: defaultTitle,
     description: null,
     siteUrl: descriptor.webUrl,
-    image: null,
+    image: descriptor.accountId ? accountStatus.userAvatar : null,
     defaultView: X_DEFAULT_FEED_VIEW,
   }
 }
@@ -349,8 +380,9 @@ export class XApplicationService {
   private readonly now: () => number
   private readonly repliesCacheTtlMs: number
   private readonly minUnfollowIntervalMs: number
-  private lastUnfollowAt: number | null = null
-  private unfollowInFlight = false
+  private readonly lastUnfollowAt = new Map<string, number>()
+  private readonly unfollowInFlight = new Set<string>()
+  private readonly feedService: XApplicationServiceDeps["feedService"]
   private readonly entryService: Pick<typeof EntryService, "getEntryMany" | "patch">
   private readonly replyService: Pick<
     typeof XReplyService,
@@ -371,87 +403,129 @@ export class XApplicationService {
       0,
       deps.minUnfollowIntervalMs ?? X_MIN_UNFOLLOW_INTERVAL_MS,
     )
+    this.feedService = deps.feedService ?? {
+      getFeedById: async (id) =>
+        DBManager.getDB().query.feedsTable.findFirst({
+          where: (feeds) => eq(feeds.id, id),
+          columns: { url: true },
+        }),
+    }
     this.entryService = deps.entryService ?? EntryService
     this.replyService = deps.replyService ?? XReplyService
     this.runTrackedOperation =
       deps.runTrackedOperation ?? ((task) => DBManager.runTrackedOperation(task))
   }
 
-  getAccountStatus(): XServiceAccountStatus {
-    return toSafeAccountStatus(this.sessionStore.getStatus())
+  getAccountStatus(accountId?: string | null): XServiceAccountStatus {
+    return toSafeAccountStatus(
+      this.sessionStore.getAccount(accountId) ?? this.sessionStore.getStatus(accountId),
+    )
+  }
+
+  listAccounts(): XAccountsListResult {
+    return toAccountList(this.sessionStore.getAccountsSnapshot())
+  }
+
+  setPrimaryAccount(accountId: string): XAccountsListResult {
+    return toAccountList(this.sessionStore.setPrimaryAccount(accountId))
+  }
+
+  removeAccount(accountId: string): XAccountsListResult {
+    return toAccountList(this.sessionStore.removeAccount(accountId))
+  }
+
+  private markAccountError(
+    accountId: string,
+    error: unknown,
+    secretsToRedact?: { authToken?: string; ct0?: string },
+  ) {
+    const status =
+      error instanceof XAuthExpiredError
+        ? "expired"
+        : error instanceof XVerificationRequiredError
+          ? "verification_required"
+          : error instanceof XRateLimitedError
+            ? "rate_limited"
+            : null
+    if (
+      status &&
+      error instanceof XClientError &&
+      this.sessionStore.getStatus(accountId).status === "connected"
+    ) {
+      this.sessionStore.markStatus(status, {
+        accountId,
+        lastError: error.message,
+        rateLimitResetAt: error.resetAt ?? null,
+        secretsToRedact,
+      })
+    }
+  }
+
+  async verifySavedAccount(
+    accountId: string,
+    secretsToRedact?: { authToken?: string; ct0?: string },
+  ): Promise<XServiceAccountItem> {
+    let resolvedId = accountId
+    try {
+      // fetchCurrentUserProfile reconciles provisional IDs and duplicate logins.
+      const profile = await this.client.fetchCurrentUserProfile({ accountId })
+      resolvedId = profile.id
+    } catch (error) {
+      // Offline / transient network errors leave the newly saved session connected.
+      this.markAccountError(accountId, error, secretsToRedact)
+    }
+    const record = this.sessionStore.getAccount(resolvedId)
+    if (!record) throw new XNotConnectedError("未找到指定的 X 账号")
+    return toSafeAccountStatus(record)
   }
 
   async saveSession(input: XSaveSessionInput): Promise<XServiceAccountStatus> {
     const authToken = input.authToken?.trim()
     const ct0 = input.ct0?.trim()
     const cookieHeader = input.cookieHeader?.trim()
+    const credentials =
+      authToken && ct0
+        ? { authToken, ct0, userId: input.userId }
+        : cookieHeader
+          ? parseXCookieInput(cookieHeader)
+          : null
+    if (!credentials) throw new Error("请提供 authToken 和 ct0，或粘贴包含二者的 X Cookie")
+    const saved = this.sessionStore.saveAccount({
+      ...input,
+      ...credentials,
+      userId: input.userId ?? credentials.userId ?? undefined,
+    })
+    if (input.verify === false) return toSafeAccountStatus(saved)
+    return this.verifySavedAccount(saved.accountId, {
+      authToken: credentials.authToken,
+      ct0: credentials.ct0,
+    })
+  }
 
-    if (authToken && ct0) {
-      this.sessionStore.saveSession({
-        authToken,
-        ct0,
-        userId: input.userId,
-        userHandle: input.userHandle,
-        userName: input.userName,
-        userAvatar: input.userAvatar,
-      })
-    } else if (cookieHeader) {
-      this.sessionStore.saveFromCookieHeader(cookieHeader, {
-        userId: input.userId,
-        userHandle: input.userHandle,
-        userName: input.userName,
-        userAvatar: input.userAvatar,
-      })
-    } else {
-      throw new Error("请提供 authToken 和 ct0，或粘贴包含二者的 X Cookie")
-    }
-
-    if (input.verify !== false) {
-      try {
-        const profile = await this.client.fetchCurrentUserProfile()
-        if (profile) {
-          this.sessionStore.updateProfile({
-            userId: profile.id,
-            userHandle: profile.handle,
-            userName: profile.name,
-            userAvatar: profile.avatarUrl,
-          })
-        }
-      } catch (error) {
-        if (
-          error instanceof XAuthExpiredError ||
-          error instanceof XVerificationRequiredError ||
-          error instanceof XRateLimitedError
-        ) {
-          const current = this.sessionStore.getStatus()
-          if (current.status === "connected") {
-            const nextStatus =
-              error instanceof XAuthExpiredError
-                ? "expired"
-                : error instanceof XVerificationRequiredError
-                  ? "verification_required"
-                  : "rate_limited"
-            this.sessionStore.markStatus(nextStatus, {
-              lastError: error.message,
-              rateLimitResetAt: error.resetAt ?? null,
-              secretsToRedact: { authToken, ct0 },
-            })
-          }
-        }
-        // Offline / transient network errors keep the newly saved session marked connected.
-      }
-    }
-
+  clearSession(accountId?: string | null): XServiceAccountStatus {
+    this.sessionStore.clearSession(accountId)
     return this.getAccountStatus()
   }
 
-  clearSession(): XServiceAccountStatus {
-    this.sessionStore.clearSession()
-    return this.getAccountStatus()
+  async listUserLists(options?: { accountId?: string | null }): Promise<XListSummary[]> {
+    const accountId = options?.accountId
+    const account = accountId == null ? null : this.sessionStore.getAccount(accountId)
+    if (accountId != null && !account) throw new XNotConnectedError("未找到指定的 X 账号")
+    const lists = await this.client.fetchUserLists({ accountId })
+    if (!account) return lists
+    return lists.map((item) => ({
+      ...item,
+      sourceUrl: `x://list/${item.id}?account=${account.accountId}`,
+    }))
   }
 
-  async listUserLists(): Promise<XListSummary[]> {
-    return this.client.fetchUserLists()
+  private async entryReadOptions(feedId?: string | null) {
+    if (feedId) {
+      const feed = await this.feedService?.getFeedById?.(feedId).catch(() => null)
+      const accountId = parseXSourceUrl(feed?.url)?.accountId
+      if (accountId) return { accountId }
+    }
+    return { accountId: resolveXReadAccountId(this.sessionStore) }
   }
 
   canPollSource(
@@ -473,7 +547,10 @@ export class XApplicationService {
     let userProfile: XUserProfile | null = null
     if (descriptor.kind === "user" && typeof this.client.fetchUserByScreenName === "function") {
       // Warms xClient's handle->userId cache so `fetchSource` below does not repeat this lookup.
-      userProfile = (await this.client.fetchUserByScreenName(descriptor.handle)) ?? null
+      userProfile =
+        (await this.client.fetchUserByScreenName(descriptor.handle, {
+          accountId: resolveXReadAccountId(this.sessionStore),
+        })) ?? null
     }
 
     return this.fetchDescriptorEntries(descriptor, options, userProfile)
@@ -500,6 +577,7 @@ export class XApplicationService {
 
   private async hydrateTimelineArticlesFailSoft(
     rawTweets: XNormalizedTweet[],
+    accountId?: string | null,
   ): Promise<XNormalizedTweet[] | null> {
     if (rawTweets.length === 0 || typeof this.client.fetchArticleByTweetId !== "function") {
       return null
@@ -528,7 +606,7 @@ export class XApplicationService {
         while (!stopHydrating && cursor < candidates.length) {
           const tweetId = candidates[cursor++]!
           try {
-            const detail = await this.client.fetchArticleByTweetId(tweetId)
+            const detail = await this.client.fetchArticleByTweetId(tweetId, { accountId })
             if (detail?.article) {
               hydratedByTweetId.set(tweetId, detail.article)
             }
@@ -568,13 +646,20 @@ export class XApplicationService {
     userProfile?: XUserProfile | null,
   ): Promise<XFetchSourceEntriesResult> {
     const trigger = options.trigger ?? "manual"
+    const accountId =
+      descriptor.kind === "user" ? resolveXReadAccountId(this.sessionStore) : descriptor.accountId
+    const account = this.getAccountStatus(accountId)
     const page = await this.client.fetchSource(descriptor.canonicalUrl, {
+      accountId,
       trigger,
       count: options.count,
       cursor: options.cursor,
     })
 
-    const hydratedRawTweets = await this.hydrateTimelineArticlesFailSoft(page.rawTweets)
+    const hydratedRawTweets = await this.hydrateTimelineArticlesFailSoft(
+      page.rawTweets,
+      account.accountId,
+    )
     const threadEntries = hydratedRawTweets ? mergeSelfThreads(hydratedRawTweets) : page.entries
 
     const feedId = options.feedId ?? descriptor.canonicalUrl
@@ -589,7 +674,7 @@ export class XApplicationService {
       entries.push(mapped)
     }
 
-    const feed = buildXFeedMetadata(descriptor, threadEntries, this.getAccountStatus(), userProfile)
+    const feed = buildXFeedMetadata(descriptor, threadEntries, account, userProfile)
 
     return {
       descriptor,
@@ -645,7 +730,10 @@ export class XApplicationService {
         }
       }
 
-      const detail = await this.client.fetchArticleByTweetId(quoteTweetId)
+      const detail = await this.client.fetchArticleByTweetId(
+        quoteTweetId,
+        await this.entryReadOptions(entry.feedId),
+      )
       if (!detail?.article) {
         throw new XClientError("X_ARTICLE_NOT_FOUND", "未找到引用推文对应的 X 长文内容")
       }
@@ -687,7 +775,10 @@ export class XApplicationService {
       }
     }
 
-    const detail = await this.client.fetchArticleByTweetId(tweetId)
+    const detail = await this.client.fetchArticleByTweetId(
+      tweetId,
+      await this.entryReadOptions(entry.feedId),
+    )
     if (!detail?.article) {
       throw new XClientError("X_ARTICLE_NOT_FOUND", "未找到该推文对应的 X 长文内容")
     }
@@ -786,7 +877,10 @@ export class XApplicationService {
       }
     }
 
-    const detail = await this.client.fetchTweetReplies(tweetId)
+    const detail = await this.client.fetchTweetReplies(
+      tweetId,
+      await this.entryReadOptions(entry.feedId),
+    )
     const fetchedAt = detail.fetchedAt || this.now()
     const replyItems: SharedXReplyItem[] = detail.replies.map((reply) => ({
       id: reply.id,
@@ -821,7 +915,7 @@ export class XApplicationService {
 
   /**
    * Manual-only, confirmed single-account unfollow action.
-   * Enforces single-target validation, per-service cooldown throttling, and leaves
+   * Enforces single-target validation, per-account cooldown throttling, and leaves
    * all locally stored entries/notes intact. Never called from background sync.
    */
   async unfollowUser(input: XUnfollowUserInput): Promise<XUnfollowResult> {
@@ -849,7 +943,11 @@ export class XApplicationService {
       throw new XClientError("X_INVALID_SOURCE", "请提供有效的 X 用户名或用户 ID")
     }
 
-    const status = this.sessionStore.getStatus()
+    const requestedId = normalizeXAccountId(input.accountId)
+    if (input.accountId != null && !requestedId) {
+      throw new XClientError("X_INVALID_SOURCE", "无效的 X 账号 ID", { statusCode: 400 })
+    }
+    const status = this.sessionStore.getStatus(requestedId)
     if (status.status === "disconnected") {
       throw new XNotConnectedError()
     }
@@ -879,12 +977,13 @@ export class XApplicationService {
       )
     }
 
-    const session = this.sessionStore.getSession()
+    const session = this.sessionStore.getSession(requestedId)
     if (!session) {
       throw new XNotConnectedError()
     }
 
-    if (this.unfollowInFlight) {
+    const { accountId } = session
+    if (this.unfollowInFlight.has(accountId)) {
       const nextAllowedAt = nowMs + this.minUnfollowIntervalMs
       throw new XPollThrottledError(
         "操作过于频繁，请稍后再试",
@@ -892,8 +991,9 @@ export class XApplicationService {
         this.minUnfollowIntervalMs,
       )
     }
-    if (this.lastUnfollowAt !== null && this.minUnfollowIntervalMs > 0) {
-      const nextAllowedAt = this.lastUnfollowAt + this.minUnfollowIntervalMs
+    const lastUnfollowAt = this.lastUnfollowAt.get(accountId)
+    if (lastUnfollowAt !== undefined && this.minUnfollowIntervalMs > 0) {
+      const nextAllowedAt = lastUnfollowAt + this.minUnfollowIntervalMs
       if (nowMs < nextAllowedAt) {
         throw new XPollThrottledError(
           "操作过于频繁，请稍后再试",
@@ -903,17 +1003,17 @@ export class XApplicationService {
       }
     }
 
-    this.unfollowInFlight = true
-    this.lastUnfollowAt = nowMs
+    this.unfollowInFlight.add(accountId)
+    this.lastUnfollowAt.set(accountId, nowMs)
 
     const markHealthyIfNeeded = () => {
-      const current = this.sessionStore.getStatus()
+      const current = this.sessionStore.getStatus(accountId)
       if (
         current.status !== "connected" ||
         current.lastError !== null ||
         current.rateLimitResetAt !== null
       ) {
-        this.sessionStore.markStatus("connected")
+        this.sessionStore.markStatus("connected", { accountId })
       }
     }
 
@@ -923,7 +1023,7 @@ export class XApplicationService {
       let resolvedProfile: XUserProfile | null = null
 
       if (!targetUserId && targetScreenName) {
-        resolvedProfile = await this.client.fetchUserByScreenName(targetScreenName)
+        resolvedProfile = await this.client.fetchUserByScreenName(targetScreenName, { accountId })
         if (resolvedProfile.following === false) {
           markHealthyIfNeeded()
           return {
@@ -938,10 +1038,13 @@ export class XApplicationService {
         targetScreenName = normalizeXHandle(resolvedProfile.handle) ?? targetScreenName
       }
 
-      const result = await this.client.unfollowUser({
-        ...(targetUserId ? { userId: targetUserId } : {}),
-        ...(targetScreenName ? { screenName: targetScreenName } : {}),
-      })
+      const result = await this.client.unfollowUser(
+        {
+          ...(targetUserId ? { userId: targetUserId } : {}),
+          ...(targetScreenName ? { screenName: targetScreenName } : {}),
+        },
+        { accountId },
+      )
       markHealthyIfNeeded()
       return {
         ok: true,
@@ -951,29 +1054,10 @@ export class XApplicationService {
         alreadyUnfollowed: result.alreadyUnfollowed,
       }
     } catch (error) {
-      if (
-        error instanceof XAuthExpiredError ||
-        error instanceof XVerificationRequiredError ||
-        error instanceof XRateLimitedError
-      ) {
-        const current = this.sessionStore.getStatus()
-        if (current.status === "connected") {
-          const nextStatus =
-            error instanceof XAuthExpiredError
-              ? "expired"
-              : error instanceof XVerificationRequiredError
-                ? "verification_required"
-                : "rate_limited"
-          this.sessionStore.markStatus(nextStatus, {
-            lastError: error.message,
-            rateLimitResetAt: error.resetAt ?? null,
-            secretsToRedact: { authToken: session.authToken, ct0: session.ct0 },
-          })
-        }
-      }
+      this.markAccountError(accountId, error, session)
       throw error
     } finally {
-      this.unfollowInFlight = false
+      this.unfollowInFlight.delete(accountId)
     }
   }
 }

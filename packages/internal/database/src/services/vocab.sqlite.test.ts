@@ -150,6 +150,36 @@ describe("X source URL helpers (@suhui/shared/x)", () => {
     expect(() => buildXUserUrl("home")).toThrow()
   })
 
+  it("canonicalizes account-scoped X feeds without downgrading malformed scopes", () => {
+    expect(parseXSourceUrl("x://timeline/for_you/?account=ABC")).toEqual({
+      kind: "for-you",
+      url: "x://timeline/for-you?account=abc",
+      accountId: "abc",
+    })
+    expect(isXManualOnlySource("x://timeline/for-you?account=222")).toBe(true)
+    expect(buildXTimelineUrl("following", " ABC ")).toBe("x://timeline/following?account=abc")
+    expect(buildXBookmarksUrl("ABC")).toBe("x://bookmarks?account=abc")
+    expect(buildXListUrl("42", "ABC")).toBe("x://list/42?account=abc")
+    expect(parseXSourceUrl("x://list/42///?account=ABC")).toEqual({
+      kind: "list",
+      listId: "42",
+      url: "x://list/42?account=abc",
+      accountId: "abc",
+    })
+    for (const input of [
+      "bookmarks?account=",
+      "list/42?account=a&account=a",
+      "timeline/following?x=1",
+      "timeline/for-you?account=%2F",
+      "user/alice?account=abc",
+    ]) {
+      expect(normalizeXSourceInput(`x://${input}`)).toBeNull()
+    }
+    expect(() => buildXTimelineUrl("following", "")).toThrow("Invalid X account ID")
+    expect(() => buildXListUrl("42", "@a")).toThrow("Invalid X account ID")
+    expect(() => buildXBookmarksUrl("a/b")).toThrow("Invalid X account ID")
+  })
+
   it("marks only For You as manual-only", () => {
     expect(isXManualOnlySource(X_TIMELINE_FOR_YOU_URL)).toBe(true)
     expect(isXManualOnlySource(X_TIMELINE_FOLLOWING_URL)).toBe(false)

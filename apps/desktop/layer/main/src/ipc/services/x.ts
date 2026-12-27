@@ -5,6 +5,7 @@ import { IpcMethod, IpcService } from "electron-ipc-decorator"
 
 import { xClient } from "~/application/x/client"
 import type {
+  XAccountsListResult,
   XFetchEntryArticleOptions,
   XFetchEntryRepliesOptions,
   XFetchSourceEntriesOptions,
@@ -35,23 +36,49 @@ export class XIpcService extends IpcService {
   static override readonly groupName = "x"
 
   @IpcMethod()
-  getAccountStatus(_context: IpcContext): XServiceAccountStatus {
-    return xApplicationService.getAccountStatus()
+  getAccountStatus(
+    _context: IpcContext,
+    options?: { accountId?: string | null },
+  ): XServiceAccountStatus {
+    return xApplicationService.getAccountStatus(options?.accountId)
+  }
+
+  @IpcMethod()
+  listAccounts(): XAccountsListResult {
+    return xApplicationService.listAccounts()
+  }
+
+  @IpcMethod()
+  setPrimaryAccount(_context: IpcContext, input: { accountId: string }): XAccountsListResult {
+    return xApplicationService.setPrimaryAccount(input.accountId)
+  }
+
+  @IpcMethod()
+  removeAccount(_context: IpcContext, input: { accountId: string }): XAccountsListResult {
+    return xApplicationService.removeAccount(input.accountId)
   }
 
   @IpcMethod()
   async openLoginWindow(
     context: IpcContext,
-    options?: { clearExistingCookies?: boolean },
+    options?: { clearExistingCookies?: boolean; accountId?: string | null },
   ): Promise<XIpcLoginWindowResult> {
     const parent = (context.sender as Sender)?.getOwnerBrowserWindow?.() ?? null
     const result = await openXLoginWindow({
       parent,
       clearExistingCookies: options?.clearExistingCookies,
+      accountId: options?.accountId,
     })
 
     if (result.status === "cancelled") {
       return { status: "cancelled" }
+    }
+
+    if (result.account.accountId) {
+      return {
+        status: "authenticated",
+        account: await xApplicationService.verifySavedAccount(result.account.accountId),
+      }
     }
 
     try {
@@ -81,13 +108,19 @@ export class XIpcService extends IpcService {
   }
 
   @IpcMethod()
-  clearSession(_context: IpcContext): XServiceAccountStatus {
-    return xApplicationService.clearSession()
+  clearSession(
+    _context: IpcContext,
+    options?: { accountId?: string | null },
+  ): XServiceAccountStatus {
+    return xApplicationService.clearSession(options?.accountId)
   }
 
   @IpcMethod()
-  listUserLists(_context: IpcContext): Promise<XListSummary[]> {
-    return xApplicationService.listUserLists()
+  listUserLists(
+    _context: IpcContext,
+    options?: { accountId?: string | null },
+  ): Promise<XListSummary[]> {
+    return xApplicationService.listUserLists(options)
   }
 
   @IpcMethod()

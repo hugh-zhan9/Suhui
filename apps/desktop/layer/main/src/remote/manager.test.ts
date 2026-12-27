@@ -3512,11 +3512,100 @@ describe("Phase 2B remote routes", () => {
     expect(broadcast).toHaveBeenCalledExactlyOnceWith("vocab.updated", { vocabId: "v1" })
   })
 
+  it("routes X account selection, deletion and scoped session operations without accepting malformed IDs", async () => {
+    const snapshot = {
+      primaryAccountId: "222",
+      accounts: [
+        {
+          accountId: "222",
+          isPrimary: true,
+          userId: "222",
+          userHandle: "bob",
+          userName: "Bob",
+          userAvatar: null,
+          connected: true,
+          status: "connected",
+          state: "connected",
+          lastError: null,
+          updatedAt: 1760000000000,
+          rateLimitResetAt: null,
+          retryAfter: null,
+        },
+      ],
+    }
+    const empty = { primaryAccountId: null, accounts: [] }
+    const listXAccounts = vi.fn().mockReturnValue(snapshot)
+    const setPrimaryXAccount = vi.fn().mockResolvedValue(snapshot)
+    const removeXAccount = vi.fn().mockReturnValue(empty)
+    const getXStatus = vi.fn().mockReturnValue(snapshot.accounts[0])
+    const listXLists = vi.fn().mockResolvedValue([])
+    const clearXSession = vi.fn().mockReturnValue({ connected: false })
+    const saveXSession = vi.fn().mockResolvedValue(snapshot.accounts[0])
+    const unfollowXUser = vi.fn().mockResolvedValue({
+      ok: true,
+      userId: "999",
+      screenName: "alice",
+      name: "Alice",
+      alreadyUnfollowed: false,
+    })
+    const { baseUrl } = await RemoteServerManager.start({
+      ...listen,
+      listXAccounts,
+      setPrimaryXAccount,
+      removeXAccount,
+      getXStatus,
+      listXLists,
+      clearXSession,
+      saveXSession,
+      unfollowXUser,
+    })
+    const call = (path: string, method = "GET", body?: unknown) =>
+      fetch(`${baseUrl}/api/x/${path}`, { method, body: JSON.stringify(body) })
+    const res = await call("accounts")
+    expect(res.headers.get("cache-control")).toBe("no-store")
+    expect(await res.json()).toEqual({ data: snapshot })
+    for (const accountId of [null, "", "invalid/id", 123, ["222"]]) {
+      const invalid = await call("accounts/primary", "POST", { accountId })
+      expect(invalid.status).toBe(400)
+      expect(await invalid.json()).toMatchObject({ error: { code: "INVALID_X_ACCOUNT_PAYLOAD" } })
+    }
+    expect(setPrimaryXAccount).not.toHaveBeenCalled()
+    expect((await call("accounts/a%2Fb", "DELETE")).status).toBe(400)
+    expect(removeXAccount).not.toHaveBeenCalled()
+    expect(await (await call("accounts/primary", "POST", { accountId: " BOB " })).json()).toEqual({
+      data: snapshot,
+    })
+    expect(setPrimaryXAccount).toHaveBeenCalledWith("bob")
+    expect((await call("status?accountId=222")).status).toBe(200)
+    expect(getXStatus).toHaveBeenCalledWith("222")
+    expect((await call("lists?accountId=222")).status).toBe(200)
+    expect(listXLists).toHaveBeenCalledWith({ accountId: "222" })
+    const input = { authToken: "test_auth", ct0: "test_csrf", accountId: "222", setPrimary: true }
+    expect((await call("session", "PUT", input)).status).toBe(200)
+    expect(saveXSession).toHaveBeenCalledWith(input)
+    expect((await call("session", "PUT", { ...input, setPrimary: "true" })).status).toBe(400)
+    expect((await call("unfollow", "POST", { userId: "999", accountId: "bad/id" })).status).toBe(
+      400,
+    )
+    expect(unfollowXUser).not.toHaveBeenCalled()
+    expect((await call("unfollow", "POST", { userId: "999", accountId: "222" })).status).toBe(200)
+    expect(unfollowXUser).toHaveBeenCalledWith({ userId: "999", accountId: "222" })
+    for (const query of ["accountId=", "accountId=222&accountId=111", "accountId=%2F"]) {
+      expect((await call(`session?${query}`, "DELETE")).status).toBe(400)
+    }
+    expect(clearXSession).not.toHaveBeenCalled()
+    expect((await call("session?accountId=222", "DELETE")).status).toBe(200)
+    expect(clearXSession).toHaveBeenCalledWith("222")
+    expect(await (await call("accounts/222", "DELETE")).json()).toEqual({ ok: true, data: empty })
+    expect(removeXAccount).toHaveBeenCalledWith("222")
+  })
+
   it("limits direct LAN access to X read/fetch routes and vocabulary AI explain", async () => {
     vi.stubEnv("SUHUI_PASSWORD", undefined)
     vi.stubEnv("SUHUI_AUTH_TOKEN", undefined)
     const { baseUrl } = await RemoteServerManager.start({
       ...listen,
+      listXAccounts: vi.fn().mockReturnValue({ accounts: [], primaryAccountId: null }),
       getXStatus: vi.fn().mockReturnValue({ connected: true }),
       listXLists: vi.fn().mockResolvedValue([]),
       getXCachedReplies: vi.fn().mockResolvedValue([]),
@@ -3547,6 +3636,7 @@ describe("Phase 2B remote routes", () => {
       })
 
     for (const [method, path] of [
+      ["GET", "/api/x/accounts"],
       ["GET", "/api/x/status"],
       ["GET", "/api/x/lists"],
       ["GET", "/api/x/entries/e1/replies"],
@@ -3562,6 +3652,8 @@ describe("Phase 2B remote routes", () => {
       }
     }
     for (const [method, path] of [
+      ["POST", "/api/x/accounts/primary"],
+      ["DELETE", "/api/x/accounts/222"],
       ["PUT", "/api/x/session"],
       ["DELETE", "/api/x/session"],
       ["POST", "/api/x/unfollow"],

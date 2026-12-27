@@ -239,6 +239,7 @@ describe("Electron visible X login window helper", () => {
     if (result.status === "authenticated") {
       expect(result.account.connected).toBe(true)
       expect(result.account.userId).toBe("123456789")
+      expect(result.account.accountId).toBe("123456789")
     }
     expect(win.isDestroyed()).toBe(true)
     expect(harness.cookieEmitter.listenerCount("changed")).toBe(0)

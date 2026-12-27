@@ -20,12 +20,7 @@ import {
   XRateLimitedError,
   XVerificationRequiredError,
 } from "~/application/x/types"
-import {
-  buildXSourceTitle,
-  isCanonicalXSourceUrl,
-  parseXSourceUrl,
-  X_FOR_YOU_URL,
-} from "~/application/x/url"
+import { buildXSourceTitle, isCanonicalXSourceUrl, parseXSourceUrl } from "~/application/x/url"
 import { store } from "~/lib/store"
 import { DBManager } from "~/manager/db"
 import { getMainRuntime } from "~/runtime/registry"
@@ -285,7 +280,7 @@ export class FeedRefreshService {
     const descriptor = parseXSourceUrl(existingFeed.url)
 
     if (mode === "auto") {
-      if (descriptor?.canonicalUrl === X_FOR_YOU_URL) {
+      if (descriptor?.kind === "for_you") {
         return {
           feed: existingFeed,
           entriesCount: 0,

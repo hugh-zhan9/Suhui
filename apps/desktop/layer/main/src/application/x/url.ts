@@ -1,4 +1,13 @@
+import {
+  buildXBookmarksUrl,
+  buildXTimelineUrl,
+  parseXAccountQuery,
+  xAccountQuery,
+} from "@suhui/shared/x"
+
 import type { XParsedTweetUrl, XPollMode, XSourceDescriptor } from "./types"
+
+export { normalizeXAccountId } from "@suhui/shared/x"
 
 export const X_SOURCE_PROTOCOL = "x:"
 
@@ -64,10 +73,23 @@ export function buildXUserSourceUrl(handle: string): `x://user/${string}` | null
   return `x://user/${normalized}`
 }
 
-export function buildXListSourceUrl(listId: string): `x://list/${string}` | null {
+export function buildXFollowingSourceUrl(accountId?: string | null) {
+  return buildXTimelineUrl("following", accountId)
+}
+
+export function buildXForYouSourceUrl(accountId?: string | null) {
+  return buildXTimelineUrl("for-you", accountId)
+}
+
+export const buildXBookmarksSourceUrl = buildXBookmarksUrl
+
+export function buildXListSourceUrl(
+  listId: string,
+  accountId?: string | null,
+): `x://list/${string}` | null {
   const trimmed = listId.trim()
   if (!X_NUMERIC_ID_PATTERN.test(trimmed)) return null
-  return `x://list/${trimmed}`
+  return `x://list/${trimmed}${xAccountQuery(accountId)}`
 }
 
 function makeDescriptorForHandle(handle: string): XSourceDescriptor | null {
@@ -82,13 +104,18 @@ function makeDescriptorForHandle(handle: string): XSourceDescriptor | null {
   }
 }
 
-function makeDescriptorForList(listId: string): XSourceDescriptor | null {
+function makeDescriptorForList(
+  listId: string,
+  account: { accountId?: string } = {},
+): XSourceDescriptor | null {
   const trimmed = listId.trim()
-  if (!X_NUMERIC_ID_PATTERN.test(trimmed)) return null
+  const canonicalUrl = buildXListSourceUrl(trimmed, account.accountId)
+  if (!canonicalUrl) return null
   return {
+    ...account,
     kind: "list",
     listId: trimmed,
-    canonicalUrl: `x://list/${trimmed}`,
+    canonicalUrl,
     webUrl: `https://x.com/i/lists/${trimmed}`,
     defaultPollMode: "background",
   }
@@ -101,7 +128,9 @@ function parseCanonicalXProtocol(raw: string): XSourceDescriptor | null {
   } catch {
     return null
   }
-  if (parsed.protocol !== X_SOURCE_PROTOCOL) return null
+  if (parsed.protocol !== X_SOURCE_PROTOCOL || raw.includes("#")) return null
+  const account = parseXAccountQuery(parsed.searchParams)
+  if (!account) return null
 
   const host = parsed.hostname.toLowerCase()
   const segments = parsed.pathname
@@ -115,7 +144,8 @@ function parseCanonicalXProtocol(raw: string): XSourceDescriptor | null {
     if (timelineKind === "following") {
       return {
         kind: "following",
-        canonicalUrl: X_FOLLOWING_URL,
+        ...account,
+        canonicalUrl: buildXFollowingSourceUrl(account.accountId),
         webUrl: "https://x.com/home",
         defaultPollMode: "background",
       }
@@ -123,7 +153,8 @@ function parseCanonicalXProtocol(raw: string): XSourceDescriptor | null {
     if (timelineKind === "for-you" || timelineKind === "foryou" || timelineKind === "for_you") {
       return {
         kind: "for_you",
-        canonicalUrl: X_FOR_YOU_URL,
+        ...account,
+        canonicalUrl: buildXForYouSourceUrl(account.accountId),
         webUrl: "https://x.com/home",
         defaultPollMode: "manual",
       }
@@ -134,17 +165,18 @@ function parseCanonicalXProtocol(raw: string): XSourceDescriptor | null {
   if (host === "bookmarks" && segments.length === 0) {
     return {
       kind: "bookmarks",
-      canonicalUrl: X_BOOKMARKS_URL,
+      ...account,
+      canonicalUrl: buildXBookmarksSourceUrl(account.accountId),
       webUrl: "https://x.com/i/bookmarks",
       defaultPollMode: "background",
     }
   }
 
   if (host === "list" && segments.length === 1 && segments[0]) {
-    return makeDescriptorForList(segments[0])
+    return makeDescriptorForList(segments[0], account)
   }
 
-  if (host === "user" && segments.length === 1 && segments[0]) {
+  if (host === "user" && !account.accountId && segments.length === 1 && segments[0]) {
     return makeDescriptorForHandle(segments[0])
   }
 
@@ -317,19 +349,24 @@ export function parseXTweetUrl(input: string | null | undefined): XParsedTweetUr
   return null
 }
 
-export function buildXSourceTitle(descriptor: XSourceDescriptor): string {
+export function buildXSourceTitle(
+  descriptor: XSourceDescriptor,
+  accountHandle?: string | null,
+): string {
+  const handle = accountHandle && normalizeXHandle(accountHandle)
+  const suffix = descriptor.accountId ? ` (${handle ? `@${handle}` : descriptor.accountId})` : ""
   switch (descriptor.kind) {
     case "following": {
-      return "X · Following"
+      return `X · Following${suffix}`
     }
     case "for_you": {
-      return "X · For You"
+      return `X · For You${suffix}`
     }
     case "bookmarks": {
-      return "X · Bookmarks"
+      return `X · Bookmarks${suffix}`
     }
     case "list": {
-      return `X List #${descriptor.listId}`
+      return `X List #${descriptor.listId}${suffix}`
     }
     case "user": {
       return `@${descriptor.handle}`

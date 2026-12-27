@@ -4,22 +4,22 @@ export type XPollMode = "background" | "manual"
 
 export type XPollTrigger = "background" | "manual"
 
-export type XSourceDescriptor =
+export type XSourceDescriptor = { accountId?: string } & (
   | {
       kind: "following"
-      canonicalUrl: "x://timeline/following"
+      canonicalUrl: "x://timeline/following" | `x://timeline/following?account=${string}`
       webUrl: "https://x.com/home"
       defaultPollMode: "background"
     }
   | {
       kind: "for_you"
-      canonicalUrl: "x://timeline/for-you"
+      canonicalUrl: "x://timeline/for-you" | `x://timeline/for-you?account=${string}`
       webUrl: "https://x.com/home"
       defaultPollMode: "manual"
     }
   | {
       kind: "bookmarks"
-      canonicalUrl: "x://bookmarks"
+      canonicalUrl: "x://bookmarks" | `x://bookmarks?account=${string}`
       webUrl: "https://x.com/i/bookmarks"
       defaultPollMode: "background"
     }
@@ -37,6 +37,7 @@ export type XSourceDescriptor =
       webUrl: `https://x.com/${string}`
       defaultPollMode: "background"
     }
+)
 
 export type XParsedTweetUrl = {
   handle: string | null
@@ -117,6 +118,7 @@ export type XUserProfile = {
 }
 
 export type XUnfollowUserInput = {
+  accountId?: string | null
   userId?: string
   screenName?: string
 }

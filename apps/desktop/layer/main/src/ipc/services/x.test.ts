@@ -9,6 +9,10 @@ const { openXLoginWindow, fetchCurrentUserProfile, updateProfile, waitUntilUsabl
     updateProfile: vi.fn(),
     waitUntilUsable: vi.fn(async () => {}),
     xService: {
+      listAccounts: vi.fn(),
+      setPrimaryAccount: vi.fn(),
+      removeAccount: vi.fn(),
+      verifySavedAccount: vi.fn(),
       getAccountStatus: vi.fn(),
       saveSession: vi.fn(),
       clearSession: vi.fn(),
@@ -104,6 +108,36 @@ describe("XIpcService", () => {
       userAvatar: "https://example.test/a.png",
     })
     expect(result).toEqual({ status: "authenticated", account: safeStatus })
+  })
+
+  it("verifies the ID returned by login and delegates account selection", async () => {
+    const service = new XIpcService()
+    const ctx = { sender: {} } as any
+    const options = { accountId: "bob" }
+    openXLoginWindow.mockResolvedValueOnce({
+      status: "authenticated",
+      account: { accountId: "222" },
+    })
+    xService.verifySavedAccount.mockResolvedValueOnce({ accountId: "222", isPrimary: false })
+    await expect(service.openLoginWindow(ctx, options)).resolves.toEqual({
+      status: "authenticated",
+      account: { accountId: "222", isPrimary: false },
+    })
+    expect(openXLoginWindow).toHaveBeenCalledWith(expect.objectContaining(options))
+    expect(xService.verifySavedAccount).toHaveBeenCalledWith("222")
+    expect(fetchCurrentUserProfile).not.toHaveBeenCalled()
+    service.listAccounts()
+    service.setPrimaryAccount(ctx, options)
+    service.getAccountStatus(ctx, options)
+    await service.listUserLists(ctx, options)
+    service.removeAccount(ctx, options)
+    service.clearSession(ctx, options)
+    expect(xService.listAccounts).toHaveBeenCalledWith()
+    expect(xService.setPrimaryAccount).toHaveBeenCalledWith("bob")
+    expect(xService.getAccountStatus).toHaveBeenCalledWith("bob")
+    expect(xService.listUserLists).toHaveBeenCalledWith(options)
+    expect(xService.removeAccount).toHaveBeenCalledWith("bob")
+    expect(xService.clearSession).toHaveBeenCalledWith("bob")
   })
 
   it("returns cancelled when the login window is closed without authenticating", async () => {

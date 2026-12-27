@@ -9,7 +9,7 @@ import {
   parseUserListsResponse,
 } from "./parser"
 import type { XSessionStore } from "./session"
-import { redactXSecrets, xSessionStore } from "./session"
+import { redactXSecrets, resolveXReadAccountId, xSessionStore } from "./session"
 import type {
   XAccountStatus,
   XArticleTweetDetail,
@@ -32,14 +32,14 @@ import {
   XVerificationRequiredError,
 } from "./types"
 import {
+  buildXBookmarksSourceUrl,
+  buildXFollowingSourceUrl,
+  buildXForYouSourceUrl,
   buildXListSourceUrl,
   buildXUserSourceUrl,
   normalizeXHandle,
   parseXSourceUrl,
   parseXTweetUrl,
-  X_BOOKMARKS_URL,
-  X_FOLLOWING_URL,
-  X_FOR_YOU_URL,
   X_MIN_BACKGROUND_POLL_INTERVAL_MS,
 } from "./url"
 
@@ -268,6 +268,7 @@ export type XClientOptions = {
 }
 
 export type XRequestOptions = {
+  accountId?: string | null
   signal?: AbortSignal
   timeoutMs?: number
 }
@@ -898,8 +899,8 @@ export class XClient {
     }
   }
 
-  getStatus(): XAccountStatus {
-    return this.sessionStore.getStatus()
+  getStatus(accountId?: string | null): XAccountStatus {
+    return this.sessionStore.getStatus(accountId)
   }
 
   getQueryId(operationName: XReadOnlyOperationName): string {
@@ -918,9 +919,19 @@ export class XClient {
     sourceUrl: string,
     trigger: XPollTrigger = "background",
   ): { allowed: boolean; reason?: string; nextAllowedAt?: number; remainingMs?: number } {
-    const status = this.sessionStore.getStatus()
+    const descriptor = parseXSourceUrl(sourceUrl)
+    if (!descriptor) return { allowed: false, reason: "不支持的 X 内容源地址" }
+    const accountId =
+      descriptor.kind === "user" ? resolveXReadAccountId(this.sessionStore) : descriptor.accountId
+    const status = this.sessionStore.getStatus(accountId)
     if (status.status === "disconnected") {
-      return { allowed: false, reason: "尚未连接 X 账号" }
+      return {
+        allowed: false,
+        reason:
+          accountId != null
+            ? `绑定的 X 账号（${accountId}）未连接，请重新登录该账号`
+            : "尚未连接 X 账号",
+      }
     }
     if (status.status === "expired") {
       return { allowed: false, reason: status.lastError || "X 登录态已失效，请重新登录" }
@@ -944,11 +955,10 @@ export class XClient {
       }
     }
 
-    const descriptor = parseXSourceUrl(sourceUrl)
-    const canonical = descriptor?.canonicalUrl ?? sourceUrl
+    const canonical = descriptor.canonicalUrl
 
     if (trigger === "background") {
-      if (canonical === X_FOR_YOU_URL && !this.allowBackgroundForYou) {
+      if (descriptor.kind === "for_you" && !this.allowBackgroundForYou) {
         return {
           allowed: false,
           reason: "For You 推荐流默认仅支持手动按需刷新，不执行后台轮询",
@@ -982,17 +992,22 @@ export class XClient {
     }
   }
 
-  private assertSessionReady(): XSessionCredentials {
-    const status = this.sessionStore.getStatus()
-    if (status.status === "disconnected") {
-      throw new XNotConnectedError()
+  private assertSessionReady(accountId?: string | null) {
+    const status = this.sessionStore.getAccount(accountId)
+    if (!status || status.status === "disconnected") {
+      throw new XNotConnectedError(
+        accountId == null ? undefined : `绑定的 X 账号（${accountId}）未连接，请重新登录该账号`,
+      )
     }
+    const prefix = accountId != null && status.userHandle ? `@${status.userHandle} ` : ""
     if (status.status === "expired") {
-      throw new XAuthExpiredError(status.lastError || "X 登录态已失效，请重新登录")
+      throw new XAuthExpiredError(prefix + (status.lastError || "X 登录态已失效，请重新登录"))
     }
     if (status.status === "verification_required") {
       throw new XVerificationRequiredError(
-        status.lastError || "X 账号需要人工安全验证，已暂停自动刷新，请重新登录或在 X 官网完成验证",
+        prefix +
+          (status.lastError ||
+            "X 账号需要人工安全验证，已暂停自动刷新，请重新登录或在 X 官网完成验证"),
       )
     }
     if (
@@ -1002,7 +1017,8 @@ export class XClient {
     ) {
       const remainingMs = Math.max(1000, status.rateLimitResetAt - this.now())
       throw new XRateLimitedError(
-        status.lastError || `X 接口限流冷却中，请在 ${Math.ceil(remainingMs / 1000)} 秒后重试`,
+        prefix +
+          (status.lastError || `X 接口限流冷却中，请在 ${Math.ceil(remainingMs / 1000)} 秒后重试`),
         {
           statusCode: 429,
           retryAfterMs: remainingMs,
@@ -1011,22 +1027,31 @@ export class XClient {
       )
     }
 
-    const session = this.sessionStore.getSession()
+    const session = this.sessionStore.getSession(status.accountId)
     if (!session) throw new XNotConnectedError()
-    return { authToken: session.authToken, ct0: session.ct0 }
+    return {
+      authToken: session.authToken,
+      ct0: session.ct0,
+      accountId: session.accountId,
+      userHandle: session.userHandle ?? null,
+    }
   }
 
-  private enforcePollGuard(sourceKey: string, trigger: XPollTrigger): void {
+  private enforcePollGuard(
+    sourceKey: string,
+    trigger: XPollTrigger,
+    accountId?: string | null,
+  ): void {
     if (trigger !== "background") return
 
-    if (sourceKey === X_FOR_YOU_URL && !this.allowBackgroundForYou) {
+    if (parseXSourceUrl(sourceKey)?.kind === "for_you" && !this.allowBackgroundForYou) {
       throw new XPollThrottledError(
         "X For You 推荐流默认仅在手动刷新或打开时按需拉取，禁止后台轮询",
       )
     }
 
     const lastPollAt = this.lastBackgroundPollBySource.get(sourceKey)
-    const sessionUpdatedAt = this.sessionStore.getStatus().updatedAt ?? 0
+    const sessionUpdatedAt = this.sessionStore.getStatus(accountId).updatedAt ?? 0
     if (lastPollAt !== undefined && lastPollAt >= sessionUpdatedAt) {
       const nextAllowedAt = lastPollAt + this.minBackgroundPollIntervalMs
       if (this.now() < nextAllowedAt) {
@@ -1119,7 +1144,7 @@ export class XClient {
     response: Response,
     bodyText: string,
     parsedBody: unknown,
-    credentials: XSessionCredentials,
+    credentials: XSessionCredentials & { accountId: string },
     operationName?: string,
   ): never {
     const { status } = response
@@ -1151,6 +1176,7 @@ export class XClient {
     if (isChallenge) {
       const msg = "X 账号触发安全验证或风控拦截，已暂停自动刷新，请前往 X 官网完成验证后重新登录"
       this.sessionStore.markStatus("verification_required", {
+        accountId: credentials.accountId,
         lastError: msg,
         secretsToRedact: credentials,
       })
@@ -1162,6 +1188,7 @@ export class XClient {
       const { retryAfterMs, resetAt } = parseRetryAfterHeader(response.headers, this.now())
       const msg = `X 接口触发频率限制（HTTP ${status}），将在 ${Math.ceil(retryAfterMs / 1000)} 秒后恢复`
       this.sessionStore.markStatus("rate_limited", {
+        accountId: credentials.accountId,
         lastError: msg,
         rateLimitResetAt: resetAt,
         secretsToRedact: credentials,
@@ -1185,6 +1212,7 @@ export class XClient {
     if (isAuthExpired) {
       const msg = "X 登录态已失效或 Cookie 已过期，请重新登录"
       this.sessionStore.markStatus("expired", {
+        accountId: credentials.accountId,
         lastError: msg,
         secretsToRedact: credentials,
       })
@@ -1534,7 +1562,7 @@ export class XClient {
     } & XRequestOptions,
   ): Promise<unknown> {
     this.assertReadOnlyOperation(operationName)
-    const credentials = this.assertSessionReady()
+    const credentials = this.assertSessionReady(options?.accountId)
 
     const sendOnce = async (
       queryId: string,
@@ -1653,9 +1681,9 @@ export class XClient {
   }
 
   async fetchFollowingTimeline(options: XTimelineFetchOptions = {}): Promise<XTimelinePage> {
-    this.assertSessionReady()
+    this.assertSessionReady(options.accountId)
     const trigger = options.trigger ?? "manual"
-    this.enforcePollGuard(X_FOLLOWING_URL, trigger)
+    this.enforcePollGuard(buildXFollowingSourceUrl(options.accountId), trigger, options.accountId)
 
     const variables: Record<string, unknown> = {
       count: options.count ?? 40,
@@ -1671,9 +1699,9 @@ export class XClient {
   }
 
   async fetchForYouTimeline(options: XTimelineFetchOptions = {}): Promise<XTimelinePage> {
-    this.assertSessionReady()
+    this.assertSessionReady(options.accountId)
     const trigger = options.trigger ?? "manual"
-    this.enforcePollGuard(X_FOR_YOU_URL, trigger)
+    this.enforcePollGuard(buildXForYouSourceUrl(options.accountId), trigger, options.accountId)
 
     const variables: Record<string, unknown> = {
       count: options.count ?? 40,
@@ -1688,9 +1716,9 @@ export class XClient {
   }
 
   async fetchBookmarks(options: XTimelineFetchOptions = {}): Promise<XTimelinePage> {
-    this.assertSessionReady()
+    this.assertSessionReady(options.accountId)
     const trigger = options.trigger ?? "manual"
-    this.enforcePollGuard(X_BOOKMARKS_URL, trigger)
+    this.enforcePollGuard(buildXBookmarksSourceUrl(options.accountId), trigger, options.accountId)
 
     const variables: Record<string, unknown> = {
       count: options.count ?? 40,
@@ -1744,12 +1772,15 @@ export class XClient {
       throw new XClientError("X_INVALID_SOURCE", `无效的 X 用户标识：${handleOrUserId}`)
     }
 
-    this.assertSessionReady()
+    const { accountId } = this.assertSessionReady(
+      options.accountId ?? resolveXReadAccountId(this.sessionStore),
+    )
+    options = { ...options, accountId }
     const sourceKey = normalizedHandle
       ? (buildXUserSourceUrl(normalizedHandle) ?? `x://user/${normalizedHandle}`)
       : `x://user/${trimmed}`
     const trigger = options.trigger ?? "manual"
-    this.enforcePollGuard(sourceKey, trigger)
+    this.enforcePollGuard(sourceKey, trigger, accountId)
 
     let userId = trimmed
     if (normalizedHandle) {
@@ -1782,14 +1813,14 @@ export class XClient {
     listId: string,
     options: XTimelineFetchOptions = {},
   ): Promise<XTimelinePage> {
-    const sourceUrl = buildXListSourceUrl(listId)
+    const sourceUrl = buildXListSourceUrl(listId, options.accountId)
     if (!sourceUrl) {
       throw new XClientError("X_INVALID_SOURCE", `无效的 X List ID：${listId}`)
     }
 
-    this.assertSessionReady()
+    this.assertSessionReady(options.accountId)
     const trigger = options.trigger ?? "manual"
-    this.enforcePollGuard(sourceUrl, trigger)
+    this.enforcePollGuard(sourceUrl, trigger, options.accountId)
 
     const variables: Record<string, unknown> = {
       listId: listId.trim(),
@@ -1802,7 +1833,7 @@ export class XClient {
   }
 
   async fetchCurrentUserProfile(options: XRequestOptions = {}): Promise<XUserProfile> {
-    const credentials = this.assertSessionReady()
+    const credentials = this.assertSessionReady(options?.accountId)
     const url = `${this.webOrigin}/i/api/1.1/account/settings.json`
     const headers = this.buildAuthenticatedHeaders(credentials)
     const response = await this.executeReadOnlyGet(url, headers, options)
@@ -1836,8 +1867,11 @@ export class XClient {
       throw new XClientError("X_PARSE_ERROR", "无法读取当前 X 账号信息")
     }
 
-    const profile = await this.fetchUserByScreenName(screenName, options)
-    this.sessionStore.updateProfile({
+    const profile = await this.fetchUserByScreenName(screenName, {
+      ...options,
+      accountId: credentials.accountId,
+    })
+    this.sessionStore.reconcileAccountProfile(credentials.accountId, {
       userId: profile.id,
       userHandle: profile.handle,
       userName: profile.name,
@@ -1933,7 +1967,7 @@ export class XClient {
       throw new XClientError("X_INVALID_SOURCE", "请提供有效的 X 用户名或用户 ID")
     }
 
-    const credentials = this.assertSessionReady()
+    const credentials = this.assertSessionReady(options.accountId ?? target.accountId)
     const headers = this.buildAuthenticatedHeaders(credentials)
     headers.set("Origin", this.webOrigin)
     headers.set("Content-Type", "application/x-www-form-urlencoded")
@@ -1981,6 +2015,7 @@ export class XClient {
       if (contentType.includes("text/html") || /^\s*<(?:!doctype|html)\b/i.test(bodyText)) {
         const msg = "X 账号触发安全验证或风控拦截，已暂停自动刷新，请前往 X 官网完成验证后重新登录"
         this.sessionStore.markStatus("verification_required", {
+          accountId: credentials.accountId,
           lastError: msg,
           secretsToRedact: credentials,
         })
@@ -2033,6 +2068,7 @@ export class XClient {
       throw new XClientError("X_INVALID_SOURCE", `不支持的 X 内容源地址：${sourceUrl}`)
     }
 
+    if (descriptor.kind !== "user") options = { ...options, accountId: descriptor.accountId }
     switch (descriptor.kind) {
       case "following": {
         return this.fetchFollowingTimeline(options)

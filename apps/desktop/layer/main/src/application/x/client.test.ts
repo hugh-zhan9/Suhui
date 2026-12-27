@@ -128,6 +128,99 @@ describe("X read-only GraphQL client", () => {
     return { client, sessionStore }
   }
 
+  it("throttles background polling by canonical scoped URL and never polls scoped For You", async () => {
+    const fetchMock = vi.fn<XFetch>(async () =>
+      jsonResponse(makeSimpleTimelinePayload("101", "post")),
+    )
+    const { client, sessionStore } = setupConnectedClient(fetchMock)
+    sessionStore.saveAccount({ userId: "222", authToken: "bob_token", ct0: "bob_csrf" })
+    const a = `${X_FOLLOWING_URL}?account=reader`
+    const b = `${X_FOLLOWING_URL}?account=222`
+    const background = { trigger: "background" } as const
+    await client.fetchSource(a, background)
+    expect(client.canPollSource(a).allowed).toBe(false)
+    expect(client.canPollSource(b).allowed).toBe(true)
+    await client.fetchSource(b, background)
+    expect(client.canPollSource(b).allowed).toBe(false)
+    await expect(client.fetchSource(a, background)).rejects.toThrow(XPollThrottledError)
+    const forYou = `${X_FOR_YOU_URL}?account=222`
+    expect(client.canPollSource(forYou).allowed).toBe(false)
+    await expect(client.fetchSource(forYou, background)).rejects.toThrow(XPollThrottledError)
+    await expect(client.fetchSource(`${X_FOLLOWING_URL}?account=333`)).rejects.toThrow(
+      "绑定的 X 账号（333）未连接",
+    )
+    expect(
+      fetchMock.mock.calls.map(([, init]) => new Headers(init.headers).get("x-csrf-token")),
+    ).toEqual(["secret_ct0_token_value", "bob_csrf"])
+    nowMs += 1000
+    sessionStore.saveAccount({ userId: "222", authToken: "new_bob_token", ct0: "new_bob_csrf" })
+    expect(client.canPollSource(a).allowed).toBe(false)
+    expect(client.canPollSource(b).allowed).toBe(true)
+  })
+
+  it.each([
+    [401, "expired", "X_AUTH_EXPIRED"],
+    [429, "rate_limited", "X_RATE_LIMITED"],
+    [403, "verification_required", "X_VERIFICATION_REQUIRED"],
+  ] as const)("isolates a %i response to the bound account", async (status, state, code) => {
+    const fetchMock = vi
+      .fn<XFetch>()
+      .mockResolvedValueOnce(
+        jsonResponse(
+          { errors: status === 403 ? [{ code: 326, message: "Account locked" }] : [] },
+          { status, headers: { "retry-after": "120" } },
+        ),
+      )
+    const { client, sessionStore } = setupConnectedClient(fetchMock)
+    sessionStore.saveAccount({
+      userId: "222",
+      userHandle: "bob",
+      authToken: "bob_token",
+      ct0: "bob_csrf",
+    })
+    const bound = "x://bookmarks?account=222"
+    await expect(client.fetchSource(bound)).rejects.toMatchObject({ code })
+    expect(sessionStore.getStatus("222").status).toBe(state)
+    expect(sessionStore.getStatus().status).toBe("connected")
+    expect(client.canPollSource(bound).allowed).toBe(false)
+    expect(client.canPollSource("x://bookmarks").allowed).toBe(true)
+    await expect(client.fetchSource(bound)).rejects.toThrow("@bob")
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it("pins errors to the requesting account through a primary switch and limits fallback to public reads", async () => {
+    const fetchMock = vi.fn<XFetch>()
+    const { client, sessionStore } = setupConnectedClient(fetchMock)
+    sessionStore.saveAccount({ userId: "222", authToken: "bob_token", ct0: "bob_csrf" })
+    fetchMock.mockImplementationOnce(async () => {
+      sessionStore.setPrimaryAccount("222")
+      return new Response("<html>challenge</html>", {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      })
+    })
+    await expect(client.unfollowUser({ userId: "123" })).rejects.toThrow(XVerificationRequiredError)
+    expect(sessionStore.getStatus("reader").status).toBe("verification_required")
+    expect(sessionStore.getStatus().status).toBe("connected")
+    sessionStore.setPrimaryAccount("reader")
+    for (const url of [X_FOLLOWING_URL, X_FOR_YOU_URL, "x://bookmarks", "x://list/42"]) {
+      await expect(client.fetchSource(url)).rejects.toThrow(XVerificationRequiredError)
+      await expect(client.fetchSource(url, { accountId: "222" })).rejects.toThrow(
+        XVerificationRequiredError,
+      )
+    }
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(makeSimpleTimelinePayload("123", "public", "user")),
+    )
+    expect(client.canPollSource("x://user/123").allowed).toBe(true)
+    await client.fetchSource("x://user/123")
+    expect(new Headers(fetchMock.mock.calls[1]![1].headers).get("x-csrf-token")).toBe("bob_csrf")
+    await expect(client.fetchSource("x://user/123", { accountId: "reader" })).rejects.toThrow(
+      XVerificationRequiredError,
+    )
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
   it("executes all read-only endpoints with GET, proper auth headers, and handle-to-id caching", async () => {
     const calls: Array<{ url: string; method?: string; headers: Headers }> = []
     const fetchMock = vi.fn<XFetch>(async (url, init) => {
@@ -716,7 +809,7 @@ describe("X read-only GraphQL client", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
 
     // Also classifies Cloudflare / redirect challenge headers cleanly.
-    sessionStore.saveSession({ authToken: "new_tok", ct0: "new_ct0" })
+    sessionStore.saveSession({ userHandle: "reader", authToken: "new_tok", ct0: "new_ct0" })
     fetchMock.mockResolvedValueOnce(
       new Response("", {
         status: 302,
@@ -727,7 +820,7 @@ describe("X read-only GraphQL client", () => {
     expect(sessionStore.getStatus().status).toBe("verification_required")
 
     // HTTP 200 HTML challenge page (no cf-mitigated header or challenge URL) must also classify & pause.
-    sessionStore.saveSession({ authToken: "new_tok_2", ct0: "new_ct0_2" })
+    sessionStore.saveSession({ userHandle: "reader", authToken: "new_tok_2", ct0: "new_ct0_2" })
     fetchMock.mockResolvedValueOnce(
       new Response(
         "<html><head><title>Just a moment...</title></head><body>cf-challenge</body></html>",
@@ -744,7 +837,7 @@ describe("X read-only GraphQL client", () => {
     expect(fetchMock).toHaveBeenCalledTimes(callsAfter200TimelineChallenge)
 
     // HTTP 200 HTML challenge page on fetchCurrentUserProfile must also classify & pause.
-    sessionStore.saveSession({ authToken: "new_tok_3", ct0: "new_ct0_3" })
+    sessionStore.saveSession({ userHandle: "reader", authToken: "new_tok_3", ct0: "new_ct0_3" })
     fetchMock.mockResolvedValueOnce(
       new Response(
         "<html><head><title>Just a moment...</title></head><body>Checking browser</body></html>",
@@ -985,6 +1078,7 @@ describe("X read-only GraphQL client", () => {
 
       // 2. 401 -> XAuthExpiredError + expired status
       sessionStore.saveSession({
+        userHandle: "reader",
         authToken: "secret_auth_token_value",
         ct0: "secret_ct0_token_value",
       })
@@ -1001,6 +1095,7 @@ describe("X read-only GraphQL client", () => {
 
       // 3. 429 -> XRateLimitedError + rate_limited status
       sessionStore.saveSession({
+        userHandle: "reader",
         authToken: "secret_auth_token_value",
         ct0: "secret_ct0_token_value",
       })
@@ -1020,6 +1115,7 @@ describe("X read-only GraphQL client", () => {
 
       // 4. 404 -> XClientError with redacted secrets
       sessionStore.saveSession({
+        userHandle: "reader",
         authToken: "secret_auth_token_value",
         ct0: "secret_ct0_token_value",
       })
