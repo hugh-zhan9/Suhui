@@ -1025,6 +1025,16 @@
         return template.content
       }
 
+      function activateInlineVideos(container) {
+        if (!container) return
+        // WebKit binds HTMLVideoElement's viewport observer to its creation document and skips
+        // <source> selection for videos adopted from <template>. Re-creating connected <video>
+        // nodes in the live document allocates iOS inline WKVideoView / WebAVPlayerLayer.
+        for (const video of container.querySelectorAll("video")) {
+          video.replaceWith(video.cloneNode(true))
+        }
+      }
+
       function unwrapVocabEchoes(container) {
         if (!container) return
         const spans = container.querySelectorAll("span.suhui-vocab-echo[data-suhui-vocab-id]")
@@ -1789,6 +1799,7 @@
           body.className = "suhui-x-reply-body"
           body.append(safeFragment(reply.contentHtml || ""))
           card.append(body)
+          activateInlineVideos(body)
 
           if (Array.isArray(reply.media) && reply.media.length) {
             const mediaWrap = document.createElement("div")
@@ -1882,6 +1893,7 @@
             if (translationLang) translation.setAttribute("lang", translationLang)
             else translation.removeAttribute("lang")
             translation.append(fragment)
+            activateInlineVideos(translation)
           } else {
             const fragment = safeFragment(translationHTML, { stripMedia: true })
             const translatedBlocks = leafBlocks(fragment)
@@ -2318,6 +2330,7 @@
         sourceHTML = documentData.html
         baseURL = documentData.baseURL
         original.replaceChildren(safeFragment(sourceHTML))
+        activateInlineVideos(original)
         renderHeader()
         renderEntryMedia(mediaChanged ? documentData.media : entryMedia)
         reportedScroll = false
@@ -2336,6 +2349,7 @@
         root.style.setProperty("--leading", lineHeight)
         if (wasDark !== (theme === "dark")) {
           original.replaceChildren(safeFragment(sourceHTML))
+          activateInlineVideos(original)
           renderHeader()
           renderEntryMedia(entryMedia)
           reportedScroll = false
