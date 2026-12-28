@@ -68,6 +68,26 @@ describe("translation diagnostics", () => {
       expect(output).not.toContain(secret)
   })
 
+  it("identifies grouped paragraph requests without recording segment contents", async () => {
+    await translateTexts(
+      config,
+      ["private one", "private two"],
+      "en",
+      async () =>
+        Response.json({
+          choices: [{ message: { content: '<seg id="0">a</seg><seg id="1">b</seg>' } }],
+        }),
+      undefined,
+      { segmentBatch: true },
+    )
+    expect(records().map((event) => event.outputFormat)).toEqual([
+      "xml_segments",
+      "xml_segments",
+      "xml_segments",
+    ])
+    expect(JSON.stringify(records())).not.toContain("private")
+  })
+
   it.each([false, true])(
     "identifies timeout before/after response headers (headers received: %s)",
     async (headersReceived) => {

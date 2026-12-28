@@ -6,6 +6,20 @@ import { store } from "~/lib/store"
 import { logger } from "~/logger"
 import { getMainRuntime, hasMainRuntime } from "~/runtime/registry"
 
+import type { OpenAIResponseBody } from "../ai/openai-transport"
+import {
+  extractResponsesOutputText,
+  hasResponsesRefusal,
+  HTML_RESPONSE_ERROR,
+  looksLikeHtml,
+  looksLikeSse,
+  readOpenAIStream,
+  requestOpenAI,
+  stripThinking,
+} from "../ai/openai-transport"
+
+export { resetOpenAITransportCacheForTest as resetVocabAiTransportCacheForTest } from "../ai/openai-transport"
+
 export interface ExplainInContextInput {
   term: string
   sentence: string
@@ -64,9 +78,6 @@ const TARGET_LANGUAGE_LABELS: Record<SupportedActionLanguage, string> = {
 
 const SUPPORTED_TARGET_LANGUAGES = new Set<string>(Object.keys(TARGET_LANGUAGE_LABELS))
 
-const HTML_RESPONSE_ERROR =
-  "在线 AI 返回了网页内容（text/html），请检查 Base URL 是否缺少 /v1（例如 https://example.com/v1）或路径配置有误"
-
 function isLoopbackHostname(hostname: string): boolean {
   const normalized = hostname.toLowerCase().replace(/\.$/, "")
   return (
@@ -98,22 +109,6 @@ function normalizeBaseUrl(value: string): string {
   return url.toString().replace(/\/+$/, "")
 }
 
-function endpoint(baseUrl: string, suffix: string): string {
-  const normalized = baseUrl.trim().replace(/\/+$/, "")
-  return normalized.endsWith(suffix) ? normalized : `${normalized}${suffix}`
-}
-
-function v1FallbackEndpoint(baseUrl: string, suffix: string): string | undefined {
-  const normalized = baseUrl.trim().replace(/\/+$/, "")
-  try {
-    const parsed = new URL(normalized)
-    if (parsed.pathname !== "" && parsed.pathname !== "/") return undefined
-  } catch {
-    return undefined
-  }
-  return `${normalized}/v1${suffix}`
-}
-
 export function sanitizeAiErrorMessage(value: string, apiKey: string): string {
   let sanitized = value.replaceAll(/\s+/g, " ").trim()
   if (apiKey) {
@@ -129,40 +124,6 @@ export function sanitizeAiErrorMessage(value: string, apiKey: string): string {
     .replaceAll(/\bAIza[\w-]{16,}\b/g, "[REDACTED]")
     .replaceAll(/([?&](?:api_?key|key|token)=)[^&\s]+/gi, "$1[REDACTED]")
   return sanitized.slice(0, 400)
-}
-
-function isHtmlContentType(contentType: string): boolean {
-  return contentType.includes("text/html") || contentType.includes("application/xhtml+xml")
-}
-
-function looksLikeHtml(text: string): boolean {
-  return /^<(?:!doctype\s+html|html\b)/i.test(text.trimStart())
-}
-
-function looksLikeSse(text: string): boolean {
-  return /(?:^|\r?\n)\s*data:/m.test(text)
-}
-
-async function formatHttpProviderError(response: Response, apiKey: string): Promise<Error> {
-  let detail = ""
-  try {
-    const body = (await response.clone().json()) as {
-      code?: unknown
-      message?: unknown
-      error?: { code?: unknown; message?: unknown }
-    }
-    const code = body.error?.code ?? body.code
-    const message = body.error?.message ?? body.message
-    detail = [code, message]
-      .filter((item): item is string => typeof item === "string" && !!item.trim())
-      .join(": ")
-  } catch {
-    // Non-JSON error bodies are intentionally not exposed verbatim.
-  }
-  const safeDetail = sanitizeAiErrorMessage(detail, apiKey)
-  return new Error(
-    `AI 语境解析请求失败（HTTP ${response.status}）${safeDetail ? `：${safeDetail}` : ""}`,
-  )
 }
 
 /**
@@ -220,150 +181,28 @@ export function resolveConfiguredOpenAIProvider(
   }
 }
 
-type OpenAIResponseBody = {
-  status?: unknown
-  choices?: Array<{ finish_reason?: unknown; message?: { content?: unknown; refusal?: unknown } }>
-  output_text?: unknown
-  output?: Array<{ content?: Array<{ type?: unknown; text?: unknown }> }>
-}
-
-function extractResponsesOutputText(body?: OpenAIResponseBody): string | undefined {
-  if (!body) return undefined
-  if (typeof body.output_text === "string") return body.output_text
-  if (!Array.isArray(body.output)) return undefined
-  const parts = body.output
-    .flatMap((item) => item.content ?? [])
-    .filter((item) => item.type === "output_text" && typeof item.text === "string")
-    .map((item) => item.text as string)
-  return parts.length > 0 ? parts.join("") : undefined
-}
-
-function hasResponsesRefusal(body?: OpenAIResponseBody): boolean {
-  return Boolean(
-    body?.output?.some((item) => item.content?.some((part) => part.type === "refusal")),
+async function parseSseText(
+  response: Response,
+  useResponses: boolean,
+  apiKey: string,
+): Promise<string> {
+  const { content, completionState, failed, refused } = await readOpenAIStream(
+    response,
+    useResponses,
+    () => new VocabAiExplainResponseError("在线 AI 流式响应包含无效 JSON"),
+    (payload) => {
+      const nested = (payload.error as { message?: unknown } | undefined)?.message
+      const message = typeof nested === "string" ? nested : payload.message
+      const safe = sanitizeAiErrorMessage(typeof message === "string" ? message : "", apiKey)
+      return new VocabAiExplainResponseError(`在线 AI 语境解析流式失败${safe ? `：${safe}` : ""}`)
+    },
   )
-}
-
-function parseSseText(rawText: string, useResponses: boolean, apiKey: string): string {
-  let deltaText = ""
-  let sawDelta = false
-  let doneText: string | undefined
-  let finalResponse: OpenAIResponseBody | undefined
-  let terminalType: string | undefined
-  let finishReason: string | undefined
-  let refused = false
-
-  for (const rawLine of rawText.split(/\r?\n/)) {
-    const line = rawLine.trim()
-    if (!line.startsWith("data:")) continue
-    const data = line.slice(5).trim()
-    if (!data || data === "[DONE]") continue
-
-    let payload: Record<string, unknown>
-    try {
-      const parsed = JSON.parse(data) as unknown
-      if (!parsed || typeof parsed !== "object") continue
-      payload = parsed as Record<string, unknown>
-    } catch {
-      throw new VocabAiExplainResponseError("在线 AI 流式响应包含无效 JSON")
-    }
-
-    if (useResponses) {
-      const eventType = typeof payload.type === "string" ? payload.type : ""
-      if (eventType === "error") {
-        const msg =
-          typeof (payload.error as { message?: unknown } | undefined)?.message === "string"
-            ? (payload.error as { message: string }).message
-            : typeof payload.message === "string"
-              ? payload.message
-              : ""
-        const safe = sanitizeAiErrorMessage(msg, apiKey)
-        throw new VocabAiExplainResponseError(`在线 AI 语境解析流式失败${safe ? `：${safe}` : ""}`)
-      }
-      if (eventType === "response.output_text.delta" && typeof payload.delta === "string") {
-        deltaText += payload.delta
-        sawDelta = true
-      } else if (eventType === "response.output_text.done" && typeof payload.text === "string") {
-        doneText = payload.text
-      } else if (eventType === "response.refusal.delta" || eventType === "response.refusal.done") {
-        refused = true
-      } else if (
-        eventType === "response.completed" ||
-        eventType === "response.incomplete" ||
-        eventType === "response.failed" ||
-        eventType === "response.cancelled"
-      ) {
-        terminalType = eventType
-        if (payload.response && typeof payload.response === "object") {
-          finalResponse = payload.response as OpenAIResponseBody
-        }
-      }
-      continue
-    }
-
-    if (payload.error) {
-      const msg =
-        typeof (payload.error as { message?: unknown }).message === "string"
-          ? (payload.error as { message: string }).message
-          : ""
-      const safe = sanitizeAiErrorMessage(msg, apiKey)
-      throw new VocabAiExplainResponseError(`在线 AI 语境解析流式失败${safe ? `：${safe}` : ""}`)
-    }
-    const choice = Array.isArray(payload.choices)
-      ? (payload.choices[0] as
-          | { finish_reason?: unknown; delta?: { content?: unknown; refusal?: unknown } }
-          | undefined)
-      : undefined
-    if (typeof choice?.delta?.content === "string") {
-      deltaText += choice.delta.content
-      sawDelta = true
-    }
-    if (typeof choice?.delta?.refusal === "string" && choice.delta.refusal.trim()) {
-      refused = true
-    }
-    if (typeof choice?.finish_reason === "string" && choice.finish_reason) {
-      finishReason = choice.finish_reason
-    }
-  }
-
-  if (useResponses) {
-    if (refused || hasResponsesRefusal(finalResponse)) {
-      throw new VocabAiExplainResponseError("在线 AI 拒绝生成语境解析")
-    }
-    if (
-      terminalType === "response.failed" ||
-      terminalType === "response.cancelled" ||
-      finalResponse?.status === "failed" ||
-      finalResponse?.status === "cancelled"
-    ) {
-      throw new VocabAiExplainResponseError("在线 AI 报告语境解析生成失败")
-    }
-    if (
-      terminalType === "response.incomplete" ||
-      (typeof finalResponse?.status === "string" &&
-        ["incomplete", "in_progress", "queued"].includes(finalResponse.status))
-    ) {
-      throw new VocabAiExplainResponseError("在线 AI 报告语境解析未完成")
-    }
-    const content = sawDelta
-      ? deltaText
-      : (doneText ?? extractResponsesOutputText(finalResponse) ?? "")
-    if (!content.trim()) {
-      throw new VocabAiExplainResponseError("在线 AI 返回了空的语境解析")
-    }
-    return content
-  }
-
-  if (refused || finishReason === "content_filter") {
-    throw new VocabAiExplainResponseError("在线 AI 拒绝生成语境解析")
-  }
-  if (finishReason === "length") {
+  if (refused) throw new VocabAiExplainResponseError("在线 AI 拒绝生成语境解析")
+  if (failed) throw new VocabAiExplainResponseError("在线 AI 报告语境解析生成失败")
+  if (completionState === "incomplete")
     throw new VocabAiExplainResponseError("在线 AI 报告语境解析未完成")
-  }
-  if (!sawDelta || !deltaText.trim()) {
-    throw new VocabAiExplainResponseError("在线 AI 返回了空的语境解析")
-  }
-  return deltaText
+  if (!content?.trim()) throw new VocabAiExplainResponseError("在线 AI 返回了空的语境解析")
+  return content
 }
 
 async function parseOpenAIResponseContent(
@@ -372,13 +211,11 @@ async function parseOpenAIResponseContent(
   apiKey: string,
 ): Promise<string> {
   const contentType = response.headers.get("content-type")?.toLowerCase() ?? ""
+  if (contentType.includes("text/event-stream")) return parseSseText(response, useResponses, apiKey)
   const rawText = await response.text()
 
-  if (isHtmlContentType(contentType) || looksLikeHtml(rawText)) {
+  if (looksLikeHtml(rawText)) {
     throw new VocabAiExplainResponseError(HTML_RESPONSE_ERROR)
-  }
-  if (contentType.includes("text/event-stream")) {
-    return parseSseText(rawText, useResponses, apiKey)
   }
 
   let body: OpenAIResponseBody
@@ -386,7 +223,7 @@ async function parseOpenAIResponseContent(
     body = JSON.parse(rawText) as OpenAIResponseBody
   } catch {
     if (looksLikeSse(rawText)) {
-      return parseSseText(rawText, useResponses, apiKey)
+      return parseSseText(new Response(rawText), useResponses, apiKey)
     }
     throw new VocabAiExplainResponseError("在线 AI 返回的 HTTP 响应不是有效的 JSON")
   }
@@ -419,21 +256,38 @@ async function parseOpenAIResponseContent(
 }
 
 function extractJsonObject(raw: string): unknown {
-  const trimmed = raw.trim()
+  const text = stripThinking(raw).trim()
   try {
-    return JSON.parse(trimmed) as unknown
+    return JSON.parse(text) as unknown
   } catch {
-    // Allow a single outer markdown JSON code fence
-    const fenced = trimmed.match(/^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i)
-    if (fenced?.[1]) {
-      return JSON.parse(fenced[1].trim()) as unknown
+    // Fenced or annotated output can contain braces in prose and quoted strings.
+    let depth = 0
+    let start = 0
+    let quoted = false
+    let fallbackObject: Record<string, unknown> | undefined
+    for (let i = 0; i < text.length; i++) {
+      const char = text[i]
+      if (quoted) {
+        if (char === "\\") i++
+        else if (char === '"') quoted = false
+      } else if (char === "{") {
+        if (depth++ === 0) start = i
+      } else if (depth && char === '"') {
+        quoted = true
+      } else if (depth && char === "}" && --depth === 0) {
+        try {
+          const candidate = JSON.parse(text.slice(start, i + 1)) as unknown
+          if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+            if ("contextMeaning" in candidate || "examples" in candidate) return candidate
+            fallbackObject ??= candidate as Record<string, unknown>
+          }
+        } catch {
+          // A balanced pair in the surrounding prose need not be JSON.
+        }
+      }
     }
-    const start = trimmed.indexOf("{")
-    const end = trimmed.lastIndexOf("}")
-    if (start === -1 || end <= start) {
-      throw new SyntaxError("No JSON object found")
-    }
-    return JSON.parse(trimmed.slice(start, end + 1)) as unknown
+    if (fallbackObject) return fallbackObject
+    throw new SyntaxError("No JSON object found")
   }
 }
 
@@ -587,9 +441,6 @@ export async function explainInContext(
 
   const targetLanguageLabel = TARGET_LANGUAGE_LABELS[input.targetLanguage]
   const useResponses = config.apiProtocol === "responses"
-  const suffix = useResponses ? "/responses" : "/chat/completions"
-  const directUrl = endpoint(config.baseUrl, suffix)
-  const fallbackUrl = v1FallbackEndpoint(config.baseUrl, suffix)
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
 
   const systemPrompt = [
@@ -611,49 +462,21 @@ export async function explainInContext(
     ...(input.paragraph?.trim() ? { paragraph: input.paragraph.trim() } : {}),
   })
 
-  const buildRequestInit = (): RequestInit => ({
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${config.apiKey}`,
-      "Content-Type": "application/json",
-      Accept: "application/json, text/event-stream",
-    },
-    body: JSON.stringify(
-      useResponses
-        ? {
-            model: config.model,
-            instructions: systemPrompt,
-            input: userPayload,
-          }
-        : {
-            model: config.model,
-            temperature: 0.2,
-            messages: [
-              { role: "system", content: systemPrompt },
-              { role: "user", content: userPayload },
-            ],
-          },
-    ),
-    signal: AbortSignal.timeout(timeoutMs),
-  })
-
   const startedAt = performance.now()
   try {
-    let response = await fetchImpl(directUrl, buildRequestInit())
-    const contentType = response.headers.get("content-type")?.toLowerCase() ?? ""
-    if (
-      fallbackUrl &&
-      ((response.ok && isHtmlContentType(contentType)) ||
-        response.status === 404 ||
-        response.status === 405)
-    ) {
-      await response.body?.cancel().catch(() => {})
-      response = await fetchImpl(fallbackUrl, buildRequestInit())
-    }
-
-    if (!response.ok) {
-      throw await formatHttpProviderError(response, config.apiKey)
-    }
+    const response = await requestOpenAI(config, {
+      systemPrompt,
+      userPrompt: userPayload,
+      temperature: 0.2,
+      jsonObject: true,
+      fetchImpl,
+      signal: AbortSignal.timeout(timeoutMs),
+      httpError: (status, detail) => {
+        const safe = sanitizeAiErrorMessage(detail, config.apiKey)
+        return new Error(`AI 语境解析请求失败（HTTP ${status}）${safe ? `：${safe}` : ""}`)
+      },
+      htmlError: () => new VocabAiExplainResponseError(HTML_RESPONSE_ERROR),
+    })
 
     const content = await parseOpenAIResponseContent(response, useResponses, config.apiKey)
     const explanation = validateAiExplanationPayload(content, input.targetLanguage)

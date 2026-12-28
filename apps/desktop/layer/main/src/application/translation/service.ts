@@ -46,10 +46,10 @@ import {
   splitTranslationParagraph,
 } from "./html"
 import type { TranslationProviderRuntimeConfig, TranslationRequestContext } from "./provider"
-import { translateTexts } from "./provider"
+import { translateParagraphGroup, translateTexts } from "./provider"
 import type { SavedTranslationBatch } from "./reader-session"
 import { ReaderTranslationSession, TRANSLATION_PLAN_VERSION } from "./reader-session"
-import { TranslationRequestPool } from "./request-pool"
+import { groupParagraphs, TranslationRequestPool } from "./request-pool"
 import { computeTranslationSourceHash } from "./source-hash"
 
 export { TranslationInputError }
@@ -805,64 +805,60 @@ export class EntryTranslationApplicationService {
     const meta = await resolveEntryTranslationMeta(entry)
     const glossaryEntries = getGlossaryEntries()
     const missingTextFields = fields.filter((field) => !result[field] && !!entry[field]?.trim())
-    const translateFields = async () => {
-      if (missingTextFields.length === 0) return
-      for (const field of missingTextFields) {
-        const translated: string[] = []
-        const parts = entry[field]!.split(/(\r?\n[\t \r]*\n[\t \r\n]*)/u).flatMap(
-          splitTranslationParagraph,
-        )
-        const totalBatches = parts.filter((part) => part.trim()).length
-        let batchIndex = 0
-        let previousParagraph: string | undefined
-        for (const part of parts) {
-          if (!part.trim()) {
-            translated.push(part)
-            continue
-          }
-          const source = part.trim()
-          const textStart = part.indexOf(source)
-          const glossary = selectGlossaryForTexts(glossaryEntries, [source], {
-            language: input.language,
-            feedId: meta.feedId,
-            category: meta.category,
-          })
-          const requestContext: TranslationRequestContext | undefined =
-            field === "description"
-              ? meta.articleTitle || previousParagraph || glossary.length > 0
-                ? {
-                    ...(meta.articleTitle ? { articleTitle: meta.articleTitle } : {}),
-                    ...(previousParagraph ? { previousParagraph } : {}),
-                    ...(glossary.length > 0 ? { glossary } : {}),
-                  }
-                : undefined
-              : glossary.length > 0
-                ? { glossary }
-                : undefined
-          const [text] = await translateTexts(
-            config,
-            [source],
-            input.language,
-            fetchTranslation,
-            {
-              ...trace,
-              target: field,
-              batchIndex: ++batchIndex,
-              totalBatches,
-            },
-            requestContext,
-          )
-          translated.push(
-            `${part.slice(0, textStart)}${text}${part.slice(textStart + source.length)}`,
-          )
-          if (field === "description") {
-            previousParagraph = source.replace(/\s+/g, " ").trim().slice(0, 400) || undefined
-          }
+    for (const field of missingTextFields) {
+      const parts = entry[field]!.split(/(\r?\n[\t \r]*\n[\t \r\n]*)/u).flatMap(
+        splitTranslationParagraph,
+      )
+      let previousParagraph: string | undefined
+      let batchIndex = 0
+      const tasks = parts.flatMap((part, offset) => {
+        const source = part.trim()
+        if (!source) return []
+        const glossary = selectGlossaryForTexts(glossaryEntries, [source], {
+          language: input.language,
+          feedId: meta.feedId,
+          category: meta.category,
+        })
+        const context: TranslationRequestContext = { glossary }
+        if (field === "description") {
+          context.articleTitle = meta.articleTitle
+          context.previousParagraph = previousParagraph
+          previousParagraph = source.replace(/\s+/g, " ").slice(0, 400)
         }
-        result[field] = translated.join("")
+        return [{ target: field, batchIndex: ++batchIndex, texts: [source], offset, context }]
+      })
+      const fieldTrace = { ...trace, target: field, totalBatches: tasks.length }
+      for (const group of groupParagraphs(tasks)) {
+        const values =
+          group.length > 1
+            ? await translateParagraphGroup(
+                config,
+                group.map((task) => task.texts[0]!),
+                input.language,
+                fetchTranslation,
+                { ...fieldTrace, batchIndex: group[0]!.batchIndex },
+                group.map((task) => task.context),
+              )
+            : []
+        for (const [i, task] of group.entries()) {
+          const text =
+            values[i] ??
+            (
+              await translateTexts(
+                config,
+                task.texts,
+                input.language,
+                fetchTranslation,
+                { ...fieldTrace, batchIndex: task.batchIndex },
+                task.context,
+              )
+            )[0]!
+          const part = parts[task.offset]!
+          parts[task.offset] = part.replace(task.texts[0]!, () => text)
+        }
       }
+      result[field] = parts.join("")
     }
-    await translateFields()
     logTranslation(trace, "cache.writing")
     await TranslationService.replaceTranslation({
       ...result,
@@ -1033,6 +1029,7 @@ export class EntryTranslationApplicationService {
                     ? block.previousParagraph
                     : miniPlan.batchContexts[batchIdx]?.previousParagraph
                 const hasInlineCode = miniPlan.batchHasInlineCode[batchIdx] === true
+                const hasInlineMarkup = miniPlan.batchHasInlineMarkup[batchIdx] === true
                 const glossary = selectGlossaryForTexts(
                   glossaryEntries,
                   plainText ? [plainText, ...batchTexts] : batchTexts,
@@ -1043,12 +1040,17 @@ export class EntryTranslationApplicationService {
                   },
                 )
                 const requestContext: TranslationRequestContext | undefined =
-                  meta.articleTitle || previousParagraph || glossary.length > 0 || hasInlineCode
+                  meta.articleTitle ||
+                  previousParagraph ||
+                  glossary.length > 0 ||
+                  hasInlineCode ||
+                  hasInlineMarkup
                     ? {
                         ...(meta.articleTitle ? { articleTitle: meta.articleTitle } : {}),
                         ...(previousParagraph ? { previousParagraph } : {}),
                         ...(glossary.length > 0 ? { glossary } : {}),
                         ...(hasInlineCode ? { hasInlineCode: true } : {}),
+                        ...(hasInlineMarkup ? { hasInlineMarkup: true } : {}),
                       }
                     : undefined
                 const values = await translateTexts(

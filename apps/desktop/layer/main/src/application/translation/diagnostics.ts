@@ -47,7 +47,7 @@ type DiagnosticDetails = {
   completedBatches?: number
   totalBatches?: number
   failedBatches?: number
-  outputFormat?: "provider_json" | "text" | "json_array"
+  outputFormat?: "provider_json" | "text" | "json_array" | "xml_segments"
   validationIssue?:
     | "invalid_shape"
     | "count_mismatch"

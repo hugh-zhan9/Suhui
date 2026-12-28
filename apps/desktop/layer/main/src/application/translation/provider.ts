@@ -4,6 +4,20 @@ import type {
   TranslationProviderKind,
 } from "@suhui/shared"
 
+import type { OpenAIResponseBody } from "../ai/openai-transport"
+import {
+  endpoint,
+  extractResponsesOutputText,
+  hasResponsesRefusal,
+  HTML_RESPONSE_ERROR,
+  looksLikeHtml,
+  looksLikeSse,
+  readOpenAIStream,
+  readProviderError,
+  requestOpenAI,
+  stripThinking,
+} from "../ai/openai-transport"
+
 import type { TranslationTrace } from "./diagnostics"
 import { createTranslationTrace, logTranslation, translationErrorKind } from "./diagnostics"
 import type { TranslationGlossaryPromptItem } from "./glossary"
@@ -16,6 +30,8 @@ export interface TranslationRequestContext {
   previousParagraph?: string
   glossary?: TranslationGlossaryPromptItem[]
   hasInlineCode?: boolean
+  hasInlineMarkup?: boolean
+  segmentBatch?: boolean
 }
 
 export type TranslationProviderRuntimeConfig = {
@@ -46,63 +62,21 @@ const OPENAI_TARGET_LANGUAGE_MAP: Record<SupportedActionLanguage, string> = {
   "fr-FR": "French (fr-FR)",
 }
 
-const endpoint = (baseUrl: string, suffix: string) => {
-  const normalized = baseUrl.trim().replace(/\/+$/, "")
-  if (!normalized) throw new Error("翻译服务 Base URL 不能为空")
-  return normalized.endsWith(suffix) ? normalized : `${normalized}${suffix}`
-}
-
-const v1FallbackEndpoint = (baseUrl: string, suffix: string) => {
-  const normalized = baseUrl.trim().replace(/\/+$/, "")
-  if (!normalized) return undefined
-  try {
-    const parsed = new URL(normalized)
-    if (parsed.pathname !== "" && parsed.pathname !== "/") return undefined
-  } catch {
-    return undefined
-  }
-  return `${normalized}/v1${suffix}`
-}
-
-const HTML_RESPONSE_ERROR =
-  "在线 AI 返回了网页内容（text/html），请检查 Base URL 是否缺少 /v1（例如 https://example.com/v1）或路径配置有误"
-
-const isHtmlContentType = (contentType: string) =>
-  contentType.includes("text/html") || contentType.includes("application/xhtml+xml")
-
-const looksLikeHtml = (text: string) => /^<(?:!doctype\s+html|html\b)/i.test(text.trimStart())
-
-const looksLikeSse = (text: string) => /(?:^|\r?\n)\s*data:/m.test(text)
-
 const redactProviderError = (value: string, apiKey: string) => {
   let sanitized = value.replace(/\s+/g, " ").trim()
   if (apiKey) sanitized = sanitized.split(apiKey).join("[REDACTED]")
   return sanitized.replace(/\b(?:sk|key)-[A-Za-z0-9._~+/-]{8,}\b/gi, "[REDACTED]").slice(0, 500)
 }
 
-const providerError = async (provider: string, response: Response, apiKey: string) => {
-  let detail = ""
-  try {
-    const body = (await response.clone().json()) as {
-      code?: unknown
-      message?: unknown
-      error?: { code?: unknown; message?: unknown }
-    }
-    const code = body.error?.code ?? body.code
-    const message = body.error?.message ?? body.message
-    detail = [code, message]
-      .filter((item): item is string => typeof item === "string" && !!item.trim())
-      .join(": ")
-  } catch {
-    // Non-JSON error bodies are intentionally not exposed.
-  }
+const providerError = (provider: string, status: number, detail: string, apiKey: string) => {
   const safeDetail = redactProviderError(detail, apiKey)
   return new Error(
-    `${provider} 翻译请求失败（HTTP ${response.status}）${safeDetail ? `：${safeDetail}` : ""}`,
+    `${provider} 翻译请求失败（HTTP ${status}）${safeDetail ? `：${safeDetail}` : ""}`,
   )
 }
 
-const INLINE_CODE_INPUT_RE = /<code id="\d+">[\s\S]*?<\/code>/g
+const INLINE_XML_INPUT_RE = /<code id="\d+">[\s\S]*?<\/code>|<m id="\d+">|<\/m>/g
+const INLINE_XML_OUTPUT_RE = /<code\b[^>]*>[\s\S]*?<\/code>|<m\b[^>]*>|<\/m\s*>/gi
 const INLINE_CODE_OUTPUT_RE = /<code\b[^>]*>[\s\S]*?<\/code>/gi
 const DEEPL_CONTEXT_MAX_CHARS = 1_000
 
@@ -123,14 +97,21 @@ const unescapeXmlProse = (value: string) =>
     .replaceAll("&#39;", "'")
     .replaceAll("&amp;", "&")
 
-const mapOutsideInlineCode = (
+const mapProse = (
   text: string,
   transform: (prose: string) => string,
   pattern: RegExp,
+  markers?: TranslationRequestContext,
 ): string => {
   let out = ""
   let lastIndex = 0
   for (const match of text.matchAll(pattern)) {
+    // Decoded literal tags of a non-folded kind are still XML prose.
+    if (
+      markers &&
+      !(match[0].startsWith("<code") ? markers.hasInlineCode : markers.hasInlineMarkup)
+    )
+      continue
     const start = match.index!
     if (start > lastIndex) out += transform(text.slice(lastIndex, start))
     out += match[0]
@@ -149,8 +130,9 @@ export const translateWithDeepL = async (
 ): Promise<string[]> => {
   if (texts.length === 0) return []
   const hasInlineCode = requestContext?.hasInlineCode === true
-  const payloadTexts = hasInlineCode
-    ? texts.map((text) => mapOutsideInlineCode(text, escapeXmlProse, INLINE_CODE_INPUT_RE))
+  const xml = hasInlineCode || requestContext?.hasInlineMarkup
+  const payloadTexts = xml
+    ? texts.map((text) => mapProse(text, escapeXmlProse, INLINE_XML_INPUT_RE, requestContext))
     : texts
   const contextString = [
     requestContext?.articleTitle?.trim(),
@@ -171,11 +153,15 @@ export const translateWithDeepL = async (
       target_lang: LANGUAGE_MAP[language],
       preserve_formatting: true,
       ...(contextString ? { context: contextString } : {}),
-      ...(hasInlineCode ? { tag_handling: "xml", ignore_tags: ["code"] } : {}),
+      ...(xml ? { tag_handling: "xml" } : {}),
+      ...(hasInlineCode ? { ignore_tags: ["code"] } : {}),
     }),
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS.deepl),
   })
-  if (!response.ok) throw await providerError("DeepL", response, config.apiKey)
+  if (!response.ok) {
+    const { detail } = await readProviderError(response)
+    throw providerError("DeepL", response.status, detail, config.apiKey)
+  }
   const body = (await response.json()) as { translations?: Array<{ text?: unknown }> }
   const translations = body.translations?.map((item) => item.text)
   if (
@@ -186,8 +172,8 @@ export const translateWithDeepL = async (
     throw new Error("DeepL 返回了无效的翻译结果")
   }
   const strings = translations as string[]
-  return hasInlineCode
-    ? strings.map((text) => mapOutsideInlineCode(text, unescapeXmlProse, INLINE_CODE_OUTPUT_RE))
+  return xml
+    ? strings.map((text) => mapProse(text, unescapeXmlProse, INLINE_XML_OUTPUT_RE))
     : strings
 }
 
@@ -232,6 +218,7 @@ class TranslationResponseError extends Error {
       | "failed_output",
     readonly expectedCount: number,
     readonly receivedCount?: number,
+    readonly segments?: Map<number, string>,
   ) {
     const reason =
       validationIssue === "failed_output"
@@ -251,70 +238,9 @@ class TranslationResponseError extends Error {
   }
 }
 
-type ReasoningEffort = "none" | "minimal" | "low" | "omit"
-type OpenAIResponseBody = {
-  status?: unknown
-  choices?: Array<{ finish_reason?: unknown; message?: { content?: unknown; refusal?: unknown } }>
-  output_text?: unknown
-  output?: Array<{ content?: Array<{ type?: unknown; text?: unknown }> }>
-}
 type CompletionState = "complete" | "incomplete" | "unknown"
 
-const REASONING_FALLBACK_ORDER: readonly ReasoningEffort[] = ["none", "minimal", "low", "omit"]
-const MAX_REASONING_CACHE_ENTRIES = 64
-const reasoningModeCache = new Map<string, ReasoningEffort>()
-const resolvedEndpointCache = new Map<string, string>()
-
-export const resetReasoningModeCacheForTest = () => {
-  reasoningModeCache.clear()
-  resolvedEndpointCache.clear()
-}
-
-const endpointCacheKey = (
-  config: TranslationProviderRuntimeConfig,
-  apiProtocol: "chat-completions" | "responses",
-) => `${config.baseUrl.trim().replace(/\/+$/, "")}|${apiProtocol}`
-
-const setCachedResolvedEndpoint = (key: string, url: string) => {
-  resolvedEndpointCache.delete(key)
-  resolvedEndpointCache.set(key, url)
-  if (resolvedEndpointCache.size > MAX_REASONING_CACHE_ENTRIES) {
-    const oldest = resolvedEndpointCache.keys().next().value
-    if (oldest !== undefined) resolvedEndpointCache.delete(oldest)
-  }
-}
-
-const reasoningCacheKey = (
-  config: TranslationProviderRuntimeConfig,
-  apiProtocol: "chat-completions" | "responses",
-) => `${config.baseUrl.trim().replace(/\/+$/, "")}|${config.model?.trim() ?? ""}|${apiProtocol}`
-
-const setCachedReasoningMode = (key: string, mode: ReasoningEffort) => {
-  reasoningModeCache.delete(key)
-  reasoningModeCache.set(key, mode)
-  if (reasoningModeCache.size > MAX_REASONING_CACHE_ENTRIES) {
-    const oldest = reasoningModeCache.keys().next().value
-    if (oldest !== undefined) reasoningModeCache.delete(oldest)
-  }
-}
-
-const isReasoningParameterError = (status: number, errorMessage: string) =>
-  (status === 400 || status === 422) &&
-  /\b(?:reasoning|reasoning_effort|effort)\b/i.test(errorMessage)
-
-const extractResponsesOutputText = (body?: OpenAIResponseBody) => {
-  if (!body) return undefined
-  if (typeof body.output_text === "string") return body.output_text
-  if (!Array.isArray(body.output)) return undefined
-  const parts = body.output
-    .flatMap((item) => item.content ?? [])
-    .filter((item) => item.type === "output_text" && typeof item.text === "string")
-    .map((item) => item.text as string)
-  return parts.length > 0 ? parts.join("") : undefined
-}
-
-const hasResponsesRefusal = (body?: OpenAIResponseBody) =>
-  Boolean(body?.output?.some((item) => item.content?.some((part) => part.type === "refusal")))
+export { resetOpenAITransportCacheForTest as resetReasoningModeCacheForTest } from "../ai/openai-transport"
 
 const formatStreamProviderError = (payload: unknown, apiKey: string) => {
   const body =
@@ -334,221 +260,24 @@ const formatStreamProviderError = (payload: unknown, apiKey: string) => {
   return new Error(`在线 AI 流式翻译失败${safeDetail ? `：${safeDetail}` : ""}`)
 }
 
-async function* readSseDataEvents(response: Response): AsyncGenerator<string> {
-  if (!response.body) {
-    const text = await response.text()
-    let dataLines: string[] = []
-    for (const rawLine of text.split(/\r?\n/)) {
-      if (rawLine === "") {
-        if (dataLines.length > 0) {
-          yield dataLines.join("\n")
-          dataLines = []
-        }
-        continue
-      }
-      if (rawLine.startsWith("data:")) {
-        const value = rawLine.slice(5)
-        dataLines.push(value.startsWith(" ") ? value.slice(1) : value)
-      }
-    }
-    if (dataLines.length > 0) yield dataLines.join("\n")
-    return
-  }
-
-  const reader = response.body.getReader()
-  const decoder = new TextDecoder("utf-8")
-  let buffer = ""
-  let dataLines: string[] = []
-
-  const flushLine = (rawLine: string): string | null => {
-    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine
-    if (line === "") {
-      if (dataLines.length === 0) return null
-      const eventData = dataLines.join("\n")
-      dataLines = []
-      return eventData
-    }
-    if (line.startsWith("data:")) {
-      const value = line.slice(5)
-      dataLines.push(value.startsWith(" ") ? value.slice(1) : value)
-    }
-    return null
-  }
-
-  try {
-    while (true) {
-      const { value, done } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      let newlineIndex = buffer.indexOf("\n")
-      while (newlineIndex !== -1) {
-        const eventData = flushLine(buffer.slice(0, newlineIndex))
-        buffer = buffer.slice(newlineIndex + 1)
-        if (eventData !== null) yield eventData
-        newlineIndex = buffer.indexOf("\n")
-      }
-    }
-    buffer += decoder.decode()
-    if (buffer.length > 0) {
-      const eventData = flushLine(buffer)
-      if (eventData !== null) yield eventData
-    }
-    if (dataLines.length > 0) yield dataLines.join("\n")
-  } finally {
-    reader.releaseLock()
-  }
-}
-
 const parseOpenAIStreamResponse = async (
   response: Response,
   useResponses: boolean,
   expectedCount: number,
   apiKey: string,
 ): Promise<{ content: string; completionState: CompletionState }> => {
-  let deltaText = ""
-  let sawDelta = false
-  let doneText: string | undefined
-  let finalResponse: OpenAIResponseBody | undefined
-  let terminalType: string | undefined
-  let finishReason: string | undefined
-  let refused = false
-  let doneSeen = false
-
-  const processDataItem = (trimmed: string): boolean => {
-    if (!trimmed) return false
-    if (trimmed === "[DONE]") {
-      doneSeen = true
-      return true
-    }
-    let payload: Record<string, unknown>
-    try {
-      const parsed = JSON.parse(trimmed) as unknown
-      if (!parsed || typeof parsed !== "object") return false
-      payload = parsed as Record<string, unknown>
-    } catch {
-      throw new TranslationJsonError("response_body")
-    }
-
-    if (useResponses) {
-      const eventType = typeof payload.type === "string" ? payload.type : ""
-      if (eventType === "error") throw formatStreamProviderError(payload, apiKey)
-      if (eventType === "response.output_text.delta" && typeof payload.delta === "string") {
-        deltaText += payload.delta
-        sawDelta = true
-      } else if (eventType === "response.output_text.done" && typeof payload.text === "string") {
-        doneText = payload.text
-      } else if (eventType === "response.refusal.delta" || eventType === "response.refusal.done") {
-        refused = true
-      } else if (
-        eventType === "response.completed" ||
-        eventType === "response.incomplete" ||
-        eventType === "response.failed" ||
-        eventType === "response.cancelled"
-      ) {
-        terminalType = eventType
-        if (payload.response && typeof payload.response === "object") {
-          finalResponse = payload.response as OpenAIResponseBody
-        }
-      }
-      return false
-    }
-
-    if (payload.error) throw formatStreamProviderError(payload, apiKey)
-    const choice = Array.isArray(payload.choices)
-      ? (payload.choices[0] as
-          | {
-              finish_reason?: unknown
-              delta?: { content?: unknown; refusal?: unknown }
-            }
-          | undefined)
-      : undefined
-    if (typeof choice?.delta?.content === "string") {
-      deltaText += choice.delta.content
-      sawDelta = true
-    }
-    if (typeof choice?.delta?.refusal === "string" && choice.delta.refusal.trim()) {
-      refused = true
-    }
-    if (typeof choice?.finish_reason === "string" && choice.finish_reason) {
-      finishReason = choice.finish_reason
-    }
-    return false
-  }
-
-  for await (const rawData of readSseDataEvents(response)) {
-    const trimmed = rawData.trim()
-    if (!trimmed) continue
-    try {
-      if (processDataItem(trimmed)) break
-    } catch (error) {
-      // Tolerate proxies that emit consecutive `data:` lines without blank-line separators.
-      if (error instanceof TranslationJsonError && trimmed.includes("\n")) {
-        let stop = false
-        for (const line of trimmed.split(/\r?\n/)) {
-          if (processDataItem(line.trim())) {
-            stop = true
-            break
-          }
-        }
-        if (stop) break
-        continue
-      }
-      throw error
-    }
-  }
-
-  if (useResponses) {
-    if (refused || hasResponsesRefusal(finalResponse)) {
-      throw new TranslationResponseError("refused_output", expectedCount)
-    }
-    if (
-      terminalType === "response.failed" ||
-      terminalType === "response.cancelled" ||
-      finalResponse?.status === "failed" ||
-      finalResponse?.status === "cancelled"
-    ) {
-      throw new TranslationResponseError("failed_output", expectedCount)
-    }
-    const completionState: CompletionState =
-      terminalType === "response.incomplete" ||
-      (typeof finalResponse?.status === "string" &&
-        ["incomplete", "in_progress", "queued"].includes(finalResponse.status))
-        ? "incomplete"
-        : terminalType === "response.completed" || finalResponse?.status === "completed" || doneSeen
-          ? "complete"
-          : "unknown"
-    if (completionState === "incomplete") {
-      throw new TranslationResponseError("incomplete_output", expectedCount)
-    }
-    const content = sawDelta
-      ? deltaText
-      : (doneText ?? extractResponsesOutputText(finalResponse) ?? "")
-    if (
-      !sawDelta &&
-      doneText === undefined &&
-      extractResponsesOutputText(finalResponse) === undefined
-    ) {
-      throw new TranslationResponseError("empty_output", expectedCount)
-    }
-    return { content, completionState }
-  }
-
-  if (refused || finishReason === "content_filter") {
-    throw new TranslationResponseError("refused_output", expectedCount)
-  }
-  const completionState: CompletionState =
-    finishReason === "length"
-      ? "incomplete"
-      : finishReason === "stop" || doneSeen
-        ? "complete"
-        : "unknown"
-  if (completionState === "incomplete") {
+  const { content, completionState, failed, refused } = await readOpenAIStream(
+    response,
+    useResponses,
+    () => new TranslationJsonError("response_body"),
+    (payload) => formatStreamProviderError(payload, apiKey),
+  )
+  if (refused) throw new TranslationResponseError("refused_output", expectedCount)
+  if (failed) throw new TranslationResponseError("failed_output", expectedCount)
+  if (completionState === "incomplete")
     throw new TranslationResponseError("incomplete_output", expectedCount)
-  }
-  if (!sawDelta) {
-    throw new TranslationResponseError("empty_output", expectedCount)
-  }
-  return { content: deltaText, completionState }
+  if (content === undefined) throw new TranslationResponseError("empty_output", expectedCount)
+  return { content, completionState }
 }
 
 const parseOpenAIJsonResponse = async (
@@ -604,6 +333,31 @@ const parseOpenAIJsonResponse = async (
   return { content, completionState }
 }
 
+const parseSegments = (content: string, texts: string[]) => {
+  const segments = new Map<number, string>()
+  const seen = new Set<number>()
+  // A missing closing tag must not consume the next intact segment.
+  const pattern = /<seg\b[^>]*?\bid=["']?(\d+)["']?(?=\s|>)[^>]*>((?:(?!<seg\b)[\s\S])*?)<\/seg>/gi
+  for (const match of content.matchAll(pattern)) {
+    const id = Number(match[1])
+    const source = texts[id]
+    if (source === undefined) continue
+    if (seen.has(id)) {
+      segments.delete(id)
+      continue
+    }
+    seen.add(id)
+    let value = match[2]!
+    if (!/^\r?\n/.test(source)) value = value.replace(/^\r?\n/, "")
+    if (!/\n$/.test(source)) value = value.replace(/\r?\n$/, "")
+    if (value.trim() || !source.trim()) segments.set(id, value)
+  }
+  if (segments.size !== texts.length) {
+    throw new TranslationResponseError("count_mismatch", texts.length, segments.size, segments)
+  }
+  return texts.map((_, index) => segments.get(index)!)
+}
+
 export const translateWithOpenAICompatible = async (
   config: TranslationProviderRuntimeConfig,
   texts: string[],
@@ -615,30 +369,39 @@ export const translateWithOpenAICompatible = async (
   if (!config.model?.trim()) throw new Error("在线 AI 模型不能为空")
 
   const singleText = texts.length === 1
+  const segmentBatch = !singleText && requestContext?.segmentBatch === true
   const targetLanguage = OPENAI_TARGET_LANGUAGE_MAP[language]
   const sharedGuidance = [
     "Produce natural, accurate, idiomatic translations that fit the domain context; avoid literal word-for-word mistranslations of technical or domain terminology and idioms.",
     'If "context" ("articleTitle", "previousParagraph") is provided in the JSON input, use it only as read-only background to disambiguate terminology and tone—never translate or include any part of "context" in the output.',
     'If "glossary" is provided in the JSON input, each rule has "source", "target", and optional "when". Apply "target" only when the rule\'s "when" scenario matches the actual meaning in this text (if "when" does not fit the context, such as food versus software, translate normally according to context).',
     'If the input contains inline code placeholders like <code id="0">...</code>, preserve every <code id="N">...</code> tag with its exact id and unmodified inner code text; you may reorder surrounding prose naturally around them.',
+    'Preserve inline formatting markers like <m id="0">...</m> with their exact ids and nesting. Translate their contents and reorder the marked phrases naturally.',
   ]
-  const systemPrompt = singleText
+  const systemPrompt = segmentBatch
     ? [
-        `Translate and convert the input text from any source language or script faithfully and naturally into ${targetLanguage}.`,
-        `Always output in ${targetLanguage}, including converting between different scripts or regional forms so the result strictly uses ${targetLanguage}.`,
+        `Translate all ${texts.length} segments naturally and coherently into ${targetLanguage}. Keep terminology consistent across paragraphs.`,
         ...sharedGuidance,
-        "The input contains one text. Return only the translated text itself, without a JSON wrapper, labels, commentary or surrounding code fences.",
-        "Preserve punctuation, paragraph breaks, literal code, URLs, identifiers, and proper acronyms from the source.",
+        'Keep each <code id="K">...</code> and <m id="K">...</m> within its own segment. Never merge, split or omit segments.',
+        `Return ONLY <seg id="0">...</seg> through <seg id="${texts.length - 1}">...</seg>, one per line, without commentary, code fences or JSON escaping.`,
       ].join(" ")
-    : [
-        `Translate and convert every item in the input texts array from any source language or script faithfully and naturally into ${targetLanguage}. Do not add commentary or markup.`,
-        `Always output in ${targetLanguage}, including converting between different scripts or regional forms so every translated item strictly uses ${targetLanguage}.`,
-        ...sharedGuidance,
-        `The input texts array contains exactly ${texts.length} items. Return a translations array containing exactly ${texts.length} strings in the same order.`,
-        "Each output at index i must translate only texts[i]. Neighboring items may be fragments of the same paragraph separated by inline formatting; use them as context but never merge, split, reorder or omit array items.",
-        "Keep punctuation-only items, empty strings, literal code, URLs, identifiers, and proper acronyms in their original positions.",
-        'Return only one JSON object with the key "translations". Check the array length and that every item is a string before responding.',
-      ].join(" ")
+    : singleText
+      ? [
+          `Translate and convert the input text from any source language or script faithfully and naturally into ${targetLanguage}.`,
+          `Always output in ${targetLanguage}, including converting between different scripts or regional forms so the result strictly uses ${targetLanguage}.`,
+          ...sharedGuidance,
+          "The input contains one text. Return only the translated text itself, without a JSON wrapper, labels, commentary or surrounding code fences.",
+          "Preserve punctuation, paragraph breaks, literal code, URLs, identifiers, and proper acronyms from the source.",
+        ].join(" ")
+      : [
+          `Translate and convert every item in the input texts array from any source language or script faithfully and naturally into ${targetLanguage}. Do not add commentary or markup.`,
+          `Always output in ${targetLanguage}, including converting between different scripts or regional forms so every translated item strictly uses ${targetLanguage}.`,
+          ...sharedGuidance,
+          `The input texts array contains exactly ${texts.length} items. Return a translations array containing exactly ${texts.length} strings in the same order.`,
+          "Each output at index i must translate only texts[i]. Neighboring items may be fragments of the same paragraph separated by inline formatting; use them as context but never merge, split, reorder or omit array items.",
+          "Keep punctuation-only items, empty strings, literal code, URLs, identifiers, and proper acronyms in their original positions.",
+          'Return only one JSON object with the key "translations". Check the array length and that every item is a string before responding.',
+        ].join(" ")
 
   const contextPayload: Record<string, string> = {}
   if (requestContext?.articleTitle?.trim()) {
@@ -660,104 +423,30 @@ export const translateWithOpenAICompatible = async (
     targetLanguage,
     ...(Object.keys(contextPayload).length > 0 ? { context: contextPayload } : {}),
     ...(glossaryPayload.length > 0 ? { glossary: glossaryPayload } : {}),
-    ...(singleText ? { text: texts[0] } : { texts }),
+    ...(segmentBatch
+      ? { segments: texts.map((text, i) => `<seg id="${i}">${text}</seg>`).join("\n") }
+      : singleText
+        ? { text: texts[0] }
+        : { texts }),
   })
-  const apiProtocol = config.apiProtocol === "responses" ? "responses" : "chat-completions"
-  const useResponses = apiProtocol === "responses"
-  const suffix = useResponses ? "/responses" : "/chat/completions"
-  const directUrl = endpoint(config.baseUrl, suffix)
-  const v1Url = v1FallbackEndpoint(config.baseUrl, suffix)
-  const epKey = endpointCacheKey(config, apiProtocol)
-  let targetUrl = resolvedEndpointCache.get(epKey) ?? directUrl
-  let triedV1Fallback = !v1Url || targetUrl === v1Url
-  const cacheKey = reasoningCacheKey(config, apiProtocol)
-  const preferredMode = reasoningModeCache.get(cacheKey) ?? "none"
-  const startIndex = REASONING_FALLBACK_ORDER.indexOf(preferredMode)
-  const modes = REASONING_FALLBACK_ORDER.slice(startIndex === -1 ? 0 : startIndex)
-  const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS["openai-compatible"])
-
-  let response: Response | undefined
-  let activeMode: ReasoningEffort = modes[0]!
-  for (let index = 0; index < modes.length; index += 1) {
-    const mode = modes[index]!
-    activeMode = mode
-    const candidate = await fetchImpl(targetUrl, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${config.apiKey}`,
-        "Content-Type": "application/json",
-        Accept: "text/event-stream, application/json",
-      },
-      body: JSON.stringify(
-        useResponses
-          ? {
-              model: config.model.trim(),
-              instructions: systemPrompt,
-              input: userPrompt,
-              stream: true,
-              ...(mode === "omit" ? {} : { reasoning: { effort: mode } }),
-            }
-          : {
-              model: config.model.trim(),
-              temperature: 0,
-              stream: true,
-              ...(mode === "omit" ? {} : { reasoning_effort: mode }),
-              messages: [
-                { role: "system", content: systemPrompt },
-                { role: "user", content: userPrompt },
-              ],
-            },
-      ),
-      signal,
-    })
-    const candidateContentType = candidate.headers.get("content-type")?.toLowerCase() ?? ""
-    const isHtml = isHtmlContentType(candidateContentType)
-    if (
-      !triedV1Fallback &&
-      v1Url &&
-      ((candidate.ok && isHtml) || candidate.status === 404 || candidate.status === 405)
-    ) {
-      await candidate.body?.cancel().catch(() => {})
-      targetUrl = v1Url
-      triedV1Fallback = true
-      index -= 1
-      continue
-    }
-    if (candidate.ok) {
-      if (isHtml) {
-        await candidate.body?.cancel().catch(() => {})
-        throw new Error(HTML_RESPONSE_ERROR)
-      }
-      if (targetUrl === v1Url && v1Url) {
-        setCachedResolvedEndpoint(epKey, v1Url)
-      }
-      response = candidate
-      setCachedReasoningMode(cacheKey, activeMode)
-      break
-    }
-    if (
-      targetUrl === v1Url &&
-      v1Url &&
-      !isHtml &&
-      candidate.status !== 404 &&
-      candidate.status !== 405
-    ) {
-      setCachedResolvedEndpoint(epKey, v1Url)
-    }
-    const err = await providerError("在线 AI", candidate, config.apiKey)
-    const hasNext = index + 1 < modes.length
-    if (hasNext && isReasoningParameterError(candidate.status, err.message)) {
-      continue
-    }
-    throw err
-  }
-  if (!response) throw new Error("在线 AI 翻译请求失败")
+  const useResponses = config.apiProtocol === "responses"
+  const response = await requestOpenAI(config, {
+    systemPrompt,
+    userPrompt,
+    temperature: 0,
+    fetchImpl,
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS["openai-compatible"]),
+    httpError: (status, detail) => providerError("在线 AI", status, detail, config.apiKey),
+    htmlError: () => new Error(HTML_RESPONSE_ERROR),
+  })
 
   const contentType = response.headers.get("content-type")?.toLowerCase() ?? ""
-  const { content, completionState } = contentType.includes("text/event-stream")
+  const { content: rawContent, completionState } = contentType.includes("text/event-stream")
     ? await parseOpenAIStreamResponse(response, useResponses, texts.length, config.apiKey)
     : await parseOpenAIJsonResponse(response, useResponses, texts.length, config.apiKey)
 
+  const preserveLiteralThink = texts.some((item) => /<think\b/i.test(item))
+  const content = stripThinking(rawContent, preserveLiteralThink)
   if (singleText) {
     if (texts[0]!.trim() && !content.trim()) {
       throw new TranslationResponseError("empty_output", 1)
@@ -765,6 +454,10 @@ export const translateWithOpenAICompatible = async (
     // A single result has no slot ambiguity. Do not make its punctuation obey JSON syntax.
     return [content]
   }
+  if (segmentBatch && !content.trim() && texts.some((item) => item.trim())) {
+    throw new TranslationResponseError("empty_output", texts.length)
+  }
+  if (segmentBatch && /<seg\b/i.test(content)) return parseSegments(content, texts)
   let parsed: unknown
   try {
     parsed = extractJsonObject(content)
@@ -781,7 +474,14 @@ export const translateWithOpenAICompatible = async (
   if (translations.length !== texts.length) {
     throw new TranslationResponseError("count_mismatch", texts.length, translations.length)
   }
-  if (translations.some((item) => typeof item !== "string")) {
+  if (segmentBatch) {
+    const valid = new Map<number, string>()
+    translations.forEach((item, i) => {
+      if (typeof item === "string" && (item.trim() || !texts[i]!.trim())) valid.set(i, item)
+    })
+    if (valid.size !== texts.length)
+      throw new TranslationResponseError("invalid_item", texts.length, translations.length, valid)
+  } else if (translations.some((item) => typeof item !== "string")) {
     throw new TranslationResponseError("invalid_item", texts.length, translations.length)
   }
   return translations as string[]
@@ -813,7 +513,9 @@ export const translateTexts = async (
         ? ("provider_json" as const)
         : texts.length === 1
           ? ("text" as const)
-          : ("json_array" as const),
+          : requestContext?.segmentBatch
+            ? ("xml_segments" as const)
+            : ("json_array" as const),
   }
   let phase: "waiting_response" | "reading_response" = "waiting_response"
   let httpStatus: number | undefined
@@ -833,14 +535,7 @@ export const translateTexts = async (
     const rawResult = await (config.provider === "deepl"
       ? translateWithDeepL(config, texts, language, tracedFetch, requestContext)
       : translateWithOpenAICompatible(config, texts, language, tracedFetch, requestContext))
-    const result =
-      language === "zh-CN"
-        ? rawResult.map((item) =>
-            requestContext?.hasInlineCode
-              ? mapOutsideInlineCode(item, convertTraditionalToSimplified, INLINE_CODE_OUTPUT_RE)
-              : convertTraditionalToSimplified(item),
-          )
-        : rawResult
+    const result = language === "zh-CN" ? rawResult.map(simplifyProse) : rawResult
     logTranslation(trace, "request.completed", {
       ...details,
       httpStatus,
@@ -889,6 +584,46 @@ export const translateTexts = async (
       )
       timeout.name = "TimeoutError"
       throw timeout
+    }
+    throw error
+  }
+}
+
+const simplifyProse = (text: string) =>
+  mapProse(text, convertTraditionalToSimplified, INLINE_CODE_OUTPUT_RE)
+
+// Only format failures leave holes for single-paragraph translation. Transport
+// and completion errors propagate to the entire group without another request.
+export const translateParagraphGroup = async (
+  config: TranslationProviderRuntimeConfig,
+  texts: string[],
+  language: SupportedActionLanguage,
+  fetchImpl: Fetch,
+  trace: TranslationTrace,
+  contexts: Array<TranslationRequestContext | undefined>,
+): Promise<Array<string | undefined>> => {
+  const glossary = new Map<string, TranslationGlossaryPromptItem>()
+  for (const context of contexts) {
+    for (const item of context?.glossary ?? []) glossary.set(item.source, item)
+  }
+  try {
+    return await translateTexts(config, texts, language, fetchImpl, trace, {
+      ...contexts[0],
+      segmentBatch: true,
+      glossary: [...glossary.values()],
+      hasInlineCode: contexts.some((context) => context?.hasInlineCode),
+      hasInlineMarkup: contexts.some((context) => context?.hasInlineMarkup),
+    })
+  } catch (error) {
+    if (error instanceof TranslationJsonError && error.parseStage === "translation_json") return []
+    if (
+      error instanceof TranslationResponseError &&
+      ["invalid_shape", "count_mismatch", "invalid_item"].includes(error.validationIssue)
+    ) {
+      return texts.map((_, i) => {
+        const value = error.segments?.get(i)
+        return value !== undefined && language === "zh-CN" ? simplifyProse(value) : value
+      })
     }
     throw error
   }

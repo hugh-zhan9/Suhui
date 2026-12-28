@@ -9,13 +9,17 @@ import type {
 import type { TranslationTrace } from "./diagnostics"
 import { logTranslation, translationErrorKind } from "./diagnostics"
 import { selectGlossaryForTexts } from "./glossary"
-import { createHtmlTranslationPlan, splitTranslationParagraph } from "./html"
+import {
+  createHtmlTranslationPlan,
+  INLINE_CODE_MARKER_ERROR,
+  splitTranslationParagraph,
+} from "./html"
 import type { TranslationProviderRuntimeConfig, TranslationRequestContext } from "./provider"
-import { translateTexts } from "./provider"
+import { translateParagraphGroup, translateTexts } from "./provider"
 import type { TranslationRequestPool } from "./request-pool"
-import { ARTICLE_TRANSLATION_CONCURRENCY } from "./request-pool"
+import { ARTICLE_TRANSLATION_CONCURRENCY, groupParagraphs } from "./request-pool"
 
-export const TRANSLATION_PLAN_VERSION = 2
+export const TRANSLATION_PLAN_VERSION = 3
 export interface SavedTranslationBatch {
   batchId: string
   values: string[]
@@ -169,77 +173,122 @@ export class ReaderTranslationSession {
     const runtime = needsProvider ? config() : undefined
     const glossaryEntries = needsProvider ? (this.contextOptions.getGlossaryEntries?.() ?? []) : []
     this.listeners.add(onProgress)
+    const groups = groupParagraphs(tasks)
+    type Task = (typeof tasks)[number]
+    const batchTrace = (task: Task) => ({
+      ...trace,
+      target: task.target,
+      batchIndex: task.batchIndex,
+      totalBatches:
+        task.target === "title"
+          ? this.tasks.length - this.plan.batches.length
+          : this.plan.batches.length,
+    })
+    const report = () => {
+      this.revision += 1
+      for (const listener of this.listeners) listener(this.snapshot())
+      logTranslation(trace, "body.progress", {
+        completedBatches: this.state.completedBatches,
+        totalBatches: this.state.totalBatches,
+        failedBatches: this.failures.size,
+      })
+    }
+    const fail = (task: Task, error: unknown) => {
+      const message = error instanceof Error ? error.message : "翻译请求失败"
+      this.failures.set(task.id, {
+        id: task.id,
+        target: task.target,
+        batchIndex: task.batchIndex,
+        error: message.includes(trace.traceId) ? message : `${message}\n诊断 ID：${trace.traceId}`,
+      })
+      logTranslation(batchTrace(task), "batch.failed", { errorKind: translationErrorKind(error) })
+      report()
+    }
+
+    const runGroup = async (group: Task[]) => {
+      const contexts = group.map((task) =>
+        task.values ? undefined : this.buildRequestContext(task, glossaryEntries),
+      )
+      if (group.length > 1) {
+        let results: Array<string | undefined>
+        try {
+          results = await translateParagraphGroup(
+            runtime!,
+            group.map((task) => task.texts[0]!),
+            this.input.language,
+            fetchImpl,
+            batchTrace(group[0]!),
+            contexts,
+          )
+        } catch (error) {
+          for (const task of group) fail(task, error)
+          return
+        }
+        group.forEach((task, i) => {
+          const value = results[i]
+          if (value === undefined) return
+          try {
+            this.plan.validateBatchTranslations(task.offset, [value])
+            task.values = [value]
+          } catch (error) {
+            if (!(error instanceof Error && error.message === INLINE_CODE_MARKER_ERROR)) throw error
+          }
+        })
+      }
+
+      // Publish valid slots before spending any time translating missing ones.
+      const ordered = group.map((task, i) => ({ task, context: contexts[i] }))
+      ordered.sort((a, b) => Number(!!b.task.values) - Number(!!a.task.values))
+      for (const { task, context } of ordered) {
+        if (!task.values) {
+          try {
+            const values = await translateTexts(
+              runtime!,
+              task.texts,
+              this.input.language,
+              fetchImpl,
+              batchTrace(task),
+              context,
+            )
+            if (task.target !== "title") this.plan.validateBatchTranslations(task.offset, values)
+            task.values = values
+          } catch (error) {
+            fail(task, error)
+            continue
+          }
+        }
+        try {
+          await this.save({ batchId: task.id, values: task.values })
+        } catch (error) {
+          logTranslation(batchTrace(task), "batch.persist_failed", {
+            errorKind: translationErrorKind(error),
+          })
+          fail(task, new Error("译文保存到数据库失败，请重试保存", { cause: error }))
+          continue
+        }
+        this.completeTask(task)
+        report()
+      }
+    }
     let next = 0
     const worker = async () => {
-      while (next < tasks.length) {
-        const task = tasks[next++]!
-        let pending = this.inFlight.get(task.id)
+      while (next < groups.length) {
+        const group = groups[next++]!
+        let pending = this.inFlight.get(group[0]!.id)
         if (!pending) {
           pending = this.pool
-            .run(async () => {
-              const batchTrace = {
-                ...trace,
-                target: task.target,
-                batchIndex: task.batchIndex,
-                totalBatches: this.tasks.filter((candidate) => candidate.target === task.target)
-                  .length,
-              }
-              try {
-                if (!task.values) {
-                  const requestContext = this.buildRequestContext(task, glossaryEntries)
-                  const translatedValues = await translateTexts(
-                    runtime!,
-                    task.texts,
-                    this.input.language,
-                    fetchImpl,
-                    batchTrace,
-                    requestContext,
-                  )
-                  if (task.target !== "title") {
-                    this.plan.validateBatchTranslations(task.offset, translatedValues)
-                  }
-                  task.values = translatedValues
-                }
-                try {
-                  await this.save({ batchId: task.id, values: task.values })
-                } catch (error) {
-                  logTranslation(batchTrace, "batch.persist_failed", {
-                    errorKind: translationErrorKind(error),
-                  })
-                  throw new Error("译文保存到数据库失败，请重试保存", { cause: error })
-                }
-                this.completeTask(task)
-              } catch (error) {
-                const message = error instanceof Error ? error.message : "翻译请求失败"
-                this.failures.set(task.id, {
-                  id: task.id,
-                  target: task.target,
-                  batchIndex: task.batchIndex,
-                  error: message.includes(trace.traceId)
-                    ? message
-                    : `${message}\n诊断 ID：${trace.traceId}`,
-                })
-                logTranslation(batchTrace, "batch.failed", {
-                  errorKind: translationErrorKind(error),
-                })
-              }
-              this.revision += 1
-              for (const listener of this.listeners) listener(this.snapshot())
-              logTranslation(trace, "body.progress", {
-                completedBatches: this.state.completedBatches,
-                totalBatches: this.state.totalBatches,
-                failedBatches: this.failures.size,
-              })
+            .run(() => runGroup(group))
+            .finally(() => {
+              for (const task of group) this.inFlight.delete(task.id)
             })
-            .finally(() => this.inFlight.delete(task.id))
-          this.inFlight.set(task.id, pending)
+          for (const task of group) this.inFlight.set(task.id, pending)
         }
         await pending
       }
     }
     try {
       const settled = await Promise.allSettled(
-        Array.from({ length: Math.min(ARTICLE_TRANSLATION_CONCURRENCY, tasks.length) }, worker),
+        Array.from({ length: Math.min(ARTICLE_TRANSLATION_CONCURRENCY, groups.length) }, worker),
       )
       const failed = settled.find((result) => result.status === "rejected")
       if (failed?.status === "rejected") throw failed.reason
@@ -266,6 +315,7 @@ export class ReaderTranslationSession {
     const plainText = this.plan.batchPlainTexts[planIndex]
     const previousParagraph = this.plan.batchContexts[planIndex]?.previousParagraph
     const hasInlineCode = this.plan.batchHasInlineCode[planIndex] === true
+    const hasInlineMarkup = this.plan.batchHasInlineMarkup[planIndex] === true
     const glossary = selectGlossaryForTexts(
       glossaryEntries,
       plainText ? [plainText, ...task.texts] : task.texts,
@@ -283,6 +333,7 @@ export class ReaderTranslationSession {
       ...(previousParagraph ? { previousParagraph } : {}),
       ...(glossary.length > 0 ? { glossary } : {}),
       ...(hasInlineCode ? { hasInlineCode: true } : {}),
+      ...(hasInlineMarkup ? { hasInlineMarkup: true } : {}),
     }
     return Object.keys(context).length > 0 ? context : undefined
   }

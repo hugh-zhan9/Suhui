@@ -13,10 +13,23 @@ public struct HTMLTranslationPlan: Sendable {
         }
     }
 
+    public struct InlineMarkup: Sendable, Equatable {
+        public let id: Int
+        public let openHTML: String
+        public let closeHTML: String
+
+        public init(id: Int, openHTML: String, closeHTML: String) {
+            self.id = id
+            self.openHTML = openHTML
+            self.closeHTML = closeHTML
+        }
+    }
+
     public struct Batch: Sendable, Equatable {
         public let unitIndices: [Int]
         public let texts: [String]
         public let hasInlineCode: Bool
+        public let hasInlineMarkup: Bool
         public let plainText: String
         public let previousParagraph: String?
 
@@ -24,12 +37,14 @@ public struct HTMLTranslationPlan: Sendable {
             unitIndices: [Int],
             texts: [String],
             hasInlineCode: Bool = false,
+            hasInlineMarkup: Bool = false,
             plainText: String = "",
             previousParagraph: String? = nil
         ) {
             self.unitIndices = unitIndices
             self.texts = texts
             self.hasInlineCode = hasInlineCode
+            self.hasInlineMarkup = hasInlineMarkup
             self.plainText = plainText
             self.previousParagraph = previousParagraph
         }
@@ -39,7 +54,14 @@ public struct HTMLTranslationPlan: Sendable {
 
     private static let largeParagraphCharacters = 2_000
     private static let maxInlineCodeUTF16Length = 160
+    private static let maxFoldableInlineElementUTF16Length = 1_500
     private static let maxPreviousParagraphCharacters = 400
+
+    private static let foldableInlineTags: Set<String> = [
+        "a", "abbr", "b", "bdi", "bdo", "cite", "data", "del", "dfn", "em",
+        "i", "ins", "kbd", "mark", "q", "s", "samp", "small", "span", "strong",
+        "sub", "sup", "time", "u", "var",
+    ]
 
     private static let excludedTags: Set<String> = [
         "pre", "script", "style", "noscript", "svg", "math",
@@ -74,6 +96,26 @@ public struct HTMLTranslationPlan: Sendable {
     )
     private static let strayCodeTagRegex = try! NSRegularExpression(
         pattern: #"<\/?code\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let strayMarkupTagRegex = try! NSRegularExpression(
+        pattern: #"<\/?m\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let markupOpenTagRegex = try! NSRegularExpression(
+        pattern: #"<m\b[^>]*\bid=["']?(\d+)["']?[^>]*>"#,
+        options: [.caseInsensitive]
+    )
+    private static let markupCloseTagRegex = try! NSRegularExpression(
+        pattern: #"<\/m\s*>"#,
+        options: [.caseInsensitive]
+    )
+    private static let markupAnyTagRegex = try! NSRegularExpression(
+        pattern: #"<(?:m\b[^>]*|\/m\s*)>"#,
+        options: [.caseInsensitive]
+    )
+    private static let markupIDAttrRegex = try! NSRegularExpression(
+        pattern: #"\bid=["']?(\d+)["']?"#,
         options: [.caseInsensitive]
     )
     private static let backtickSpanRegex = try! NSRegularExpression(
@@ -114,6 +156,27 @@ public struct HTMLTranslationPlan: Sendable {
     private enum RunAtom: Sendable {
         case text(raw: String, decoded: String)
         case inlineCode(rawHTML: String, decodedText: String)
+        case inlineMarkup(
+            openHTML: String,
+            closeHTML: String,
+            children: [RunAtom],
+            rawHTML: String,
+            decodedText: String
+        )
+
+        var rawHTML: String {
+            switch self {
+            case let .text(raw, _): return raw
+            case let .inlineCode(rawHTML, _): return rawHTML
+            case let .inlineMarkup(_, _, _, rawHTML, _): return rawHTML
+            }
+        }
+    }
+
+    private struct MarkupTagSpan: Sendable {
+        let range: NSRange
+        let globalID: Int
+        let isClosing: Bool
     }
 
     private struct Fragment: Sendable {
@@ -123,6 +186,8 @@ public struct HTMLTranslationPlan: Sendable {
         let leadingWhitespace: String
         let trailingWhitespace: String
         let inlineCodes: [InlineCode]
+        let inlineMarkups: [InlineMarkup]
+        let hasLiteralMarkupTag: Bool
     }
 
     private enum Segment: Sendable {
@@ -139,10 +204,14 @@ public struct HTMLTranslationPlan: Sendable {
         let segmentIndex: Int
         let serialized: String
         let codeSpans: [(range: NSRange, globalID: Int)]
+        let markupTags: [MarkupTagSpan]
+        let topLevelRawSpans: [(range: NSRange, rawHTML: String)]
     }
 
     private let segments: [Segment]
     private let unitInlineCodes: [[InlineCode]]
+    private let unitInlineMarkups: [[InlineMarkup]]
+    private let unitHasLiteralMarkupTag: [Bool]
     public let units: [String]
     public let batches: [Batch]
 
@@ -155,36 +224,99 @@ public struct HTMLTranslationPlan: Sendable {
         var currentParagraph: [ParagraphSlice] = []
         var currentRunAtoms: [RunAtom] = []
 
-        func flushRun() {
-            guard !currentRunAtoms.isEmpty else { return }
-            let hasInlineCode = currentRunAtoms.contains {
-                if case .inlineCode = $0 { return true }
+        func containsInlineCode(_ atoms: [RunAtom]) -> Bool {
+            for atom in atoms {
+                switch atom {
+                case .inlineCode:
+                    return true
+                case let .inlineMarkup(_, _, children, _, _):
+                    if containsInlineCode(children) { return true }
+                case .text:
+                    break
+                }
+            }
+            return false
+        }
+
+        func containsInlineMarkup(_ atoms: [RunAtom]) -> Bool {
+            atoms.contains {
+                if case .inlineMarkup = $0 { return true }
                 return false
             }
-            let hasLiteralCodeTag = hasInlineCode && currentRunAtoms.contains { atom in
-                guard case let .text(_, decoded) = atom else { return false }
-                let ns = decoded as NSString
-                return Self.strayCodeTagRegex.firstMatch(in: decoded, range: NSRange(location: 0, length: ns.length)) != nil
-            }
+        }
 
-            if hasLiteralCodeTag {
-                for atom in currentRunAtoms {
-                    switch atom {
-                    case let .text(raw, _):
-                        let segIndex = rawSegments.count
-                        rawSegments.append(.runSlot(rawHTML: raw, fragments: []))
-                        currentParagraph.append(ParagraphSlice(segmentIndex: segIndex, atoms: [atom]))
-                    case let .inlineCode(rawHTML, _):
-                        rawSegments.append(.markup(rawHTML))
+        func proseMatches(_ atoms: [RunAtom], regex: NSRegularExpression) -> Bool {
+            for atom in atoms {
+                switch atom {
+                case let .text(_, decoded):
+                    let ns = decoded as NSString
+                    if regex.firstMatch(in: decoded, range: NSRange(location: 0, length: ns.length)) != nil {
+                        return true
+                    }
+                case let .inlineMarkup(_, _, children, _, _):
+                    if proseMatches(children, regex: regex) { return true }
+                case .inlineCode:
+                    break
+                }
+            }
+            return false
+        }
+
+        func flushRun() {
+            guard !currentRunAtoms.isEmpty else { return }
+            let hasInlineCode = containsInlineCode(currentRunAtoms)
+            let hasInlineMarkup = containsInlineMarkup(currentRunAtoms)
+            let hasLiteralCodeTag = proseMatches(currentRunAtoms, regex: Self.strayCodeTagRegex)
+            let hasLiteralMarkupTag = proseMatches(currentRunAtoms, regex: Self.strayMarkupTagRegex)
+
+            let unfoldCode = hasInlineCode && hasLiteralCodeTag
+            let unfoldMarkup = hasInlineMarkup && (hasLiteralMarkupTag || hasLiteralCodeTag)
+
+            if unfoldCode || unfoldMarkup {
+                var bufferedAtoms: [RunAtom] = []
+
+                func flushBuffered() {
+                    guard !bufferedAtoms.isEmpty else { return }
+                    var rawHTML = String()
+                    for atom in bufferedAtoms { rawHTML.append(atom.rawHTML) }
+                    let segIndex = rawSegments.count
+                    rawSegments.append(.runSlot(rawHTML: rawHTML, fragments: []))
+                    currentParagraph.append(ParagraphSlice(segmentIndex: segIndex, atoms: bufferedAtoms))
+                    bufferedAtoms.removeAll(keepingCapacity: true)
+                }
+
+                func emitAtoms(_ atoms: [RunAtom]) {
+                    for atom in atoms {
+                        switch atom {
+                        case .text:
+                            bufferedAtoms.append(atom)
+                        case let .inlineCode(rawHTML, _):
+                            if unfoldCode {
+                                flushBuffered()
+                                rawSegments.append(.markup(rawHTML))
+                            } else {
+                                bufferedAtoms.append(atom)
+                            }
+                        case let .inlineMarkup(openHTML, closeHTML, children, _, _):
+                            if unfoldMarkup {
+                                flushBuffered()
+                                rawSegments.append(.markup(openHTML))
+                                emitAtoms(children)
+                                flushBuffered()
+                                rawSegments.append(.markup(closeHTML))
+                            } else {
+                                bufferedAtoms.append(atom)
+                            }
+                        }
                     }
                 }
+
+                emitAtoms(currentRunAtoms)
+                flushBuffered()
             } else {
                 var rawHTML = String()
                 for atom in currentRunAtoms {
-                    switch atom {
-                    case let .text(raw, _): rawHTML.append(raw)
-                    case let .inlineCode(raw, _): rawHTML.append(raw)
-                    }
+                    rawHTML.append(atom.rawHTML)
                 }
                 let segIndex = rawSegments.count
                 rawSegments.append(.runSlot(rawHTML: rawHTML, fragments: []))
@@ -212,30 +344,28 @@ public struct HTMLTranslationPlan: Sendable {
                    tagName == "code",
                    !isClosing,
                    !isSelfClosing {
-                    if tokenIndex + 2 < tokens.count,
-                       case let .rawText(codeRaw) = tokens[tokenIndex + 1],
-                       case let .markup(closeRaw, closeTag, closeIsClosing, _) = tokens[tokenIndex + 2],
-                       closeTag == "code",
-                       closeIsClosing {
-                        let decoded = Self.decodeSinglePassEntities(codeRaw)
-                        let utf16Length = (decoded as NSString).length
-                        if !decoded.isEmpty,
-                           !decoded.contains("\n"),
-                           !decoded.contains("\r"),
-                           utf16Length <= Self.maxInlineCodeUTF16Length {
-                            currentRunAtoms.append(.inlineCode(
-                                rawHTML: raw + codeRaw + closeRaw,
-                                decodedText: decoded
-                            ))
-                            tokenIndex += 3
-                            continue
-                        }
+                    if let (codeAtom, nextIdx) = Self.tryParseFoldableInlineCode(tokens: tokens, startIndex: tokenIndex) {
+                        currentRunAtoms.append(codeAtom)
+                        tokenIndex = nextIdx
+                        continue
                     }
                     // Non-foldable <code> (nested tags, empty, multi-line, or > 160 UTF-16 code units)
                     flushRun()
                     excludedStack.append("code")
                     rawSegments.append(.markup(raw))
                     tokenIndex += 1
+                    continue
+                }
+
+                if excludedStack.isEmpty,
+                   let tagName,
+                   !isClosing,
+                   !isSelfClosing,
+                   !Self.voidTags.contains(tagName),
+                   Self.foldableInlineTags.contains(tagName),
+                   let (markupAtom, nextIdx) = Self.tryParseFoldableInlineElement(tokens: tokens, startIndex: tokenIndex) {
+                    currentRunAtoms.append(markupAtom)
+                    tokenIndex = nextIdx
                     continue
                 }
 
@@ -305,12 +435,16 @@ public struct HTMLTranslationPlan: Sendable {
 
         var builtUnits: [String] = []
         var builtUnitInlineCodes: [[InlineCode]] = []
+        var builtUnitInlineMarkups: [[InlineMarkup]] = []
+        var builtUnitHasLiteralMarkupTag: [Bool] = []
         var builtBatches: [Batch] = []
         var lastParagraphPlainText: String?
 
         for paragraph in paragraphs {
             var codeTable: [Int: InlineCode] = [:]
+            var markupTable: [Int: InlineMarkup] = [:]
             var nextGlobalCodeID = 0
+            var nextGlobalMarkupID = 0
             var serializedSlices: [SerializedSlice] = []
             serializedSlices.reserveCapacity(paragraph.count)
             var plainParts: [String] = []
@@ -319,32 +453,77 @@ public struct HTMLTranslationPlan: Sendable {
             for slice in paragraph {
                 var serialized = String()
                 var spans: [(range: NSRange, globalID: Int)] = []
+                var markupTags: [MarkupTagSpan] = []
+                var topLevelRawSpans: [(range: NSRange, rawHTML: String)] = []
                 var utf16Cursor = 0
                 var plainSlice = String()
 
-                for atom in slice.atoms {
-                    switch atom {
-                    case let .text(_, decoded):
-                        serialized.append(decoded)
-                        utf16Cursor += (decoded as NSString).length
-                        plainSlice.append(decoded)
-                    case let .inlineCode(rawHTML, decodedText):
-                        let gid = nextGlobalCodeID
-                        nextGlobalCodeID += 1
-                        codeTable[gid] = InlineCode(id: gid, rawHTML: rawHTML, text: decodedText)
-                        let marker = "<code id=\"\(gid)\">\(Self.escapeHTMLText(decodedText))</code>"
-                        let markerLen = (marker as NSString).length
-                        spans.append((NSRange(location: utf16Cursor, length: markerLen), gid))
-                        serialized.append(marker)
-                        utf16Cursor += markerLen
-                        plainSlice.append(decodedText)
+                func serializeAtoms(_ atoms: [RunAtom], isTopLevel: Bool) {
+                    for atom in atoms {
+                        switch atom {
+                        case let .text(_, decoded):
+                            serialized.append(decoded)
+                            utf16Cursor += (decoded as NSString).length
+                            plainSlice.append(decoded)
+                        case let .inlineCode(rawHTML, decodedText):
+                            let gid = nextGlobalCodeID
+                            nextGlobalCodeID += 1
+                            codeTable[gid] = InlineCode(id: gid, rawHTML: rawHTML, text: decodedText)
+                            let marker = "<code id=\"\(gid)\">\(Self.escapeHTMLText(decodedText))</code>"
+                            let markerLen = (marker as NSString).length
+                            let spanRange = NSRange(location: utf16Cursor, length: markerLen)
+                            spans.append((spanRange, gid))
+                            if isTopLevel {
+                                topLevelRawSpans.append((spanRange, rawHTML))
+                            }
+                            serialized.append(marker)
+                            utf16Cursor += markerLen
+                            plainSlice.append(decodedText)
+                        case let .inlineMarkup(openHTML, closeHTML, children, rawHTML, _):
+                            let mid = nextGlobalMarkupID
+                            nextGlobalMarkupID += 1
+                            markupTable[mid] = InlineMarkup(id: mid, openHTML: openHTML, closeHTML: closeHTML)
+                            let startCursor = utf16Cursor
+                            let openMarker = "<m id=\"\(mid)\">"
+                            let openLen = (openMarker as NSString).length
+                            markupTags.append(MarkupTagSpan(
+                                range: NSRange(location: utf16Cursor, length: openLen),
+                                globalID: mid,
+                                isClosing: false
+                            ))
+                            serialized.append(openMarker)
+                            utf16Cursor += openLen
+
+                            serializeAtoms(children, isTopLevel: false)
+
+                            let closeMarker = "</m>"
+                            let closeLen = (closeMarker as NSString).length
+                            markupTags.append(MarkupTagSpan(
+                                range: NSRange(location: utf16Cursor, length: closeLen),
+                                globalID: mid,
+                                isClosing: true
+                            ))
+                            serialized.append(closeMarker)
+                            utf16Cursor += closeLen
+
+                            if isTopLevel {
+                                topLevelRawSpans.append((
+                                    NSRange(location: startCursor, length: utf16Cursor - startCursor),
+                                    rawHTML
+                                ))
+                            }
+                        }
                     }
                 }
+
+                serializeAtoms(slice.atoms, isTopLevel: true)
 
                 serializedSlices.append(SerializedSlice(
                     segmentIndex: slice.segmentIndex,
                     serialized: serialized,
-                    codeSpans: spans
+                    codeSpans: spans,
+                    markupTags: markupTags,
+                    topLevelRawSpans: topLevelRawSpans
                 ))
                 plainParts.append(plainSlice)
             }
@@ -363,6 +542,7 @@ public struct HTMLTranslationPlan: Sendable {
                 var batchIndices: [Int] = []
                 var batchTexts: [String] = []
                 var batchHasInlineCode = false
+                var batchHasInlineMarkup = false
                 var batchPlainParts: [String] = []
                 var remaining = (part as NSString).length
 
@@ -373,16 +553,35 @@ public struct HTMLTranslationPlan: Sendable {
                     let take = min(remaining, available)
                     let chunkRange = NSRange(location: sliceOffset, length: take)
                     let chunk = sliceNS.substring(with: chunkRange)
+                    let chunkEnd = sliceOffset + take
 
                     let chunkCodeSpans: [(range: NSRange, globalID: Int)] = sSlice.codeSpans.compactMap { span in
                         let spanEnd = span.range.location + span.range.length
-                        let chunkEnd = sliceOffset + take
                         guard span.range.location >= sliceOffset, spanEnd <= chunkEnd else { return nil }
                         return (NSRange(location: span.range.location - sliceOffset, length: span.range.length), span.globalID)
                     }
+                    let chunkMarkupTags: [MarkupTagSpan] = sSlice.markupTags.compactMap { tag in
+                        let tagEnd = tag.range.location + tag.range.length
+                        guard tag.range.location >= sliceOffset, tagEnd <= chunkEnd else { return nil }
+                        return MarkupTagSpan(
+                            range: NSRange(location: tag.range.location - sliceOffset, length: tag.range.length),
+                            globalID: tag.globalID,
+                            isClosing: tag.isClosing
+                        )
+                    }
+                    let chunkTopLevelRawSpans: [(range: NSRange, rawHTML: String)] = sSlice.topLevelRawSpans.compactMap { span in
+                        let spanEnd = span.range.location + span.range.length
+                        guard span.range.location >= sliceOffset, spanEnd <= chunkEnd else { return nil }
+                        return (NSRange(location: span.range.location - sliceOffset, length: span.range.length), span.rawHTML)
+                    }
 
-                    batchPlainParts.append(Self.plainTextFromChunk(chunk, codeSpans: chunkCodeSpans, table: codeTable))
-                    let rawFallback = Self.restoreOriginalHTML(chunk, codeSpans: chunkCodeSpans, table: codeTable)
+                    batchPlainParts.append(Self.plainTextFromChunk(
+                        chunk,
+                        codeSpans: chunkCodeSpans,
+                        markupTags: chunkMarkupTags,
+                        table: codeTable
+                    ))
+                    let rawFallback = Self.restoreOriginalHTML(chunk, topLevelRawSpans: chunkTopLevelRawSpans)
 
                     let (leading, trimmed, trailing) = Self.splitWhitespace(chunk)
                     let leadingUTF16Len = (leading as NSString).length
@@ -393,21 +592,44 @@ public struct HTMLTranslationPlan: Sendable {
                         guard localStart >= 0, localStart + span.range.length <= trimmedUTF16Len else { return nil }
                         return (NSRange(location: localStart, length: span.range.length), span.globalID)
                     }
+                    let trimmedMarkupTags: [MarkupTagSpan] = chunkMarkupTags.compactMap { tag in
+                        let localStart = tag.range.location - leadingUTF16Len
+                        guard localStart >= 0, localStart + tag.range.length <= trimmedUTF16Len else { return nil }
+                        return MarkupTagSpan(
+                            range: NSRange(location: localStart, length: tag.range.length),
+                            globalID: tag.globalID,
+                            isClosing: tag.isClosing
+                        )
+                    }
 
-                    let proseOnly = Self.removeSpans(from: trimmed, spans: trimmedCodeSpans.map(\.range))
+                    let markerRanges = (trimmedCodeSpans.map(\.range) + trimmedMarkupTags.map(\.range))
+                        .sorted { $0.location < $1.location }
+                    let proseOnly = Self.removeSpans(from: trimmed, spans: markerRanges)
                     if Self.containsTranslatableCharacter(proseOnly) {
-                        let (unitText, localInlineCodes) = Self.reindexInlineCodes(
+                        let proseNS = proseOnly as NSString
+                        let literalMarkup = Self.strayMarkupTagRegex.firstMatch(
+                            in: proseOnly,
+                            range: NSRange(location: 0, length: proseNS.length)
+                        ) != nil
+                        let (unitText, localInlineCodes, localInlineMarkups) = Self.reindexPlaceholders(
                             in: trimmed,
                             codeSpans: trimmedCodeSpans,
-                            table: codeTable
+                            markupTags: trimmedMarkupTags,
+                            codeTable: codeTable,
+                            markupTable: markupTable
                         )
                         let unitIdx = builtUnits.count
                         builtUnits.append(unitText)
                         builtUnitInlineCodes.append(localInlineCodes)
+                        builtUnitInlineMarkups.append(localInlineMarkups)
+                        builtUnitHasLiteralMarkupTag.append(literalMarkup)
                         batchIndices.append(unitIdx)
                         batchTexts.append(unitText)
                         if !localInlineCodes.isEmpty {
                             batchHasInlineCode = true
+                        }
+                        if !localInlineMarkups.isEmpty {
+                            batchHasInlineMarkup = true
                         }
                         fragmentsBySegment[sSlice.segmentIndex, default: []].append(Fragment(
                             startOffset: sliceOffset,
@@ -415,7 +637,9 @@ public struct HTMLTranslationPlan: Sendable {
                             unitIndex: unitIdx,
                             leadingWhitespace: leading,
                             trailingWhitespace: trailing,
-                            inlineCodes: localInlineCodes
+                            inlineCodes: localInlineCodes,
+                            inlineMarkups: localInlineMarkups,
+                            hasLiteralMarkupTag: literalMarkup
                         ))
                     } else {
                         fragmentsBySegment[sSlice.segmentIndex, default: []].append(Fragment(
@@ -424,7 +648,9 @@ public struct HTMLTranslationPlan: Sendable {
                             unitIndex: nil,
                             leadingWhitespace: "",
                             trailingWhitespace: "",
-                            inlineCodes: []
+                            inlineCodes: [],
+                            inlineMarkups: [],
+                            hasLiteralMarkupTag: false
                         ))
                     }
 
@@ -444,6 +670,7 @@ public struct HTMLTranslationPlan: Sendable {
                         unitIndices: batchIndices,
                         texts: batchTexts,
                         hasInlineCode: batchHasInlineCode,
+                        hasInlineMarkup: batchHasInlineMarkup,
                         plainText: batchPlain.isEmpty ? paragraphPlainText : batchPlain,
                         previousParagraph: previousParagraphForBatch
                     ))
@@ -469,6 +696,8 @@ public struct HTMLTranslationPlan: Sendable {
 
         self.segments = finalSegments
         self.unitInlineCodes = builtUnitInlineCodes
+        self.unitInlineMarkups = builtUnitInlineMarkups
+        self.unitHasLiteralMarkupTag = builtUnitHasLiteralMarkupTag
         self.units = builtUnits
         self.batches = builtBatches
     }
@@ -478,12 +707,22 @@ public struct HTMLTranslationPlan: Sendable {
         return unitInlineCodes[unitIndex]
     }
 
+    public func inlineMarkups(forUnitAt unitIndex: Int) -> [InlineMarkup] {
+        guard unitInlineMarkups.indices.contains(unitIndex) else { return [] }
+        return unitInlineMarkups[unitIndex]
+    }
+
     @discardableResult
     public func validateTranslatedUnit(_ translated: String, at unitIndex: Int) throws -> String {
-        guard unitInlineCodes.indices.contains(unitIndex) else {
-            return Self.escapeHTMLText(translated)
-        }
-        return try Self.rebuildTranslatedUnit(translated, inlineCodes: unitInlineCodes[unitIndex])
+        let codes = unitInlineCodes.indices.contains(unitIndex) ? unitInlineCodes[unitIndex] : []
+        let markups = unitInlineMarkups.indices.contains(unitIndex) ? unitInlineMarkups[unitIndex] : []
+        let preserveLiteral = unitHasLiteralMarkupTag.indices.contains(unitIndex) ? unitHasLiteralMarkupTag[unitIndex] : false
+        return try Self.rebuildTranslatedUnit(
+            translated,
+            inlineCodes: codes,
+            inlineMarkups: markups,
+            preserveLiteralMarkupTags: preserveLiteral
+        )
     }
 
     public func tryRebuildPartial(_ translations: [Int: String]) throws -> String {
@@ -503,7 +742,12 @@ public struct HTMLTranslationPlan: Sendable {
                 }
                 for fragment in fragments {
                     if let idx = fragment.unitIndex, let translated = translations[idx] {
-                        let rendered = try Self.rebuildTranslatedUnit(translated, inlineCodes: fragment.inlineCodes)
+                        let rendered = try Self.rebuildTranslatedUnit(
+                            translated,
+                            inlineCodes: fragment.inlineCodes,
+                            inlineMarkups: fragment.inlineMarkups,
+                            preserveLiteralMarkupTags: fragment.hasLiteralMarkupTag
+                        )
                         out.append(Self.escapeHTMLText(fragment.leadingWhitespace))
                         out.append(rendered)
                         out.append(Self.escapeHTMLText(fragment.trailingWhitespace))
@@ -534,7 +778,12 @@ public struct HTMLTranslationPlan: Sendable {
                 for fragment in fragments {
                     if let idx = fragment.unitIndex,
                        let translated = translations[idx],
-                       let rendered = try? Self.rebuildTranslatedUnit(translated, inlineCodes: fragment.inlineCodes) {
+                       let rendered = try? Self.rebuildTranslatedUnit(
+                           translated,
+                           inlineCodes: fragment.inlineCodes,
+                           inlineMarkups: fragment.inlineMarkups,
+                           preserveLiteralMarkupTags: fragment.hasLiteralMarkupTag
+                       ) {
                         out.append(Self.escapeHTMLText(fragment.leadingWhitespace))
                         out.append(rendered)
                         out.append(Self.escapeHTMLText(fragment.trailingWhitespace))
@@ -559,11 +808,142 @@ public struct HTMLTranslationPlan: Sendable {
         return try tryRebuildPartial(mapped)
     }
 
-    // MARK: - Inline Code Restoration & Validation
+    // MARK: - Inline Code & Markup Parsing, Restoration & Validation
 
-    static func rebuildTranslatedUnit(_ translated: String, inlineCodes: [InlineCode]) throws -> String {
+    private static func tryParseFoldableInlineCode(
+        tokens: [Token],
+        startIndex: Int
+    ) -> (atom: RunAtom, nextIndex: Int)? {
+        guard startIndex + 2 < tokens.count,
+              case let .markup(openRaw, "code", false, false) = tokens[startIndex],
+              case let .rawText(codeRaw) = tokens[startIndex + 1],
+              case let .markup(closeRaw, "code", true, _) = tokens[startIndex + 2] else {
+            return nil
+        }
+        let decoded = decodeSinglePassEntities(codeRaw)
+        let utf16Length = (decoded as NSString).length
+        guard !decoded.isEmpty,
+              !decoded.contains("\n"),
+              !decoded.contains("\r"),
+              utf16Length <= maxInlineCodeUTF16Length else {
+            return nil
+        }
+        return (.inlineCode(rawHTML: openRaw + codeRaw + closeRaw, decodedText: decoded), startIndex + 3)
+    }
+
+    private static func tryParseFoldableInlineElement(
+        tokens: [Token],
+        startIndex: Int
+    ) -> (atom: RunAtom, nextIndex: Int)? {
+        guard startIndex < tokens.count,
+              case let .markup(openHTML, tag?, false, false) = tokens[startIndex],
+              foldableInlineTags.contains(tag),
+              !voidTags.contains(tag) else {
+            return nil
+        }
+
+        var children: [RunAtom] = []
+        var rawBody = String()
+        var decodedInnerText = String()
+        var idx = startIndex + 1
+
+        while idx < tokens.count {
+            switch tokens[idx] {
+            case let .rawText(raw):
+                let decoded = decodeSinglePassEntities(raw)
+                let ns = decoded as NSString
+                if blankLineRegex.firstMatch(in: decoded, range: NSRange(location: 0, length: ns.length)) != nil {
+                    return nil
+                }
+                if !decoded.isEmpty {
+                    children.append(.text(raw: raw, decoded: decoded))
+                    rawBody.append(raw)
+                    decodedInnerText.append(decoded)
+                    if (decodedInnerText as NSString).length > maxFoldableInlineElementUTF16Length {
+                        return nil
+                    }
+                }
+                idx += 1
+
+            case let .markup(raw, childTag, isClosing, isSelfClosing):
+                if isClosing, childTag == tag {
+                    let trimmed = decodedInnerText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty,
+                          (decodedInnerText as NSString).length <= maxFoldableInlineElementUTF16Length else {
+                        return nil
+                    }
+                    let atom = RunAtom.inlineMarkup(
+                        openHTML: openHTML,
+                        closeHTML: raw,
+                        children: children,
+                        rawHTML: openHTML + rawBody + raw,
+                        decodedText: decodedInnerText
+                    )
+                    return (atom, idx + 1)
+                }
+
+                guard !isClosing, !isSelfClosing, let childTag else {
+                    return nil
+                }
+
+                if childTag == "code" {
+                    guard let (codeAtom, nextIdx) = tryParseFoldableInlineCode(tokens: tokens, startIndex: idx),
+                          case let .inlineCode(codeRawHTML, codeDecoded) = codeAtom else {
+                        return nil
+                    }
+                    children.append(codeAtom)
+                    rawBody.append(codeRawHTML)
+                    decodedInnerText.append(codeDecoded)
+                    if (decodedInnerText as NSString).length > maxFoldableInlineElementUTF16Length {
+                        return nil
+                    }
+                    idx = nextIdx
+                    continue
+                }
+
+                if foldableInlineTags.contains(childTag), !voidTags.contains(childTag),
+                   let (nestedAtom, nextIdx) = tryParseFoldableInlineElement(tokens: tokens, startIndex: idx),
+                   case let .inlineMarkup(_, _, _, nestedRaw, nestedDecoded) = nestedAtom {
+                    children.append(nestedAtom)
+                    rawBody.append(nestedRaw)
+                    decodedInnerText.append(nestedDecoded)
+                    if (decodedInnerText as NSString).length > maxFoldableInlineElementUTF16Length {
+                        return nil
+                    }
+                    idx = nextIdx
+                    continue
+                }
+
+                return nil
+            }
+        }
+
+        return nil
+    }
+
+    static func rebuildTranslatedUnit(
+        _ translated: String,
+        inlineCodes: [InlineCode],
+        inlineMarkups: [InlineMarkup] = [],
+        preserveLiteralMarkupTags: Bool = false
+    ) throws -> String {
+        let codeReplacements = try resolveInlineCodeReplacements(in: translated, inlineCodes: inlineCodes)
+        if inlineMarkups.isEmpty && preserveLiteralMarkupTags {
+            return spliceResolvedInlineCodes(in: translated, replacements: codeReplacements)
+        }
+        return reconstructInlineMarkups(
+            in: translated,
+            codeReplacements: codeReplacements,
+            inlineMarkups: inlineMarkups
+        )
+    }
+
+    private static func resolveInlineCodeReplacements(
+        in translated: String,
+        inlineCodes: [InlineCode]
+    ) throws -> [(range: NSRange, rawHTML: String)] {
         guard !inlineCodes.isEmpty else {
-            return escapeHTMLText(translated)
+            return []
         }
 
         let ns = translated as NSString
@@ -590,17 +970,13 @@ public struct HTMLTranslationPlan: Sendable {
                 resolved.append((match.range, inlineCodes[id].rawHTML))
             }
 
-            guard seen.count == inlineCodes.count else {
-                throw LocalTranslationError.invalidResponse(inlineCodeErrorMessage)
-            }
-
             let outside = removeSpans(from: translated, spans: resolved.map(\.range))
             let outsideNS = outside as NSString
             if strayCodeTagRegex.firstMatch(in: outside, range: NSRange(location: 0, length: outsideNS.length)) != nil {
                 throw LocalTranslationError.invalidResponse(inlineCodeErrorMessage)
             }
 
-            return spliceResolvedInlineCodes(in: translated, replacements: resolved)
+            return resolved
         }
 
         // Strict unambiguous recovery 1: bare <code>exactOriginal</code>
@@ -621,7 +997,7 @@ public struct HTMLTranslationPlan: Sendable {
             guard let matched = matchUnambiguously(extracted: extracted, inlineCodes: inlineCodes) else {
                 throw LocalTranslationError.invalidResponse(inlineCodeErrorMessage)
             }
-            return spliceResolvedInlineCodes(in: translated, replacements: matched)
+            return matched
         }
 
         // Reject if stray <code or </code> tags exist without valid pairs.
@@ -641,13 +1017,96 @@ public struct HTMLTranslationPlan: Sendable {
                         (match.range, ns.substring(with: match.range(at: 1)))
                     }
                     if let matched = matchUnambiguously(extracted: extracted, inlineCodes: inlineCodes) {
-                        return spliceResolvedInlineCodes(in: translated, replacements: matched)
+                        return matched
                     }
                 }
             }
         }
 
         throw LocalTranslationError.invalidResponse(inlineCodeErrorMessage)
+    }
+
+    private static func reconstructInlineMarkups(
+        in translated: String,
+        codeReplacements: [(range: NSRange, rawHTML: String)],
+        inlineMarkups: [InlineMarkup]
+    ) -> String {
+        enum EventKind {
+            case code(String)
+            case openMarkup(Int?)
+            case closeMarkup
+        }
+        struct Event {
+            let range: NSRange
+            let kind: EventKind
+        }
+
+        let ns = translated as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+
+        var events: [Event] = codeReplacements.map { Event(range: $0.range, kind: .code($0.rawHTML)) }
+        let tagMatches = markupAnyTagRegex.matches(in: translated, range: fullRange)
+        for match in tagMatches {
+            let r = match.range
+            let overlapsCode = codeReplacements.contains { NSIntersectionRange($0.range, r).length > 0 }
+            if overlapsCode { continue }
+
+            let rawTag = ns.substring(with: r)
+            if markupCloseTagRegex.firstMatch(in: rawTag, range: NSRange(location: 0, length: (rawTag as NSString).length)) != nil {
+                events.append(Event(range: r, kind: .closeMarkup))
+            } else {
+                let tagNS = rawTag as NSString
+                let idMatch = markupIDAttrRegex.firstMatch(in: rawTag, range: NSRange(location: 0, length: tagNS.length))
+                let parsedID = idMatch.flatMap { Int(tagNS.substring(with: $0.range(at: 1))) }
+                events.append(Event(range: r, kind: .openMarkup(parsedID)))
+            }
+        }
+
+        events.sort { $0.range.location < $1.range.location }
+
+        var out = String()
+        var cursor = 0
+        var openStack: [Int?] = []
+
+        for event in events {
+            if event.range.location > cursor {
+                let prose = ns.substring(with: NSRange(location: cursor, length: event.range.location - cursor))
+                out.append(escapeHTMLText(prose))
+            }
+            switch event.kind {
+            case let .code(rawHTML):
+                out.append(rawHTML)
+            case let .openMarkup(maybeID):
+                if let id = maybeID,
+                   id >= 0,
+                   id < inlineMarkups.count,
+                   !openStack.contains(id) {
+                    out.append(inlineMarkups[id].openHTML)
+                    openStack.append(id)
+                } else {
+                    // Push nil placeholder so its closing </m> does not close an enclosing valid tag.
+                    openStack.append(nil)
+                }
+            case .closeMarkup:
+                if let poppedEntry = openStack.popLast(), let poppedID = poppedEntry {
+                    out.append(inlineMarkups[poppedID].closeHTML)
+                }
+            }
+            cursor = event.range.location + event.range.length
+        }
+
+        if cursor < ns.length {
+            let tail = ns.substring(with: NSRange(location: cursor, length: ns.length - cursor))
+            out.append(escapeHTMLText(tail))
+        }
+
+        while let poppedEntry = openStack.popLast() {
+            if let poppedID = poppedEntry {
+                out.append(inlineMarkups[poppedID].closeHTML)
+            }
+        }
+
+        return out
     }
 
     private static func matchUnambiguously(
@@ -712,10 +1171,7 @@ public struct HTMLTranslationPlan: Sendable {
             return total > 0 ? [text] : []
         }
 
-        let protectedRanges = anyCodeTagRegex.matches(
-            in: text,
-            range: NSRange(location: 0, length: total)
-        ).map(\.range)
+        let protectedRanges = findProtectedPlaceholderRanges(in: text)
 
         func enclosingProtectedRange(for position: Int) -> NSRange? {
             for range in protectedRanges {
@@ -805,23 +1261,82 @@ public struct HTMLTranslationPlan: Sendable {
         return String(normalized.prefix(maxLength))
     }
 
+    private static func findProtectedPlaceholderRanges(in text: String) -> [NSRange] {
+        let total = (text as NSString).length
+        let fullRange = NSRange(location: 0, length: total)
+        let codeMatches = anyCodeTagRegex.matches(in: text, range: fullRange).map(\.range)
+        let openMatches = markupOpenTagRegex.matches(in: text, range: fullRange).map(\.range)
+        let closeMatches = markupCloseTagRegex.matches(in: text, range: fullRange).map(\.range)
+
+        if openMatches.isEmpty && closeMatches.isEmpty {
+            return codeMatches
+        }
+
+        enum TagEvent {
+            case code(NSRange)
+            case openM(NSRange)
+            case closeM(NSRange)
+            var range: NSRange {
+                switch self {
+                case let .code(r), let .openM(r), let .closeM(r): return r
+                }
+            }
+        }
+
+        var events: [TagEvent] = codeMatches.map { .code($0) }
+        for r in openMatches where !codeMatches.contains(where: { NSIntersectionRange($0, r).length > 0 }) {
+            events.append(.openM(r))
+        }
+        for r in closeMatches where !codeMatches.contains(where: { NSIntersectionRange($0, r).length > 0 }) {
+            events.append(.closeM(r))
+        }
+        events.sort { $0.range.location < $1.range.location }
+
+        var protected: [NSRange] = []
+        var markupStartStack: [Int] = []
+        for event in events {
+            switch event {
+            case let .code(r):
+                if markupStartStack.isEmpty {
+                    protected.append(r)
+                }
+            case let .openM(r):
+                markupStartStack.append(r.location)
+            case let .closeM(r):
+                if let start = markupStartStack.popLast(), markupStartStack.isEmpty {
+                    protected.append(NSRange(location: start, length: (r.location + r.length) - start))
+                }
+            }
+        }
+        return protected
+    }
+
     private static func plainTextFromChunk(
         _ chunk: String,
         codeSpans: [(range: NSRange, globalID: Int)],
+        markupTags: [MarkupTagSpan],
         table: [Int: InlineCode]
     ) -> String {
-        guard !codeSpans.isEmpty else { return chunk }
+        guard !codeSpans.isEmpty || !markupTags.isEmpty else { return chunk }
+        enum SpanKind {
+            case code(Int)
+            case markupTag
+        }
+        var items: [(range: NSRange, kind: SpanKind)] = codeSpans.map { ($0.range, .code($0.globalID)) }
+        items.append(contentsOf: markupTags.map { ($0.range, .markupTag) })
+        items.sort { $0.range.location < $1.range.location }
+
         let ns = chunk as NSString
         var out = String()
         var cursor = 0
-        for span in codeSpans {
-            if span.range.location > cursor {
-                out.append(ns.substring(with: NSRange(location: cursor, length: span.range.location - cursor)))
+        for item in items {
+            if item.range.location > cursor {
+                out.append(ns.substring(with: NSRange(location: cursor, length: item.range.location - cursor)))
             }
-            if let code = table[span.globalID] {
+            if case let .code(gid) = item.kind, let code = table[gid] {
                 out.append(code.text)
             }
-            cursor = span.range.location + span.range.length
+            cursor = item.range.location + item.range.length
         }
         if cursor < ns.length {
             out.append(ns.substring(with: NSRange(location: cursor, length: ns.length - cursor)))
@@ -831,21 +1346,18 @@ public struct HTMLTranslationPlan: Sendable {
 
     private static func restoreOriginalHTML(
         _ chunk: String,
-        codeSpans: [(range: NSRange, globalID: Int)],
-        table: [Int: InlineCode]
+        topLevelRawSpans: [(range: NSRange, rawHTML: String)]
     ) -> String {
-        guard !codeSpans.isEmpty else { return escapeHTMLText(chunk) }
+        guard !topLevelRawSpans.isEmpty else { return escapeHTMLText(chunk) }
         let ns = chunk as NSString
         var out = String()
         var cursor = 0
-        for span in codeSpans {
+        for span in topLevelRawSpans {
             if span.range.location > cursor {
                 let text = ns.substring(with: NSRange(location: cursor, length: span.range.location - cursor))
                 out.append(escapeHTMLText(text))
             }
-            if let code = table[span.globalID] {
-                out.append(code.rawHTML)
-            }
+            out.append(span.rawHTML)
             cursor = span.range.location + span.range.length
         }
         if cursor < ns.length {
@@ -872,32 +1384,64 @@ public struct HTMLTranslationPlan: Sendable {
         return out
     }
 
-    private static func reindexInlineCodes(
+    private static func reindexPlaceholders(
         in trimmed: String,
         codeSpans: [(range: NSRange, globalID: Int)],
-        table: [Int: InlineCode]
-    ) -> (unitText: String, inlineCodes: [InlineCode]) {
-        guard !codeSpans.isEmpty else { return (trimmed, []) }
+        markupTags: [MarkupTagSpan],
+        codeTable: [Int: InlineCode],
+        markupTable: [Int: InlineMarkup]
+    ) -> (unitText: String, inlineCodes: [InlineCode], inlineMarkups: [InlineMarkup]) {
+        guard !codeSpans.isEmpty || !markupTags.isEmpty else { return (trimmed, [], []) }
+
+        enum PlaceholderEvent {
+            case code(range: NSRange, globalID: Int)
+            case markup(MarkupTagSpan)
+            var range: NSRange {
+                switch self {
+                case let .code(range, _): return range
+                case let .markup(tag): return tag.range
+                }
+            }
+        }
+
+        var events: [PlaceholderEvent] = codeSpans.map { .code(range: $0.range, globalID: $0.globalID) }
+        events.append(contentsOf: markupTags.map { .markup($0) })
+        events.sort { $0.range.location < $1.range.location }
+
         let ns = trimmed as NSString
         var out = String()
         var localCodes: [InlineCode] = []
+        var localMarkups: [InlineMarkup] = []
         localCodes.reserveCapacity(codeSpans.count)
         var cursor = 0
 
-        for (localID, span) in codeSpans.enumerated() {
-            if span.range.location > cursor {
-                out.append(ns.substring(with: NSRange(location: cursor, length: span.range.location - cursor)))
+        for event in events {
+            if event.range.location > cursor {
+                out.append(ns.substring(with: NSRange(location: cursor, length: event.range.location - cursor)))
             }
-            if let orig = table[span.globalID] {
-                localCodes.append(InlineCode(id: localID, rawHTML: orig.rawHTML, text: orig.text))
-                out.append("<code id=\"\(localID)\">\(escapeHTMLText(orig.text))</code>")
+            switch event {
+            case let .code(_, globalID):
+                if let orig = codeTable[globalID] {
+                    let localID = localCodes.count
+                    localCodes.append(InlineCode(id: localID, rawHTML: orig.rawHTML, text: orig.text))
+                    out.append("<code id=\"\(localID)\">\(escapeHTMLText(orig.text))</code>")
+                }
+            case let .markup(tag):
+                if tag.isClosing {
+                    out.append("</m>")
+                } else if let orig = markupTable[tag.globalID] {
+                    let localID = localMarkups.count
+                    localMarkups.append(InlineMarkup(id: localID, openHTML: orig.openHTML, closeHTML: orig.closeHTML))
+                    out.append("<m id=\"\(localID)\">")
+                }
             }
-            cursor = span.range.location + span.range.length
+            cursor = event.range.location + event.range.length
         }
+
         if cursor < ns.length {
             out.append(ns.substring(with: NSRange(location: cursor, length: ns.length - cursor)))
         }
-        return (out, localCodes)
+        return (out, localCodes, localMarkups)
     }
 
     private static func splitWhitespace(_ text: String) -> (leading: String, trimmed: String, trailing: String) {

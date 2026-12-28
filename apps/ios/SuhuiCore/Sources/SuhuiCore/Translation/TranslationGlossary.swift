@@ -153,17 +153,23 @@ public struct TranslationRequestContext: Sendable, Equatable {
     public let previousParagraph: String?
     public let glossary: [TranslationGlossaryPromptItem]
     public let hasInlineCode: Bool
+    public let hasInlineMarkup: Bool
+    public let segmentBatch: Bool
 
     public init(
         articleTitle: String? = nil,
         previousParagraph: String? = nil,
         glossary: [TranslationGlossaryPromptItem] = [],
-        hasInlineCode: Bool = false
+        hasInlineCode: Bool = false,
+        hasInlineMarkup: Bool = false,
+        segmentBatch: Bool = false
     ) {
         self.articleTitle = articleTitle
         self.previousParagraph = previousParagraph
         self.glossary = glossary
         self.hasInlineCode = hasInlineCode
+        self.hasInlineMarkup = hasInlineMarkup
+        self.segmentBatch = segmentBatch
     }
 
     public var hasBackgroundContext: Bool {

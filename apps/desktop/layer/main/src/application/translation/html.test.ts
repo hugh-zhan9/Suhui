@@ -25,12 +25,15 @@ describe("article HTML translation plan", () => {
     const plan = createHtmlTranslationPlan(
       '<p>Read &amp; compare <a href="https://example.com" title="keep">OpenAI&rsquo;s results</a> <strong>today&rsquo;s notes</strong>.</p>',
     )
-    expect(plan.batches).toEqual([["Read & compare", "OpenAI’s results", "today’s notes"]])
-    expect(plan.rebuildPartial([undefined, "研究结果"])).toBe(
-      '<p>Read &amp; compare <a href="https://example.com" title="keep">研究结果</a> <strong>today’s notes</strong>.</p>',
+    expect(plan.batches).toEqual([
+      ['Read & compare <m id="0">OpenAI’s results</m> <m id="1">today’s notes</m>.'],
+    ])
+    expect(plan.batchPlainTexts).toEqual(["Read & compare OpenAI’s results today’s notes."])
+    expect(plan.rebuildPartial([])).toBe(
+      '<p>Read &amp; compare <a href="https://example.com" title="keep">OpenAI’s results</a> <strong>today’s notes</strong>.</p>',
     )
-    expect(plan.rebuild(["阅读并比较", "研究结果", "今天的笔记"])).toBe(
-      '<p>阅读并比较 <a href="https://example.com" title="keep">研究结果</a> <strong>今天的笔记</strong>.</p>',
+    expect(plan.rebuild(['将<m id="1">今天的笔记</m>与<m id="0">研究结果</m>对照阅读。'])).toBe(
+      '<p>将<strong>今天的笔记</strong>与<a href="https://example.com" title="keep">研究结果</a>对照阅读。</p>',
     )
   })
 
@@ -48,8 +51,8 @@ describe("article HTML translation plan", () => {
       '<div><p>Hello <a href="https://example.com">world</a>.</p><img src="cover.jpg"><pre><code>const hello = 1</code></pre></div>',
     )
 
-    expect(plan.units).toEqual(["Hello", "world"])
-    const html = plan.rebuild(["你好", "世界"])
+    expect(plan.units).toEqual(['Hello <m id="0">world</m>.'])
+    const html = plan.rebuild(['你好 <m id="0">世界</m>.'])
     expect(html).toContain('你好 <a href="https://example.com">世界</a>.')
     expect(html).toContain('<img src="cover.jpg">')
     expect(html).toContain("<code>const hello = 1</code>")
@@ -70,7 +73,7 @@ describe("article HTML translation plan", () => {
     expect(plan.batches).toEqual([
       ["Heading"],
       ["Before"],
-      ["Hello", "world"],
+      ['Hello <m id="0">world</m>.'],
       ["After"],
       ["One"],
       ["Two"],
@@ -98,7 +101,7 @@ describe("article HTML translation plan", () => {
   it("splits a large paragraph across inline nodes without losing markup or text", () => {
     const source = `<p>${"a".repeat(1_100)} <a href="keep">${"b".repeat(1_100)}</a> end.</p>`
     const plan = createHtmlTranslationPlan(source)
-    expect(plan.batches.length).toBeGreaterThan(1)
+    expect(plan.batches).toEqual([["a".repeat(1100)], [`<m id="0">${"b".repeat(1100)}</m> end.`]])
     expect(plan.batches.every((batch) => batch.join("").length <= 2_000)).toBe(true)
     expect(plan.rebuild(plan.units)).toBe(source)
     expect(plan.rebuild(plan.units.map((text) => text.toUpperCase()))).toContain('href="keep"')
@@ -140,7 +143,8 @@ describe("article HTML translation plan", () => {
       '<p title="private attribute">First <a href="https://example.com/private">second</a></p>',
     )
 
-    expect(plan.rebuildPartial(["第一段"])).toContain(
+    expect(plan.units).toEqual(['First <m id="0">second</m>'])
+    expect(plan.rebuildPartial(['第一段 <m id="0">second</m>'])).toContain(
       '<p title="private attribute">第一段 <a href="https://example.com/private">second</a></p>',
     )
   })
@@ -164,8 +168,8 @@ describe("article HTML translation plan", () => {
       '<p>Hello <a href="https://example.com/path?q=1">world</a><img src="cover.jpg"><code>npm test</code>.</p>',
     )
 
-    expect(plan.units).toEqual(["Hello", "world"])
-    const html = plan.rebuild(["你好", "世界"])
+    expect(plan.units).toEqual(['Hello <m id="0">world</m>'])
+    const html = plan.rebuild(['你好 <m id="0">世界</m>'])
     expect(html).toContain('<a href="https://example.com/path?q=1">世界</a>')
     expect(html).toContain('<img src="cover.jpg">')
     expect(html).toContain("<code>npm test</code>")
@@ -177,13 +181,13 @@ describe("failed batch markers", () => {
     const plan = createHtmlTranslationPlan(
       '<p>First</p><p>Read <a href="https://example.com">link</a></p><iframe src="movie"></iframe>',
     )
-    const html = plan.rebuildPartial(["首段"], new Map([[2, "session:content:2"]]))
+    const html = plan.rebuildPartial(["首段"], new Map([[1, "session:content:2"]]))
     expect(html).toContain(
       '<a href="https://example.com">link</a><span data-suhui-translation-retry="session:content:2"></span>',
     )
     expect(html).toContain("首段")
     expect(html).toContain('<iframe src="movie"></iframe>')
-    const complete = plan.rebuildPartial(["首段", "读", "链接"])
+    const complete = plan.rebuildPartial(["首段", '读<m id="0">链接</m>'])
     expect(complete).not.toContain("translation-retry")
     expect(complete).toContain("链接")
   })
@@ -347,5 +351,89 @@ describe("selective block retranslation helper", () => {
 
   it("returns null when source and translated block counts diverge", () => {
     expect(planSelectiveBlockRetranslation("<p>A</p><p>B</p>", "<p>甲</p>", () => true)).toBeNull()
+  })
+})
+
+describe("inline formatting placeholders", () => {
+  it("numbers nested elements in pre-order, keeps code strict, and treats model HTML as text", () => {
+    const source =
+      '<p><a href="keep">Read <strong>more</strong> and run <code class="cmd">npm test</code></a>.</p>'
+    const plan = createHtmlTranslationPlan(source)
+    expect(plan.units).toEqual([
+      '<m id="0">Read <m id="1">more</m> and run <code id="0">npm test</code></m>.',
+    ])
+    expect(plan.batchPlainTexts).toEqual(["Read more and run npm test."])
+    expect(plan.batchHasInlineCode).toEqual([true])
+    expect(plan.batchHasInlineMarkup).toEqual([true])
+    expect(plan.rebuild(plan.units.map((text) => text.toUpperCase()))).toBe(
+      '<p><a href="keep">READ <strong>MORE</strong> AND RUN <code class="cmd">npm test</code></a>.</p>',
+    )
+    expect(
+      plan.rebuild([
+        '<M ID=0 onclick="evil()">运行 <code id="0">bad</code> <m id=1><script>evil()</script></m></M><b>x</b>',
+      ]),
+    ).toBe(
+      '<p><a href="keep">运行 <code class="cmd">npm test</code> <strong>&lt;script&gt;evil()&lt;/script&gt;</strong></a>&lt;b&gt;x&lt;/b&gt;</p>',
+    )
+    for (const code of ["<code>npm test</code>", "`npm test`"]) {
+      expect(plan.rebuild([`<m id='0'>运行 ${code}</m>`])).toBe(
+        '<p><a href="keep">运行 <code class="cmd">npm test</code></a></p>',
+      )
+    }
+    for (const bad of ["", "<code>wrong</code>", '<code id="0">a</code><code id="0">b</code>']) {
+      expect(() => plan.rebuild([`<m id="0">运行${bad}</m>`])).toThrow(
+        "译文缺少或损坏了原文中的行内代码标记",
+      )
+    }
+    expect(plan.rebuildPartial([])).toBe(source)
+  })
+
+  it.each([
+    ["plain", "plain"],
+    ["</m>one<m id=99>two</m><m>three</m>", "onetwothree"],
+    ["<m id=0>one<m id=0>two</m>three", "<em>onetwothree</em>"],
+    ["<m id=0>one</m><m id=0>two</m>", "<em>one</em><em>two</em>"],
+    ['<m id="0x">one</m><m id="0">two', "one<em>two</em>"],
+  ])("tolerates malformed or omitted formatting in %s", (input, output) => {
+    expect(createHtmlTranslationPlan("<p><em>One</em></p>").rebuild([input])).toBe(
+      `<p>${output}</p>`,
+    )
+  })
+
+  it("does not reinterpret decoded literal markers or disable unrelated markers", () => {
+    const markup = createHtmlTranslationPlan(
+      '<p>Literal &lt;m id="0"&gt; <em>text</em> run <code>x</code></p>',
+    )
+    expect(markup.batchHasInlineMarkup).toEqual([false])
+    expect(markup.batchHasInlineCode).toEqual([true])
+    expect(markup.rebuild(markup.units)).toBe(
+      '<p>Literal &lt;m id="0"&gt; <em>text</em> run <code>x</code></p>',
+    )
+    const code = createHtmlTranslationPlan(
+      "<p>Literal &lt;/CODE&gt; <strong>text</strong> <code>secret</code></p>",
+    )
+    expect(code.units).toEqual(['Literal </CODE> <m id="0">text</m>'])
+    expect(code.batchHasInlineCode).toEqual([false])
+    expect(code.rebuild(code.units)).toBe(
+      "<p>Literal &lt;/CODE&gt; <strong>text</strong> <code>secret</code></p>",
+    )
+  })
+
+  it("keeps nested spans atomic, resets ids per chunk, and descends into oversized or multi-paragraph elements", () => {
+    const before = "a".repeat(1450)
+    const after = "b".repeat(1100)
+    const source = `<p><i>${before}</i> <a href="keep"><em>${after}</em><code>x</code></a> end.</p>`
+    const plan = createHtmlTranslationPlan(source)
+    const second = `<m id="0"><m id="1">${after}</m><code id="0">x</code></m> end.`
+    expect(plan.units).toEqual([`<m id="0">${before}</m>`, second])
+    expect(splitTranslationParagraph(before + second)).toEqual([before, second])
+    expect(plan.rebuild(plan.units)).toBe(source)
+    for (const text of ["a".repeat(3000), "first\n\nsecond", "<b>x</b>".repeat(200)]) {
+      const html = `<p><em>${text}</em></p>`
+      const large = createHtmlTranslationPlan(html)
+      expect(large.batches.length).toBeGreaterThan(1)
+      expect(large.units.every((value) => value.length <= 2000)).toBe(true)
+      expect(large.rebuild(large.units)).toBe(html)
+    }
   })
 })

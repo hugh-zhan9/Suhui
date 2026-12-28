@@ -9,6 +9,7 @@ import { resetMainRuntime, setMainRuntime } from "~/runtime/registry"
 
 import {
   explainInContext,
+  resetVocabAiTransportCacheForTest,
   sanitizeAiErrorMessage,
   VocabAiExplainConfigError,
   VocabAiExplainInputError,
@@ -20,6 +21,7 @@ describe("vocab AI contextual explainer", () => {
   const secretKey = "sk-suhui-super-secret-key-987654321"
 
   beforeEach(() => {
+    resetVocabAiTransportCacheForTest()
     tempDir = mkdtempSync(join(tmpdir(), "suhui-vocab-ai-test-"))
     const runtime = createNodeRuntime({ dataDir: tempDir })
     setMainRuntime(runtime)
@@ -170,6 +172,118 @@ describe("vocab AI contextual explainer", () => {
     expect(result.rawMarkdown).toContain("### Context Meaning")
   })
 
+  const lookup = { term: "run", sentence: "I run.", lang: "en", targetLanguage: "en" as const }
+
+  it.each(["chat-completions", "responses"] as const)(
+    "caches the endpoint and negotiated options for %s",
+    async (apiProtocol) => {
+      const config = {
+        baseUrl: "https://proxy.example.com",
+        apiKey: secretKey,
+        model: "thinking",
+        apiProtocol,
+      }
+      const fetchImpl = vi.fn<typeof globalThis.fetch>(async (url, init) => {
+        if (!String(url).includes("/v1/"))
+          return new Response("web", { headers: { "Content-Type": "text/html" } })
+        const body = JSON.parse(String(init?.body))
+        if (body.response_format)
+          return Response.json(
+            { error: { message: "unsupported response_format json_object" } },
+            { status: 422 },
+          )
+        if (body.reasoning || body.reasoning_effort)
+          return Response.json(
+            { error: { message: "unsupported reasoning effort" } },
+            { status: 400 },
+          )
+        const content = JSON.stringify({ contextMeaning: "move quickly", examples: [] })
+        return Response.json(
+          apiProtocol === "responses"
+            ? { output_text: content }
+            : { choices: [{ message: { content } }] },
+        )
+      })
+      await explainInContext(lookup, { config, fetchImpl })
+      await explainInContext(lookup, { config, fetchImpl })
+      const requests = fetchImpl.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))
+      expect(fetchImpl.mock.calls.slice(1).every(([url]) => String(url).includes("/v1/"))).toBe(
+        true,
+      )
+      expect(requests.every((request) => request.stream)).toBe(true)
+      if (apiProtocol === "chat-completions") {
+        expect(requests[1].response_format).toEqual({ type: "json_object" })
+        expect(requests.slice(2).every((item) => !item.response_format)).toBe(true)
+        expect(requests.map((item) => item.reasoning_effort)).toEqual([
+          "none",
+          "none",
+          "none",
+          "minimal",
+          "low",
+          undefined,
+          undefined,
+        ])
+      } else {
+        expect(requests.every((item) => !item.response_format)).toBe(true)
+        expect(requests.map((item) => item.reasoning?.effort)).toEqual([
+          "none",
+          "none",
+          "minimal",
+          "low",
+          undefined,
+          undefined,
+        ])
+      }
+    },
+  )
+
+  it("decodes incremental UTF-8 and consecutive/multiline SSE data, skipping reasoning and prose braces", async () => {
+    const contextMeaning = '引号 "}" and {braces} with a backslash \\'
+    const answer = JSON.stringify({ contextMeaning, examples: ["Run!"] })
+    const stream = [
+      'data: {"choices":',
+      'data: [{"delta":{"content":"<think>{bad}</think> {note} "}}]}',
+      "data: " +
+        JSON.stringify({
+          choices: [{ delta: { content: answer + " {trailing}" }, finish_reason: "stop" }],
+        }),
+      "data: [DONE]",
+      "",
+    ].join("\r\n")
+    const bytes = new TextEncoder().encode(stream)
+    const response = new Response(
+      new ReadableStream({
+        start(controller) {
+          for (let i = 0; i < bytes.length; i += 3) controller.enqueue(bytes.slice(i, i + 3))
+          controller.close()
+        },
+      }),
+      { headers: { "Content-Type": "text/event-stream" } },
+    )
+    const text = vi.spyOn(response, "text")
+    const result = await explainInContext(lookup, { fetchImpl: async () => response })
+    expect(text).not.toHaveBeenCalled()
+    expect(result.contextMeaning).toBe(contextMeaning)
+  })
+
+  it.each([400, 401, 422, 503])("does not negotiate unrelated HTTP %s failures", async (status) => {
+    const fetchImpl = vi.fn().mockResolvedValue(
+      Response.json(
+        {
+          error: {
+            message:
+              status === 400 || status === 422
+                ? "invalid model"
+                : "reasoning_effort response_format",
+          },
+        },
+        { status },
+      ),
+    )
+    await expect(explainInContext(lookup, { fetchImpl })).rejects.toThrow(`HTTP ${status}`)
+    expect(fetchImpl).toHaveBeenCalledOnce()
+  })
+
   it("strictly validates model JSON shape and rejects incomplete/malformed outputs", async () => {
     const makeFetch = (body: unknown) =>
       vi.fn<typeof globalThis.fetch>().mockResolvedValue(
@@ -179,14 +293,34 @@ describe("vocab AI contextual explainer", () => {
         }),
       )
 
-    // Missing contextMeaning
+    // Missing contextMeaning (including when wrapped in markdown code fences)
     await expect(
       explainInContext(
         { term: "run", sentence: "They ran fast.", lang: "en", targetLanguage: "zh-CN" },
         {
           fetchImpl: makeFetch({
             choices: [
-              { finish_reason: "stop", message: { content: JSON.stringify({ examples: [] }) } },
+              {
+                finish_reason: "stop",
+                message: { content: '```json\n{"wrongKey": 123}\n```' },
+              },
+            ],
+          }),
+        },
+      ),
+    ).rejects.toThrow(/缺少有效的 contextMeaning/)
+
+    // CoT-only <think> without final JSON answer
+    await expect(
+      explainInContext(
+        { term: "run", sentence: "They ran fast.", lang: "en", targetLanguage: "zh-CN" },
+        {
+          fetchImpl: makeFetch({
+            choices: [
+              {
+                finish_reason: "stop",
+                message: { content: '<think>{"contextMeaning":"not an answer"}</think>' },
+              },
             ],
           }),
         },

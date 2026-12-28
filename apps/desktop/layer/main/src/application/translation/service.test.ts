@@ -122,7 +122,7 @@ describe("persisted translation", () => {
   it("reconstructs saved title and body batches alongside matching cached metadata", async () => {
     getTranslation.mockResolvedValue({ sourceHash: hash, description: "概要" })
     getBatches.mockImplementation(async (_id, _language, sourceHash, planVersion) =>
-      sourceHash === hash && planVersion === 2
+      sourceHash === hash && planVersion === 3
         ? [
             { batchId: "title:1", values: ["題名"] },
             { batchId: "content:1", values: ["最初"] },
@@ -142,7 +142,7 @@ describe("persisted translation", () => {
     })
     expect(result?.content).toContain("最初")
     expect(result?.content).toContain("Second")
-    expect(getBatches).toHaveBeenCalledWith("entry", "ja", hash, 2)
+    expect(getBatches).toHaveBeenCalledWith("entry", "ja", hash, 3)
 
     getEntryMany.mockResolvedValue([{ ...entry, content: "<p>Changed</p>" }])
     await expect(read()).resolves.toBeNull()
@@ -855,7 +855,7 @@ describe("translation provider configuration", () => {
           id: "plain-text-entry",
           title: "Title",
           description: "Summary",
-          content: '<p>First</p><p>Read <a href="https://example.com">link</a></p>',
+          content: '<p>First</p><p>Read <a href="https://example.com"><img src="icon">link</a></p>',
         },
       ])
       translationSessionFetch.mockImplementation(async (_url, init) => {
@@ -902,7 +902,8 @@ describe("translation provider configuration", () => {
       } else {
         await expect(result).resolves.toMatchObject({
           title: "译Title",
-          content: '<p>译First</p><p>译Read <a href="https://example.com">译link</a></p>',
+          content:
+            '<p>译First</p><p>译Read <a href="https://example.com"><img src="icon">译link</a></p>',
         })
         expect(replaceTranslation).toHaveBeenCalledOnce()
       }
@@ -1457,6 +1458,160 @@ describe("translation provider configuration", () => {
           apiProtocol: "responses",
         },
       })
+    })
+
+    it("saves intact segments first and translates only missing, duplicated or code-damaged slots again", async () => {
+      const input = {
+        entryId: "segments",
+        language: "zh-CN" as const,
+        target: "content" as const,
+        withContent: true,
+        requestId: "segments",
+      }
+      for (const source of ["alphaTerm", "betaTerm"]) {
+        entryTranslationApplicationService.upsertGlossaryEntry({
+          source,
+          target: source.toUpperCase(),
+          scope: "global",
+          language: "zh-CN",
+        })
+      }
+      const content =
+        "<p>A</p><p>B</p><p>alphaTerm</p><p>Run <b><code>npm test</code></b></p><p>C</p><p><em>alphaTerm betaTerm</em></p><p>D</p>"
+      getEntryMany.mockResolvedValue([{ title: "Title", content }])
+      const savedBeforeFallback: string[][] = []
+      translationSessionFetch.mockImplementation(async (_url, init) => {
+        const { text, segments } = JSON.parse(JSON.parse(init.body).input)
+        if (segments)
+          return Response.json({
+            output_text: [
+              '<seg id="0">部落格</seg>',
+              '<seg id="1">missing code</seg>',
+              '<seg id="2">broken',
+              '<seg id="3"><m id="0">軟體</m></seg>',
+              '<seg id="4">duplicate</seg><seg id="4">wrong</seg>',
+            ].join("\n"),
+          })
+        if (!["Title", "A", "B"].includes(text))
+          savedBeforeFallback.push(saveBatch.mock.calls.map(([row]) => row.batchId))
+        return Response.json({ output_text: "译" + text })
+      })
+      const progress = vi.fn()
+      const result = await entryTranslationApplicationService.generate(input, progress)
+      expect(result.content).toBe(
+        "<p>译A</p><p>译B</p><p>博客</p><p>译Run <b><code>npm test</code></b></p><p>译C</p><p><em>软件</em></p><p>译D</p>",
+      )
+      const payloads = translationSessionFetch.mock.calls.map(([, init]) =>
+        JSON.parse(JSON.parse(init.body).input),
+      )
+      expect(payloads.map((payload) => payload.text)).toEqual([
+        "Title",
+        "A",
+        "B",
+        undefined,
+        'Run <m id="0"><code id="0">npm test</code></m>',
+        "C",
+        "D",
+      ])
+      expect(payloads[3].context).toEqual({ articleTitle: "Title", previousParagraph: "B" })
+      expect(payloads[3].glossary).toEqual([
+        { source: "alphaTerm", target: "ALPHATERM" },
+        { source: "betaTerm", target: "BETATERM" },
+      ])
+      expect(savedBeforeFallback[0]).toEqual(expect.arrayContaining(["content:3", "content:6"]))
+      expect(saveBatch).toHaveBeenCalledTimes(8)
+      expect(progress).toHaveBeenCalledTimes(9)
+      expect(result.batchState).toMatchObject({ completedBatches: 7, failedBatches: [] })
+    })
+
+    it.each(["http", "network", "timeout", "refused", "failed", "incomplete", "invalid HTTP JSON"])(
+      "does not fan out a grouped %s failure",
+      async (failure) => {
+        const entryId = "segments-" + failure
+        getEntryMany.mockResolvedValue([{ content: "<p>A</p><p>B</p><p>C</p><p>D</p>" }])
+        translationSessionFetch.mockImplementation(async (_url, init) => {
+          const payload = JSON.parse(JSON.parse(init.body).input)
+          if (payload.text) return Response.json({ output_text: payload.text })
+          if (failure === "http") return new Response("busy", { status: 503 })
+          if (failure === "network") throw new TypeError("offline")
+          if (failure === "timeout") throw new DOMException("timeout", "TimeoutError")
+          if (failure === "invalid HTTP JSON") return new Response("{")
+          if (failure === "refused")
+            return Response.json({ output: [{ content: [{ type: "refusal" }] }] })
+          return Response.json({ status: failure, output_text: '<seg id="0">partial</seg>' })
+        })
+        const result = await entryTranslationApplicationService.generate({
+          entryId,
+          language: "ja",
+          target: "content",
+          withContent: true,
+        })
+        expect(translationSessionFetch).toHaveBeenCalledTimes(3)
+        expect(saveBatch).toHaveBeenCalledTimes(2)
+        expect(result.batchState?.failedBatches.map((task) => task.id)).toEqual([
+          "content:3",
+          "content:4",
+        ])
+        expect(replaceTranslation).not.toHaveBeenCalled()
+      },
+    )
+
+    it("retains grouped translations for save-only retries when one write fails", async () => {
+      const input = {
+        entryId: "write-failure",
+        language: "ja" as const,
+        target: "content" as const,
+        withContent: true,
+      }
+      getEntryMany.mockResolvedValue([{ content: "<p>A</p><p>B</p><p>C</p><p>D</p>" }])
+      translationSessionFetch.mockImplementation(async (_url, init) => {
+        const { text, segments } = JSON.parse(JSON.parse(init.body).input)
+        return Response.json({ output_text: segments || text })
+      })
+      saveBatch.mockImplementation(async (row) => {
+        if (row.batchId === "content:3") throw new Error("write failed")
+      })
+      const result = await entryTranslationApplicationService.generate(input)
+      expect(result.batchState?.failedBatches.map((task) => task.id)).toEqual(["content:3"])
+      expect(result.batchState?.completedBatches).toBe(3)
+      saveBatch.mockResolvedValue(undefined)
+      await entryTranslationApplicationService.generate({
+        ...input,
+        retry: { sessionId: result.batchState!.sessionId, batchId: "content:3" },
+      })
+      expect(translationSessionFetch).toHaveBeenCalledTimes(3)
+      expect(saveBatch).toHaveBeenCalledTimes(5)
+    })
+
+    it("groups description paragraphs while retaining whitespace and isolating literal seg text", async () => {
+      getEntryMany.mockResolvedValue([
+        { description: "  A\n\nB\r\n\r\n C \n\nD\n\n<seg>literal</seg>\n\nE\n\nF" },
+      ])
+      translationSessionFetch.mockImplementation(async (_url, init) => {
+        const { text, segments } = JSON.parse(JSON.parse(init.body).input)
+        return Response.json({
+          output_text: segments ? segments.replaceAll('">', '">译') : "译" + text,
+        })
+      })
+      const result = await entryTranslationApplicationService.generate({
+        entryId: "list-groups",
+        language: "ja",
+        target: "content",
+      })
+      expect(result.description).toBe(
+        "  译A\n\n译B\r\n\r\n 译C \n\n译D\n\n译<seg>literal</seg>\n\n译E\n\n译F",
+      )
+      const payloads = translationSessionFetch.mock.calls.map(([, init]) =>
+        JSON.parse(JSON.parse(init.body).input),
+      )
+      expect(payloads.map((payload) => payload.text ?? payload.segments)).toEqual([
+        "A",
+        "B",
+        '<seg id="0">C</seg>\n<seg id="1">D</seg>',
+        "<seg>literal</seg>",
+        '<seg id="0">E</seg>\n<seg id="1">F</seg>',
+      ])
+      expect(payloads[2].context.previousParagraph).toBe("B")
     })
 
     it("passes articleTitle, previousParagraph, matched glossary, and preserves inline code in reader and selection", async () => {

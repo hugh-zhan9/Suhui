@@ -298,6 +298,11 @@ export class AnnotationApplicationService {
           ) {
             continue
           }
+          try {
+            plan.validateBatchTranslations(slot.offset, batch.values)
+          } catch {
+            continue
+          }
           batch.values.forEach((value, idx) => {
             translated[slot.offset + idx] = value
           })

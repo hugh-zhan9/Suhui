@@ -58,6 +58,9 @@ public actor LocalTranslationClient {
     private static let maxErrorBodyBytes = 64 * 1024
     private static let openAITimeout: TimeInterval = 120
     private static let deepLTimeout: TimeInterval = 60
+    private static let maxCoalescedGroupCount = 8
+    private static let maxCoalescedGroupUTF16Length = 1_800
+    private static let maxCoalescedSegmentUTF16Length = 1_200
 
     private static let reasoningParamRegex = try! NSRegularExpression(
         pattern: #"\b(?:reasoning|reasoning_effort|effort)\b"#,
@@ -69,6 +72,26 @@ public actor LocalTranslationClient {
     )
     private static let codeSpanRegex = try! NSRegularExpression(
         pattern: #"<code\b[^>]*>[\s\S]*?<\/code>"#,
+        options: [.caseInsensitive]
+    )
+    private static let translationTagRegex = try! NSRegularExpression(
+        pattern: #"<code\b[^>]*>[\s\S]*?<\/code>|<m\b[^>]*>|<\/m\s*>"#,
+        options: [.caseInsensitive]
+    )
+    private static let leadingThinkBlockRegex = try! NSRegularExpression(
+        pattern: #"^(?:\s*<think(?:\s[^>]*)?>[\s\S]*?<\/think>\s*)+"#,
+        options: [.caseInsensitive]
+    )
+    private static let literalThinkTagRegex = try! NSRegularExpression(
+        pattern: #"<think\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let segTagRegex = try! NSRegularExpression(
+        pattern: #"<seg\b[^>]*?\bid=["']?(\d+)["']?(?=\s|>)[^>]*>((?:(?!<seg\b)[\s\S])*?)<\/seg>"#,
+        options: [.caseInsensitive]
+    )
+    private static let straySegTagRegex = try! NSRegularExpression(
+        pattern: #"<\/?seg\b"#,
         options: [.caseInsensitive]
     )
     private static let xmlEntityRegex = try! NSRegularExpression(
@@ -226,20 +249,71 @@ public actor LocalTranslationClient {
         let preservedOtherContent = target == .readabilityContent ? existing?.content : nil
         let preservedOtherReadability = target == .content ? existing?.readabilityContent : nil
 
+        struct IndexedBatch: Sendable {
+            let batchIndex: Int
+            let batch: HTMLTranslationPlan.Batch
+        }
+
         enum WorkItem: Sendable {
             case title(String)
-            case body(batchIndex: Int, batch: HTMLTranslationPlan.Batch)
+            case singleBody(IndexedBatch)
+            case coalescedBody([IndexedBatch])
         }
 
         var items: [WorkItem] = []
         if shouldTranslateTitle, let decodedTitle {
             items.append(.title(decodedTitle))
         }
-        for (idx, batch) in plan.batches.enumerated() {
-            items.append(.body(batchIndex: idx, batch: batch))
+
+        if plan.batches.count <= 3 {
+            for (idx, batch) in plan.batches.enumerated() {
+                items.append(.singleBody(IndexedBatch(batchIndex: idx, batch: batch)))
+            }
+        } else {
+            var currentGroup: [IndexedBatch] = []
+            var currentGroupUTF16 = 0
+
+            func flushCoalescedGroup() {
+                guard !currentGroup.isEmpty else { return }
+                if currentGroup.count == 1 {
+                    items.append(.singleBody(currentGroup[0]))
+                } else {
+                    items.append(.coalescedBody(currentGroup))
+                }
+                currentGroup.removeAll(keepingCapacity: true)
+                currentGroupUTF16 = 0
+            }
+
+            for (idx, batch) in plan.batches.enumerated() {
+                let entry = IndexedBatch(batchIndex: idx, batch: batch)
+                if idx < 2 {
+                    items.append(.singleBody(entry))
+                    continue
+                }
+                let isEligible: Bool = {
+                    guard batch.texts.count == 1 else { return false }
+                    let text = batch.texts[0]
+                    let len = (text as NSString).length
+                    guard len < Self.maxCoalescedSegmentUTF16Length else { return false }
+                    return Self.straySegTagRegex.firstMatch(in: text, range: NSRange(location: 0, length: len)) == nil
+                }()
+                guard isEligible else {
+                    flushCoalescedGroup()
+                    items.append(.singleBody(entry))
+                    continue
+                }
+                let textLen = (batch.texts[0] as NSString).length
+                if currentGroup.count >= Self.maxCoalescedGroupCount ||
+                    (!currentGroup.isEmpty && currentGroupUTF16 + textLen > Self.maxCoalescedGroupUTF16Length) {
+                    flushCoalescedGroup()
+                }
+                currentGroup.append(entry)
+                currentGroupUTF16 += textLen
+            }
+            flushCoalescedGroup()
         }
 
-        let totalBatches = items.count
+        let totalBatches = (shouldTranslateTitle ? 1 : 0) + plan.batches.count
         if totalBatches == 0 {
             let result = GeneratedEntryTranslation(
                 batchState: TranslationBatchState(
@@ -261,9 +335,23 @@ public actor LocalTranslationClient {
             return result
         }
 
+        struct SucceededBodyBatch: Sendable {
+            let unitIndices: [Int]
+            let translations: [String]
+        }
+
+        struct FailedLogicalBatch: Sendable {
+            let target: String
+            let batchIndex: Int
+            let error: Error
+        }
+
         struct WorkOutcome: Sendable {
-            let item: WorkItem
-            let result: Result<[String], Error>
+            let wasCancelled: Bool
+            let sawFatalAuth: Bool
+            let translatedTitle: String?
+            let succeededBodyBatches: [SucceededBodyBatch]
+            let failures: [FailedLogicalBatch]
         }
 
         struct GroupResult: Sendable {
@@ -273,7 +361,45 @@ public actor LocalTranslationClient {
             let finalSnapshot: GeneratedEntryTranslation
         }
 
-        let concurrencyLimit = max(1, min(maxConcurrency, totalBatches))
+        @Sendable
+        func translateSingleBody(_ entry: IndexedBatch) async throws -> SucceededBodyBatch {
+            let batch = entry.batch
+            let matchTexts = batch.plainText.isEmpty ? batch.texts : [batch.plainText] + batch.texts
+            let glossary = TranslationGlossaryMatcher.selectForTexts(
+                entries: glossaryEntries,
+                texts: matchTexts,
+                language: language,
+                feedId: feedId,
+                category: category
+            )
+            let context = TranslationRequestContext(
+                articleTitle: contextArticleTitle,
+                previousParagraph: batch.previousParagraph,
+                glossary: glossary,
+                hasInlineCode: batch.hasInlineCode,
+                hasInlineMarkup: batch.hasInlineMarkup,
+                segmentBatch: false
+            )
+            let validator: (@Sendable (Int, String) throws -> Void)?
+            if batch.hasInlineCode {
+                validator = { @Sendable offset, translated in
+                    guard offset < batch.unitIndices.count else { return }
+                    _ = try plan.validateTranslatedUnit(translated, at: batch.unitIndices[offset])
+                }
+            } else {
+                validator = nil
+            }
+            let outcome = try await self.translateTextsWithFailover(
+                profiles: profiles,
+                texts: batch.texts,
+                language: language,
+                context: context,
+                validateItem: validator
+            )
+            return SucceededBodyBatch(unitIndices: batch.unitIndices, translations: outcome.translations)
+        }
+
+        let concurrencyLimit = max(1, min(maxConcurrency, items.count))
         let groupResult: GroupResult = await withTaskGroup(of: WorkOutcome.self) { group in
             var translatedTitle: String? = existingTitle
             var translatedUnits: [Int: String] = [:]
@@ -311,13 +437,9 @@ public actor LocalTranslationClient {
                 let item = items[nextIndex]
                 nextIndex += 1
                 group.addTask {
-                    do {
-                        let texts: [String]
-                        let context: TranslationRequestContext
-                        let validator: (@Sendable ([String]) throws -> Void)?
-                        switch item {
-                        case let .title(t):
-                            texts = [t]
+                    switch item {
+                    case let .title(t):
+                        do {
                             let glossary = TranslationGlossaryMatcher.selectForTexts(
                                 entries: glossaryEntries,
                                 texts: [t],
@@ -325,49 +447,205 @@ public actor LocalTranslationClient {
                                 feedId: feedId,
                                 category: category
                             )
-                            context = TranslationRequestContext(
+                            let context = TranslationRequestContext(
                                 articleTitle: nil,
                                 previousParagraph: nil,
                                 glossary: glossary,
                                 hasInlineCode: false
                             )
-                            validator = nil
-                        case let .body(_, batch):
-                            texts = batch.texts
+                            let outcome = try await self.translateTextsWithFailover(
+                                profiles: profiles,
+                                texts: [t],
+                                language: language,
+                                context: context
+                            )
+                            return WorkOutcome(
+                                wasCancelled: false,
+                                sawFatalAuth: false,
+                                translatedTitle: outcome.translations.first,
+                                succeededBodyBatches: [],
+                                failures: []
+                            )
+                        } catch is CancellationError {
+                            return WorkOutcome(wasCancelled: true, sawFatalAuth: false, translatedTitle: nil, succeededBodyBatches: [], failures: [])
+                        } catch {
+                            let isFatal = (error as? LocalTranslationError)?.isFatalAuthFailure == true
+                            return WorkOutcome(
+                                wasCancelled: false,
+                                sawFatalAuth: isFatal,
+                                translatedTitle: nil,
+                                succeededBodyBatches: [],
+                                failures: [FailedLogicalBatch(target: "title", batchIndex: 0, error: error)]
+                            )
+                        }
+
+                    case let .singleBody(entry):
+                        do {
+                            let bodyResult = try await translateSingleBody(entry)
+                            return WorkOutcome(
+                                wasCancelled: false,
+                                sawFatalAuth: false,
+                                translatedTitle: nil,
+                                succeededBodyBatches: [bodyResult],
+                                failures: []
+                            )
+                        } catch is CancellationError {
+                            return WorkOutcome(wasCancelled: true, sawFatalAuth: false, translatedTitle: nil, succeededBodyBatches: [], failures: [])
+                        } catch {
+                            let isFatal = (error as? LocalTranslationError)?.isFatalAuthFailure == true
+                            return WorkOutcome(
+                                wasCancelled: false,
+                                sawFatalAuth: isFatal,
+                                translatedTitle: nil,
+                                succeededBodyBatches: [],
+                                failures: [FailedLogicalBatch(target: target.rawValue, batchIndex: entry.batchIndex, error: error)]
+                            )
+                        }
+
+                    case let .coalescedBody(entries):
+                        let groupTexts = entries.map { $0.batch.texts[0] }
+                        var unionGlossary: [TranslationGlossaryPromptItem] = []
+                        var seenGlossaryKeys: Set<String> = []
+                        for entry in entries {
+                            let batch = entry.batch
                             let matchTexts = batch.plainText.isEmpty ? batch.texts : [batch.plainText] + batch.texts
-                            let glossary = TranslationGlossaryMatcher.selectForTexts(
+                            let selected = TranslationGlossaryMatcher.selectForTexts(
                                 entries: glossaryEntries,
                                 texts: matchTexts,
                                 language: language,
                                 feedId: feedId,
                                 category: category
                             )
-                            context = TranslationRequestContext(
-                                articleTitle: contextArticleTitle,
-                                previousParagraph: batch.previousParagraph,
-                                glossary: glossary,
-                                hasInlineCode: batch.hasInlineCode
-                            )
-                            if batch.hasInlineCode {
-                                validator = { @Sendable translated in
-                                    for (offset, unitIndex) in batch.unitIndices.enumerated() where offset < translated.count {
-                                        _ = try plan.validateTranslatedUnit(translated[offset], at: unitIndex)
-                                    }
+                            for g in selected {
+                                let key = "\(g.source)\u{0}\(g.target)\u{0}\(g.when ?? "")"
+                                if seenGlossaryKeys.insert(key).inserted {
+                                    unionGlossary.append(g)
                                 }
-                            } else {
-                                validator = nil
                             }
                         }
-                        let outcome = try await self.translateTextsWithFailover(
-                            profiles: profiles,
-                            texts: texts,
-                            language: language,
-                            context: context,
-                            validate: validator
+
+                        let context = TranslationRequestContext(
+                            articleTitle: contextArticleTitle,
+                            previousParagraph: entries.first?.batch.previousParagraph,
+                            glossary: unionGlossary,
+                            hasInlineCode: entries.contains { $0.batch.hasInlineCode },
+                            hasInlineMarkup: entries.contains { $0.batch.hasInlineMarkup },
+                            segmentBatch: true
                         )
-                        return WorkOutcome(item: item, result: .success(outcome.translations))
-                    } catch {
-                        return WorkOutcome(item: item, result: .failure(error))
+
+                        do {
+                            let outcome = try await self.translateTextsWithFailover(
+                                profiles: profiles,
+                                texts: groupTexts,
+                                language: language,
+                                context: context,
+                                validateItem: { @Sendable offset, translated in
+                                    let batch = entries[offset].batch
+                                    if batch.hasInlineCode, let unitIndex = batch.unitIndices.first {
+                                        _ = try plan.validateTranslatedUnit(translated, at: unitIndex)
+                                    }
+                                }
+                            )
+                            let succeeded = entries.enumerated().map { offset, entry in
+                                SucceededBodyBatch(
+                                    unitIndices: entry.batch.unitIndices,
+                                    translations: offset < outcome.translations.count ? [outcome.translations[offset]] : []
+                                )
+                            }
+                            return WorkOutcome(
+                                wasCancelled: false,
+                                sawFatalAuth: false,
+                                translatedTitle: nil,
+                                succeededBodyBatches: succeeded,
+                                failures: []
+                            )
+                        } catch is CancellationError {
+                            return WorkOutcome(wasCancelled: true, sawFatalAuth: false, translatedTitle: nil, succeededBodyBatches: [], failures: [])
+                        } catch {
+                            guard let partial = error as? SegmentBatchPartialError else {
+                                let isFatal = (error as? LocalTranslationError)?.isFatalAuthFailure == true
+                                let failed = entries.map {
+                                    FailedLogicalBatch(target: target.rawValue, batchIndex: $0.batchIndex, error: error)
+                                }
+                                return WorkOutcome(
+                                    wasCancelled: false,
+                                    sawFatalAuth: isFatal,
+                                    translatedTitle: nil,
+                                    succeededBodyBatches: [],
+                                    failures: failed
+                                )
+                            }
+
+                            let salvaged = partial.salvagedByIndex
+                            if !partial.allowSingleFallback {
+                                let isFatal = partial.underlying.isFatalAuthFailure
+                                var succeeded: [SucceededBodyBatch] = []
+                                var failed: [FailedLogicalBatch] = []
+                                for (offset, entry) in entries.enumerated() {
+                                    if let salvagedText = salvaged[offset] {
+                                        succeeded.append(SucceededBodyBatch(
+                                            unitIndices: entry.batch.unitIndices,
+                                            translations: [salvagedText]
+                                        ))
+                                    } else {
+                                        failed.append(FailedLogicalBatch(
+                                            target: target.rawValue,
+                                            batchIndex: entry.batchIndex,
+                                            error: partial.underlying
+                                        ))
+                                    }
+                                }
+                                return WorkOutcome(
+                                    wasCancelled: false,
+                                    sawFatalAuth: isFatal,
+                                    translatedTitle: nil,
+                                    succeededBodyBatches: succeeded,
+                                    failures: failed
+                                )
+                            }
+
+                            var succeeded: [SucceededBodyBatch] = []
+                            var failed: [FailedLogicalBatch] = []
+                            var sawFatal = false
+                            var lastFatalError: Error?
+
+                            for (offset, entry) in entries.enumerated() {
+                                if let salvagedText = salvaged[offset] {
+                                    succeeded.append(SucceededBodyBatch(
+                                        unitIndices: entry.batch.unitIndices,
+                                        translations: [salvagedText]
+                                    ))
+                                    continue
+                                }
+                                if Task.isCancelled {
+                                    return WorkOutcome(wasCancelled: true, sawFatalAuth: sawFatal, translatedTitle: nil, succeededBodyBatches: [], failures: [])
+                                }
+                                if let fatalErr = lastFatalError {
+                                    failed.append(FailedLogicalBatch(target: target.rawValue, batchIndex: entry.batchIndex, error: fatalErr))
+                                    continue
+                                }
+                                do {
+                                    let singleResult = try await translateSingleBody(entry)
+                                    succeeded.append(singleResult)
+                                } catch is CancellationError {
+                                    return WorkOutcome(wasCancelled: true, sawFatalAuth: sawFatal, translatedTitle: nil, succeededBodyBatches: [], failures: [])
+                                } catch {
+                                    if (error as? LocalTranslationError)?.isFatalAuthFailure == true {
+                                        sawFatal = true
+                                        lastFatalError = error
+                                    }
+                                    failed.append(FailedLogicalBatch(target: target.rawValue, batchIndex: entry.batchIndex, error: error))
+                                }
+                            }
+
+                            return WorkOutcome(
+                                wasCancelled: false,
+                                sawFatalAuth: sawFatal,
+                                translatedTitle: nil,
+                                succeededBodyBatches: succeeded,
+                                failures: failed
+                            )
+                        }
                     }
                 }
             }
@@ -377,51 +655,34 @@ public actor LocalTranslationClient {
             }
 
             while let outcome = await group.next() {
-                if Task.isCancelled {
+                if Task.isCancelled || outcome.wasCancelled {
                     wasCancelled = true
                     group.cancelAll()
                     break
                 }
-                switch outcome.result {
-                case let .success(texts):
+                if let titleText = outcome.translatedTitle {
+                    translatedTitle = titleText
                     completedBatches += 1
-                    switch outcome.item {
-                    case .title:
-                        translatedTitle = texts.first
-                    case let .body(_, batch):
-                        for (offset, unitIndex) in batch.unitIndices.enumerated() where offset < texts.count {
-                            translatedUnits[unitIndex] = texts[offset]
-                        }
+                }
+                for bodyBatch in outcome.succeededBodyBatches {
+                    completedBatches += 1
+                    for (offset, unitIndex) in bodyBatch.unitIndices.enumerated() where offset < bodyBatch.translations.count {
+                        translatedUnits[unitIndex] = bodyBatch.translations[offset]
                     }
-                case let .failure(error):
-                    if error is CancellationError {
-                        wasCancelled = true
-                        group.cancelAll()
-                        break
-                    }
-                    if firstError == nil { firstError = error }
-                    if let localErr = error as? LocalTranslationError, localErr.isFatalAuthFailure {
-                        fatalAuthStopped = true
-                    }
-                    let failureTarget: String
-                    let batchIndex: Int
-                    switch outcome.item {
-                    case .title:
-                        failureTarget = "title"
-                        batchIndex = 0
-                    case let .body(idx, _):
-                        failureTarget = target.rawValue
-                        batchIndex = idx
-                    }
+                }
+                if outcome.sawFatalAuth {
+                    fatalAuthStopped = true
+                }
+                for failure in outcome.failures {
+                    if firstError == nil { firstError = failure.error }
                     failures.append(TranslationBatchState.Failure(
-                        id: "\(failureTarget)-\(batchIndex)",
-                        target: failureTarget,
-                        batchIndex: batchIndex,
-                        error: error.localizedDescription
+                        id: "\(failure.target)-\(failure.batchIndex)",
+                        target: failure.target,
+                        batchIndex: failure.batchIndex,
+                        error: failure.error.localizedDescription
                     ))
                 }
 
-                if wasCancelled { break }
                 await onProgress?(makeSnapshot())
                 scheduleNext()
             }
@@ -651,14 +912,14 @@ public actor LocalTranslationClient {
                                     articleTitle: contextArticleTitle,
                                     previousParagraph: previousForSubBatch,
                                     glossary: glossary,
-                                    hasInlineCode: batch.hasInlineCode
+                                    hasInlineCode: batch.hasInlineCode,
+                                    hasInlineMarkup: batch.hasInlineMarkup
                                 )
-                                let validator: (@Sendable ([String]) throws -> Void)?
+                                let validator: (@Sendable (Int, String) throws -> Void)?
                                 if batch.hasInlineCode {
-                                    validator = { @Sendable translated in
-                                        for (offset, unitIndex) in batch.unitIndices.enumerated() where offset < translated.count {
-                                            _ = try subPlan.validateTranslatedUnit(translated[offset], at: unitIndex)
-                                        }
+                                    validator = { @Sendable offset, translated in
+                                        guard offset < batch.unitIndices.count else { return }
+                                        _ = try subPlan.validateTranslatedUnit(translated, at: batch.unitIndices[offset])
                                     }
                                 } else {
                                     validator = nil
@@ -668,7 +929,7 @@ public actor LocalTranslationClient {
                                     texts: batch.texts,
                                     language: language,
                                     context: context,
-                                    validate: validator
+                                    validateItem: validator
                                 )
                                 for (offset, unitIndex) in batch.unitIndices.enumerated() where offset < outcome.translations.count {
                                     translatedUnits[unitIndex] = outcome.translations[offset]
@@ -767,6 +1028,12 @@ public actor LocalTranslationClient {
         let profileName: String
     }
 
+    private struct SegmentBatchPartialError: Error, Sendable {
+        let salvagedByIndex: [Int: String]
+        let underlying: LocalTranslationError
+        let allowSingleFallback: Bool
+    }
+
     private func orderedProfilesForAttempt(_ profiles: [LocalTranslationProfile]) -> [LocalTranslationProfile] {
         let now = Date()
         var available: [LocalTranslationProfile] = []
@@ -796,7 +1063,7 @@ public actor LocalTranslationClient {
         texts: [String],
         language: TranslationLanguage,
         context: TranslationRequestContext = TranslationRequestContext(),
-        validate: (@Sendable ([String]) throws -> Void)? = nil
+        validateItem: (@Sendable (Int, String) throws -> Void)? = nil
     ) async throws -> FailoverOutcome {
         guard !texts.isEmpty else {
             return FailoverOutcome(translations: [], profileName: profiles.first?.displayName ?? "")
@@ -814,11 +1081,56 @@ public actor LocalTranslationClient {
                     language: language,
                     context: context
                 )
-                try validate?(translations)
+                if let validateItem {
+                    if context.segmentBatch && texts.count > 1 {
+                        var salvaged: [Int: String] = [:]
+                        var firstErr: Error?
+                        for (offset, text) in translations.enumerated() {
+                            do {
+                                try validateItem(offset, text)
+                                salvaged[offset] = text
+                            } catch {
+                                if firstErr == nil { firstErr = error }
+                            }
+                        }
+                        if let firstErr {
+                            let underlying = (firstErr as? LocalTranslationError)
+                                ?? .invalidResponse(firstErr.localizedDescription)
+                            throw SegmentBatchPartialError(
+                                salvagedByIndex: salvaged,
+                                underlying: underlying,
+                                allowSingleFallback: true
+                            )
+                        }
+                    } else {
+                        for (offset, text) in translations.enumerated() {
+                            try validateItem(offset, text)
+                        }
+                    }
+                }
                 clearCooldown(for: profile.id)
                 return FailoverOutcome(translations: translations, profileName: profile.displayName)
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let partial as SegmentBatchPartialError {
+                var validSalvaged: [Int: String] = [:]
+                for (offset, text) in partial.salvagedByIndex {
+                    if let validateItem {
+                        if (try? validateItem(offset, text)) != nil {
+                            validSalvaged[offset] = text
+                        }
+                    } else {
+                        validSalvaged[offset] = text
+                    }
+                }
+                if ordered.count > 1 {
+                    markCooldown(for: profile.id)
+                }
+                attempts.append((profile, SegmentBatchPartialError(
+                    salvagedByIndex: validSalvaged,
+                    underlying: partial.underlying,
+                    allowSingleFallback: partial.allowSingleFallback
+                )))
             } catch {
                 if ordered.count > 1 {
                     markCooldown(for: profile.id)
@@ -834,15 +1146,43 @@ public actor LocalTranslationClient {
         let allFatalAuth = !attempts.isEmpty && attempts.allSatisfy {
             ($0.error as? LocalTranslationError)?.isFatalAuthFailure == true
         }
+        let allSegmentFormatErrors = !attempts.isEmpty && attempts.allSatisfy {
+            ($0.error as? SegmentBatchPartialError)?.allowSingleFallback == true
+        }
+        let allInvalidResponse = !attempts.isEmpty && attempts.allSatisfy { attempt in
+            if attempt.error is SegmentBatchPartialError { return true }
+            if case .invalidResponse = (attempt.error as? LocalTranslationError) { return true }
+            return false
+        }
+
         let summary = attempts.map { attempt in
-            let safeMessage = Self.redact(attempt.error.localizedDescription, apiKey: attempt.profile.apiKey)
+            let rawDesc = (attempt.error as? SegmentBatchPartialError)?.underlying.localizedDescription
+                ?? attempt.error.localizedDescription
+            let safeMessage = Self.redact(rawDesc, apiKey: attempt.profile.apiKey)
             return "[\(attempt.profile.displayName)] \(safeMessage)"
         }.joined(separator: "\n")
 
+        let bestSalvaged = attempts
+            .compactMap { ($0.error as? SegmentBatchPartialError)?.salvagedByIndex }
+            .max(by: { $0.count < $1.count }) ?? [:]
+
+        let combinedError: LocalTranslationError
         if allFatalAuth {
-            throw LocalTranslationError.httpError(status: 401, message: "全部翻译线路鉴权失败：\n\(summary)")
+            combinedError = .httpError(status: 401, message: "全部翻译线路鉴权失败：\n\(summary)")
+        } else if allInvalidResponse {
+            combinedError = .invalidResponse("全部翻译线路均返回无效响应：\n\(summary)")
+        } else {
+            combinedError = .networkError("全部翻译线路均失败：\n\(summary)")
         }
-        throw LocalTranslationError.networkError("全部翻译线路均失败：\n\(summary)")
+
+        if context.segmentBatch && (allSegmentFormatErrors || !bestSalvaged.isEmpty) {
+            throw SegmentBatchPartialError(
+                salvagedByIndex: bestSalvaged,
+                underlying: combinedError,
+                allowSingleFallback: allSegmentFormatErrors
+            )
+        }
+        throw combinedError
     }
 
     private func translateTextsWithSingleProfile(
@@ -853,20 +1193,33 @@ public actor LocalTranslationClient {
     ) async throws -> [String] {
         try validateProfile(profile)
         guard !texts.isEmpty else { return [] }
-        let raw: [String]
-        switch profile.provider {
-        case .deepl:
-            raw = try await translateWithDeepL(profile: profile, texts: texts, language: language, context: context)
-        case .openAICompatible:
-            raw = try await translateWithOpenAICompatible(profile: profile, texts: texts, language: language, context: context)
-        }
-        if language == .zhCN {
-            if context.hasInlineCode {
-                return raw.map(Self.convertProseOutsideCodeTagsToSimplified)
+        let convertForZhCN: (String) -> String = { text in
+            if context.hasInlineCode || context.hasInlineMarkup {
+                return Self.convertProseOutsideCodeTagsToSimplified(text)
             }
-            return raw.map(ChineseScriptConverter.toSimplified)
+            return ChineseScriptConverter.toSimplified(text)
         }
-        return raw
+
+        do {
+            let raw: [String]
+            switch profile.provider {
+            case .deepl:
+                raw = try await translateWithDeepL(profile: profile, texts: texts, language: language, context: context)
+            case .openAICompatible:
+                raw = try await translateWithOpenAICompatible(profile: profile, texts: texts, language: language, context: context)
+            }
+            if language == .zhCN {
+                return raw.map(convertForZhCN)
+            }
+            return raw
+        } catch let partial as SegmentBatchPartialError where language == .zhCN {
+            let converted = partial.salvagedByIndex.mapValues(convertForZhCN)
+            throw SegmentBatchPartialError(
+                salvagedByIndex: converted,
+                underlying: partial.underlying,
+                allowSingleFallback: partial.allowSingleFallback
+            )
+        }
     }
 
     // MARK: - Validation & URL Helpers
@@ -961,8 +1314,9 @@ public actor LocalTranslationClient {
         let url = try endpointURL(baseUrl: profile.baseUrl, suffix: "/v2/translate")
         let apiKey = profile.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let requestTexts = context.hasInlineCode
-            ? texts.map(Self.escapeDeepLProseOutsideCodeTags)
+        let hasXMLTags = context.hasInlineCode || context.hasInlineMarkup
+        let requestTexts = hasXMLTags
+            ? texts.map(Self.escapeDeepLProseOutsideTags)
             : texts
 
         var request = URLRequest(url: url)
@@ -982,9 +1336,11 @@ public actor LocalTranslationClient {
         if !contextParts.isEmpty {
             payload["context"] = contextParts.joined(separator: "\n")
         }
-        if context.hasInlineCode {
+        if hasXMLTags {
             payload["tag_handling"] = "xml"
-            payload["ignore_tags"] = ["code"]
+            if context.hasInlineCode {
+                payload["ignore_tags"] = ["code"]
+            }
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
@@ -1017,7 +1373,7 @@ public actor LocalTranslationClient {
             guard let text = item.text else {
                 throw LocalTranslationError.invalidResponse("DeepL 返回了无效的翻译结果。")
             }
-            results.append(context.hasInlineCode ? Self.unescapeDeepLProseOutsideCodeTags(text) : text)
+            results.append(hasXMLTags ? Self.unescapeDeepLProseOutsideTags(text) : text)
         }
         return results
     }
@@ -1043,11 +1399,20 @@ public actor LocalTranslationClient {
         var triedV1Fallback = v1URL == nil || targetURL == v1URL
 
         let singleText = texts.count == 1
+        let isSegmentBatch = texts.count > 1 && context.segmentBatch
         let targetLanguage = Self.openAITargetLanguage(language)
 
-        var userPayload: [String: Any] = singleText
-            ? ["targetLanguage": targetLanguage, "text": texts[0]]
-            : ["targetLanguage": targetLanguage, "texts": texts]
+        var userPayload: [String: Any]
+        if isSegmentBatch {
+            let joinedSegments = (0..<texts.count)
+                .map { "<seg id=\"\($0)\">\(texts[$0])</seg>" }
+                .joined(separator: "\n")
+            userPayload = ["targetLanguage": targetLanguage, "segments": joinedSegments]
+        } else {
+            userPayload = singleText
+                ? ["targetLanguage": targetLanguage, "text": texts[0]]
+                : ["targetLanguage": targetLanguage, "texts": texts]
+        }
 
         var contextPayload: [String: String] = [:]
         if let title = context.articleTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
@@ -1078,7 +1443,9 @@ public actor LocalTranslationClient {
             count: texts.count,
             hasContext: !contextPayload.isEmpty,
             hasGlossary: !context.glossary.isEmpty,
-            hasInlineCode: context.hasInlineCode
+            hasInlineCode: context.hasInlineCode,
+            hasInlineMarkup: context.hasInlineMarkup,
+            segmentBatch: isSegmentBatch
         )
         let userPromptData = try JSONSerialization.data(withJSONObject: userPayload)
         let userPrompt = String(decoding: userPromptData, as: UTF8.self)
@@ -1191,8 +1558,12 @@ public actor LocalTranslationClient {
                 )
             }
 
+            let cleanedContent = Self.stripThinkBlocks(from: parsedOutput.content, texts: texts)
+            if isSegmentBatch {
+                return try Self.extractSegmentTranslations(from: cleanedContent, texts: texts)
+            }
             return try Self.extractTranslations(
-                from: parsedOutput.content,
+                from: cleanedContent,
                 texts: texts
             )
         }
@@ -1555,6 +1926,123 @@ public actor LocalTranslationClient {
         return false
     }
 
+    private static func stripThinkBlocks(from content: String, texts: [String]) -> String {
+        let sourceHasLiteralThink = texts.contains { text in
+            let ns = text as NSString
+            return literalThinkTagRegex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) != nil
+        }
+        if sourceHasLiteralThink {
+            return content
+        }
+        let ns = content as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+        guard leadingThinkBlockRegex.firstMatch(in: content, range: fullRange) != nil else {
+            return content
+        }
+        return leadingThinkBlockRegex.stringByReplacingMatches(in: content, range: fullRange, withTemplate: "")
+    }
+
+    private static func stripOuterCodeFence(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("```"), trimmed.hasSuffix("```"),
+              let firstNewline = trimmed.firstIndex(of: "\n") else {
+            return text
+        }
+        let innerStart = trimmed.index(after: firstNewline)
+        let innerEnd = trimmed.index(trimmed.endIndex, offsetBy: -3)
+        guard innerStart <= innerEnd else { return text }
+        return String(trimmed[innerStart..<innerEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func extractSegmentTranslations(from content: String, texts: [String]) throws -> [String] {
+        let unfenced = stripOuterCodeFence(content)
+        if unfenced.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           texts.contains(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+            throw LocalTranslationError.invalidResponse("在线 AI 返回了空译文。")
+        }
+        let ns = unfenced as NSString
+        let matches = segTagRegex.matches(in: unfenced, range: NSRange(location: 0, length: ns.length))
+
+        if matches.isEmpty {
+            do {
+                let parsed = try extractTranslations(from: unfenced, texts: texts)
+                var valid: [Int: String] = [:]
+                for (idx, item) in parsed.enumerated() {
+                    if !item.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                        texts[idx].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        valid[idx] = item
+                    }
+                }
+                if valid.count != texts.count {
+                    throw SegmentBatchPartialError(
+                        salvagedByIndex: valid,
+                        underlying: .invalidResponse("在线 AI 返回的段落译文包含空白项。"),
+                        allowSingleFallback: true
+                    )
+                }
+                return parsed
+            } catch let partial as SegmentBatchPartialError {
+                throw partial
+            } catch let error as LocalTranslationError {
+                throw SegmentBatchPartialError(salvagedByIndex: [:], underlying: error, allowSingleFallback: true)
+            }
+        }
+
+        var byIndex: [Int: String] = [:]
+        var duplicateOrInvalidIDs: Set<Int> = []
+        var sawOutOfRange = false
+
+        for match in matches {
+            let idRange = match.range(at: 1)
+            let bodyRange = match.range(at: 2)
+            guard idRange.location != NSNotFound,
+                  bodyRange.location != NSNotFound,
+                  let id = Int(ns.substring(with: idRange)),
+                  id >= 0,
+                  id < texts.count else {
+                sawOutOfRange = true
+                continue
+            }
+
+            if duplicateOrInvalidIDs.contains(id) { continue }
+            if byIndex[id] != nil {
+                byIndex.removeValue(forKey: id)
+                duplicateOrInvalidIDs.insert(id)
+                continue
+            }
+
+            let source = texts[id]
+            var body = ns.substring(with: bodyRange)
+            if !source.hasPrefix("\n") && !source.hasPrefix("\r\n") {
+                if body.hasPrefix("\r\n") || body.hasPrefix("\n") {
+                    body.removeFirst()
+                }
+            }
+            if !source.hasSuffix("\n") && !source.hasSuffix("\r\n") {
+                if body.hasSuffix("\r\n") || body.hasSuffix("\n") {
+                    body.removeLast()
+                }
+            }
+
+            if !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                duplicateOrInvalidIDs.insert(id)
+                continue
+            }
+
+            byIndex[id] = body
+        }
+
+        if !sawOutOfRange && duplicateOrInvalidIDs.isEmpty && byIndex.count == texts.count {
+            return (0..<texts.count).compactMap { byIndex[$0] }
+        }
+
+        let err = LocalTranslationError.invalidResponse(
+            "在线 AI 返回的段落标记数量或编号不完整（预期 \(texts.count) 段，有效 \(byIndex.count) 段）。"
+        )
+        throw SegmentBatchPartialError(salvagedByIndex: byIndex, underlying: err, allowSingleFallback: true)
+    }
+
     private static func extractTranslations(from content: String, texts: [String]) throws -> [String] {
         if texts.count == 1 {
             if !texts[0].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
@@ -1591,13 +2079,48 @@ public actor LocalTranslationClient {
         if let parsed = try? JSONSerialization.jsonObject(with: Data(candidate.utf8)) {
             return parsed
         }
-        guard let start = candidate.firstIndex(of: "{"),
-              let end = candidate.lastIndex(of: "}"),
-              end > start else {
-            return nil
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var startIndex: String.Index?
+
+        for idx in candidate.indices {
+            let ch = candidate[idx]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+                continue
+            }
+
+            if ch == "\"" {
+                if depth > 0 {
+                    inString = true
+                }
+            } else if ch == "{" {
+                if depth == 0 {
+                    startIndex = idx
+                }
+                depth += 1
+            } else if ch == "}" {
+                if depth > 0 {
+                    depth -= 1
+                    if depth == 0, let start = startIndex {
+                        let slice = String(candidate[start...idx])
+                        if let parsed = try? JSONSerialization.jsonObject(with: Data(slice.utf8)),
+                           parsed is [String: Any] {
+                            return parsed
+                        }
+                        startIndex = nil
+                    }
+                }
+            }
         }
-        let slice = String(candidate[start...end])
-        return try? JSONSerialization.jsonObject(with: Data(slice.utf8))
+        return nil
     }
 
     // MARK: - Networking & Error Formatting
@@ -1722,10 +2245,21 @@ public actor LocalTranslationClient {
         count: Int,
         hasContext: Bool,
         hasGlossary: Bool,
-        hasInlineCode: Bool
+        hasInlineCode: Bool,
+        hasInlineMarkup: Bool = false,
+        segmentBatch: Bool = false
     ) -> String {
         var parts: [String]
-        if count == 1 {
+        if segmentBatch && count > 1 {
+            parts = [
+                "Translate all \(count) input segments (<seg id=\"0\">...</seg> through <seg id=\"\(count - 1)\">...</seg>) from any source language or script into natural, idiomatic, and accurate \(targetLanguage).",
+                "Always output in \(targetLanguage), including converting between different scripts or regional forms so every translated segment strictly uses \(targetLanguage).",
+                "Understand domain-specific terminology and technical idioms in context; avoid stiff literal mistranslations of technical terms.",
+                "Translate all \(count) segments coherently and maintain consistent terminology across segments.",
+                "Preserve punctuation, URLs, identifiers, proper acronyms, and any <code id=\"K\">...</code> or <m id=\"K\">...</m> markers inside each segment.",
+                "Return ONLY <seg id=\"0\">...</seg> through <seg id=\"\(count - 1)\">...</seg> in order without extra commentary, markdown code fences, or JSON escaping.",
+            ]
+        } else if count == 1 {
             parts = [
                 "Translate the input text from any source language or script into natural, idiomatic, and accurate \(targetLanguage).",
                 "Always output in \(targetLanguage), including converting between different scripts or regional forms so the result strictly uses \(targetLanguage).",
@@ -1760,12 +2294,21 @@ public actor LocalTranslationClient {
                 #"Preserve every inline code marker <code id="N">...</code> verbatim with its exact id attribute and exact inner code text; never alter, translate, merge, split, or drop them, while reordering surrounding prose naturally for \#(targetLanguage)."#
             )
         }
+        if hasInlineMarkup {
+            parts.append(
+                #"Preserve inline formatting markers <m id="N">...</m> by translating the text inside each <m id="N">...</m> tag and keeping its exact id around the translated phrase; reorder <m id="N">...</m> phrases naturally for \#(targetLanguage) grammar."#
+            )
+        }
         return parts.joined(separator: " ")
     }
 
-    private static func mapProseOutsideCodeTags(_ text: String, transform: (String) -> String) -> String {
+    private static func mapProseOutsideMatches(
+        _ text: String,
+        regex: NSRegularExpression,
+        transform: (String) -> String
+    ) -> String {
         let ns = text as NSString
-        let matches = codeSpanRegex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
         guard !matches.isEmpty else { return transform(text) }
 
         var out = String()
@@ -1785,14 +2328,28 @@ public actor LocalTranslationClient {
         return out
     }
 
-    static func escapeDeepLProseOutsideCodeTags(_ text: String) -> String {
-        mapProseOutsideCodeTags(text) { prose in
-            HTMLTranslationPlan.escapeHTMLText(prose)
+    private static func escapeXMLText(_ text: String) -> String {
+        var escaped = String()
+        escaped.reserveCapacity(text.utf8.count)
+        for ch in text {
+            switch ch {
+            case "&": escaped.append("&amp;")
+            case "<": escaped.append("&lt;")
+            case ">": escaped.append("&gt;")
+            case "\"": escaped.append("&quot;")
+            case "'": escaped.append("&apos;")
+            default: escaped.append(ch)
+            }
         }
+        return escaped
     }
 
-    static func unescapeDeepLProseOutsideCodeTags(_ text: String) -> String {
-        mapProseOutsideCodeTags(text) { prose in
+    static func escapeDeepLProseOutsideTags(_ text: String) -> String {
+        mapProseOutsideMatches(text, regex: translationTagRegex, transform: escapeXMLText)
+    }
+
+    static func unescapeDeepLProseOutsideTags(_ text: String) -> String {
+        mapProseOutsideMatches(text, regex: translationTagRegex) { prose in
             guard prose.contains("&") else { return prose }
             let mutable = NSMutableString(string: prose)
             let matches = xmlEntityRegex.matches(in: prose, range: NSRange(location: 0, length: mutable.length))
@@ -1814,7 +2371,7 @@ public actor LocalTranslationClient {
     }
 
     private static func convertProseOutsideCodeTagsToSimplified(_ text: String) -> String {
-        mapProseOutsideCodeTags(text) { prose in
+        mapProseOutsideMatches(text, regex: codeSpanRegex) { prose in
             ChineseScriptConverter.toSimplified(prose)
         }
     }

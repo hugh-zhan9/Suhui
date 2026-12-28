@@ -959,3 +959,102 @@ describe("translation providers", () => {
     ).resolves.toEqual(['设定 <code id="0">軟體變數</code> 与网络。'])
   })
 })
+
+describe("paragraph and formatting transport", () => {
+  const config = {
+    provider: "openai-compatible" as const,
+    baseUrl: "https://ai.example/v1",
+    apiKey: "secret",
+    model: "model",
+  }
+
+  it("sends XML segments with context and reorders results by id without stripping source newlines", async () => {
+    const content =
+      '<think>ignored</think>\n```xml\n<SEG ID=1>\n\nNext\r\n</SEG>\n<seg id="0">\r\n<m id="0">部落格</m> <code id="0">軟體</code>\n</seg>\n```'
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(Response.json({ choices: [{ message: { content } }] }))
+    const texts = ['<m id="0">Blog</m> <code id="0">軟體</code>', "\nNext\n"]
+    const glossary = [{ source: "Blog", target: "博客" }]
+    await expect(
+      translateTexts(config, texts, "zh-CN", fetchImpl, undefined, {
+        segmentBatch: true,
+        previousParagraph: "Intro",
+        glossary,
+        hasInlineCode: true,
+        hasInlineMarkup: true,
+      }),
+    ).resolves.toEqual(['<m id="0">博客</m> <code id="0">軟體</code>', "\n\nNext\r\n"])
+    const { messages } = JSON.parse(fetchImpl.mock.calls[0]![1].body)
+    expect(messages[0].content).toContain('<m id="0">')
+    expect(messages[0].content).toContain('<seg id="1">')
+    expect(JSON.parse(messages[1].content)).toEqual({
+      targetLanguage: "Simplified Chinese (zh-CN)",
+      glossary,
+      context: { previousParagraph: "Intro" },
+      segments:
+        '<seg id="0"><m id="0">Blog</m> <code id="0">軟體</code></seg>\n<seg id="1">\nNext\n</seg>',
+    })
+  })
+
+  it("accepts relay JSON for grouped output, strips leading thinking, preserves mid-prose <think>, and rejects CoT-only output", async () => {
+    for (const [texts, content, expected] of [
+      [["a", "b"], '<think type="cot">{bad}</think>{"translations":["A","B"]}', ["A", "B"]],
+      [["a"], "<think>ignore</think>\nAnswer", ["Answer"]],
+      [["<think>literal</think>"], "<think>literal</think>", ["<think>literal</think>"]],
+      [
+        ["DeepSeek wraps reasoning in tags"],
+        "DeepSeek 用 <think>推理过程</think> 标签包裹思考。",
+        ["DeepSeek 用 <think>推理过程</think> 标签包裹思考。"],
+      ],
+    ] as const) {
+      await expect(
+        translateWithOpenAICompatible(
+          config,
+          [...texts],
+          "en",
+          async () => Response.json({ choices: [{ message: { content } }] }),
+          { segmentBatch: true },
+        ),
+      ).resolves.toEqual(expected)
+    }
+
+    await expect(
+      translateWithOpenAICompatible(config, ["Hello"], "zh-CN", async () =>
+        Response.json({ choices: [{ message: { content: "<think>only CoT</think>" } }] }),
+      ),
+    ).rejects.toMatchObject({ validationIssue: "empty_output" })
+  })
+
+  it("escapes literal markup when only code was folded", async () => {
+    const input = 'literal <m id="0"> <code id="0">x</code>'
+    const xml = 'literal &lt;m id=&quot;0&quot;&gt; <code id="0">x</code>'
+    const fetchImpl = vi.fn().mockResolvedValue(Response.json({ translations: [{ text: xml }] }))
+    await expect(
+      translateWithDeepL({ ...config, provider: "deepl" }, [input], "ja", fetchImpl, {
+        hasInlineCode: true,
+      }),
+    ).resolves.toEqual([input])
+    expect(JSON.parse(fetchImpl.mock.calls[0]![1].body).text).toEqual([xml])
+  })
+
+  it.each([true, false])(
+    "escapes only DeepL XML prose with markup (code: %s)",
+    async (hasInlineCode) => {
+      const code = hasInlineCode ? '<code id="0">x &lt; y</code>' : ""
+      const text = `<m id="0">"A" & B < C > 'D' ${code}</m>`
+      const xml = `<m id="0">&quot;A&quot; &amp; B &lt; C &gt; &apos;D&apos; ${code}</m>`
+      const fetchImpl = vi.fn().mockResolvedValue(Response.json({ translations: [{ text: xml }] }))
+      await expect(
+        translateWithDeepL({ ...config, provider: "deepl" }, [text], "ja", fetchImpl, {
+          hasInlineMarkup: true,
+          hasInlineCode,
+        }),
+      ).resolves.toEqual([text])
+      const body = JSON.parse(fetchImpl.mock.calls[0]![1].body)
+      expect(body.text).toEqual([xml])
+      expect(body.tag_handling).toBe("xml")
+      expect(body.ignore_tags).toEqual(hasInlineCode ? ["code"] : undefined)
+    },
+  )
+})

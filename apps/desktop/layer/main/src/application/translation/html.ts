@@ -11,11 +11,17 @@ const BLOCK_SELECTOR = "p,h1,h2,h3,h4,h5,h6,li,figcaption,td,th,dt,dd,blockquote
 const EXCLUDED_ANCESTOR_SELECTOR = "pre,code,script,style,noscript"
 
 const LARGE_PARAGRAPH_CHARACTERS = 2_000
+const FOLDABLE_INLINE_TAGS = new Set(
+  "A ABBR B BDI BDO CITE DATA DEL DFN EM I INS KBD MARK Q S SAMP SMALL SPAN STRONG SUB SUP TIME U VAR".split(
+    " ",
+  ),
+)
+const MAX_FOLDABLE_INLINE_ELEMENT_LENGTH = 1_500
 const MAX_INLINE_CODE_LENGTH = 160
 const PREVIOUS_PARAGRAPH_MAX_CHARS = 400
-const INLINE_CODE_MARKER_ERROR = "译文缺少或损坏了原文中的行内代码标记"
+export const INLINE_CODE_MARKER_ERROR = "译文缺少或损坏了原文中的行内代码标记"
 
-const INLINE_CODE_TOKEN_RE = /<code id="\d+">[\s\S]*?<\/code>/g
+const INLINE_TOKEN_RE = /<code id="\d+">[\s\S]*?<\/code>|<m id="\d+">|<\/m>/g
 const INLINE_CODE_ID_RE = /<code\b[^>]*\bid=["']?(\d+)["']?[^>]*>[\s\S]*?<\/code>/gi
 const INLINE_CODE_TAG_RE = /<code\b[^>]*>([\s\S]*?)<\/code>/gi
 const INLINE_CODE_HAS_ID_ATTR_RE = /^<code\b[^>]*\bid=/i
@@ -119,11 +125,19 @@ const splitParagraphWithAtomicRanges = (
 }
 
 // Keep ordinary paragraphs intact. Only large paragraphs need sentence/word
-// boundaries; slices retain their whitespace and keep inline code tokens atomic.
+// boundaries; slices retain whitespace and keep outer inline tokens atomic.
 export const splitTranslationParagraph = (text: string) => {
   const atomicRanges: Array<[number, number]> = []
-  for (const match of text.matchAll(INLINE_CODE_TOKEN_RE)) {
-    atomicRanges.push([match.index!, match.index! + match[0].length])
+  let depth = 0
+  let start = 0
+  for (const match of text.matchAll(INLINE_TOKEN_RE)) {
+    if (match[0].startsWith("<m ")) {
+      if (depth++ === 0) start = match.index
+    } else if (match[0] === "</m>") {
+      if (depth && --depth === 0) atomicRanges.push([start, match.index + match[0].length])
+    } else if (!depth) {
+      atomicRanges.push([match.index, match.index + match[0].length])
+    }
   }
   return splitParagraphWithAtomicRanges(text, atomicRanges)
 }
@@ -141,10 +155,46 @@ const isFoldableInlineCode = (element: Element): boolean => {
   return text.length > 0 && text.length <= MAX_INLINE_CODE_LENGTH && !/[\r\n]/.test(text)
 }
 
-const isRunNode = (node: Node): boolean =>
-  node.nodeType === 3 || (node.nodeType === 1 && isFoldableInlineCode(node as Element))
+const isFoldableInlineElement = (element: Element): boolean => {
+  if (!FOLDABLE_INLINE_TAGS.has(element.tagName)) return false
+  const text = element.textContent ?? ""
+  return (
+    text.length <= MAX_FOLDABLE_INLINE_ELEMENT_LENGTH &&
+    !!text.trim() &&
+    !/\r?\n[\t \r]*\n/u.test(text) &&
+    [...element.childNodes].every(isRunNode)
+  )
+}
 
-type RunAtom = { kind: "text"; text: string } | { kind: "code"; element: Element; rawText: string }
+const isRunNode = (node: Node): boolean =>
+  node.nodeType === 3 ||
+  (node.nodeType === 1 &&
+    (isFoldableInlineCode(node as Element) || isFoldableInlineElement(node as Element)))
+
+type RunAtom = { kind: "text"; text: string } | { kind: "inline"; element: Element }
+
+const serializeInline = (
+  node: Node,
+  codes: Element[],
+  markups: Element[],
+  prose: string[],
+): string => {
+  if (node.nodeType === 3) {
+    const text = node.textContent ?? ""
+    prose.push(text)
+    return text
+  }
+  const element = node as Element
+  if (element.tagName === "CODE") {
+    const id = codes.push(element) - 1
+    return `<code id="${id}">${escapeCodePreview(element.textContent ?? "")}</code>`
+  }
+  const id = markups.push(element) - 1
+  const inner = [...node.childNodes]
+    .map((child) => serializeInline(child, codes, markups, prose))
+    .join("")
+  return `<m id="${id}">${inner}</m>`
+}
 
 type RunFragment = {
   order: number
@@ -152,6 +202,7 @@ type RunFragment = {
   atoms: RunAtom[]
   index?: number
   codes: Element[]
+  markups: Element[]
   proseText: string
   leadingWhitespace: string
   trailingWhitespace: string
@@ -182,14 +233,38 @@ const collectRunsAndParagraphs = (document: ReturnType<typeof parse>) => {
   const visitChildren = (parent: Node) => {
     const children = [...parent.childNodes]
     let idx = 0
+    let runEnd = 0
+    let foldMarkup = true
+    let foldCode = true
     while (idx < children.length) {
       const child = children[idx]!
-      if (isRunNode(child)) {
-        const runNodes: Node[] = []
-        while (idx < children.length && isRunNode(children[idx]!)) {
-          runNodes.push(children[idx]!)
-          idx += 1
+      if (idx >= runEnd) {
+        runEnd = idx
+        while (runEnd < children.length && isRunNode(children[runEnd]!)) runEnd++
+        const literal = children
+          .slice(idx, runEnd)
+          .map((node) => node.textContent)
+          .join("")
+        foldMarkup = !/<\/?m\b/i.test(literal)
+        foldCode = !/<\/?code\b/i.test(literal)
+      }
+      const runNodes: Node[] = []
+      while (idx < runEnd) {
+        const node = children[idx]!
+        if (node.nodeType === 1) {
+          const element = node as Element
+          if (element.tagName === "CODE" ? !foldCode : !foldMarkup) break
+          if (element.childElementCount) {
+            const codes: Element[] = []
+            const preview = serializeInline(element, codes, [], [])
+            // Many nested tags or escaped code previews can exceed the text-only limit.
+            if ((!foldCode && codes.length) || preview.length > LARGE_PARAGRAPH_CHARACTERS) break
+          }
         }
+        runNodes.push(node)
+        idx++
+      }
+      if (runNodes.length) {
         const run: InlineRun = {
           parent,
           currentNodes: [...runNodes],
@@ -216,6 +291,7 @@ const collectRunsAndParagraphs = (document: ReturnType<typeof parse>) => {
                   subOrder: 0,
                   atoms: [{ kind: "text", text: part }],
                   codes: [],
+                  markups: [],
                   proseText: part,
                   leadingWhitespace: "",
                   trailingWhitespace: "",
@@ -225,12 +301,7 @@ const collectRunsAndParagraphs = (document: ReturnType<typeof parse>) => {
               }
             })
           } else {
-            const codeEl = runNode as Element
-            currentAtoms.push({
-              kind: "code",
-              element: codeEl,
-              rawText: codeEl.textContent ?? "",
-            })
+            currentAtoms.push({ kind: "inline", element: runNode as Element })
           }
         }
         flushSlice()
@@ -251,19 +322,6 @@ const collectRunsAndParagraphs = (document: ReturnType<typeof parse>) => {
   visitChildren(document.body)
   finishParagraph()
   return { runs, paragraphs }
-}
-
-const serializeFragmentAtoms = (atoms: readonly RunAtom[]) => {
-  let codeIndex = 0
-  let out = ""
-  for (const atom of atoms) {
-    if (atom.kind === "text") {
-      out += atom.text
-    } else {
-      out += `<code id="${codeIndex++}">${escapeCodePreview(atom.rawText)}</code>`
-    }
-  }
-  return out
 }
 
 type CodeReplacementSpan = {
@@ -309,7 +367,7 @@ const parseInlineCodeSpans = (
       codeIndex,
     })
   }
-  if (idValid && idMatches.length === codes.length && seenIds.size === codes.length) {
+  if (idValid && idMatches.length === codes.length) {
     return idMatches
   }
 
@@ -406,22 +464,54 @@ const buildFragmentNodes = (
   }
 
   appendTextNode(nodes, fragment.leadingWhitespace, document)
-  if (fragment.codes.length === 0) {
-    appendTextNode(nodes, translated, document)
-  } else {
-    const spans = parseInlineCodeSpans(translated, fragment.codes, fragment.proseText)
-    let cursor = 0
-    for (const span of spans) {
-      if (span.start > cursor) {
-        appendTextNode(nodes, translated.slice(cursor, span.start), document)
-      }
-      nodes.push(fragment.codes[span.codeIndex]!.cloneNode(true))
-      cursor = span.end
-    }
-    if (cursor < translated.length) {
-      appendTextNode(nodes, translated.slice(cursor), document)
-    }
+  const parseMarkup = fragment.markups.length > 0 || !/<\/?m\b/i.test(fragment.proseText)
+  const stack: Array<{ id: number; element: Node } | null> = []
+  const active = new Set<number>()
+  let parent: Node | undefined
+  const append = (node: Node) => {
+    if (parent) parent.appendChild(node)
+    else nodes.push(node)
   }
+  const appendProse = (text: string) => {
+    let cursor = 0
+    if (parseMarkup) {
+      for (const match of text.matchAll(/<m\b[^>]*>|<\/m\s*>/gi)) {
+        if (match.index > cursor) append(createTextNode(document, text.slice(cursor, match.index)))
+        cursor = match.index + match[0].length
+        if (match[0].startsWith("</")) {
+          const closed = stack.pop()
+          if (closed) {
+            active.delete(closed.id)
+            parent = closed.element.parentNode ?? undefined
+          }
+          continue
+        }
+        const id = Number(/\sid=(["']?)(\d+)\1(?=\s|\/?>)/i.exec(match[0])?.[2])
+        const original = fragment.markups[id]
+        if (!original || active.has(id)) {
+          // Its closing tag must not pop an enclosing valid element.
+          stack.push(null)
+          continue
+        }
+        const element = original.cloneNode(false)
+        append(element)
+        stack.push({ id, element })
+        active.add(id)
+        parent = element
+      }
+    }
+    if (cursor < text.length) append(createTextNode(document, text.slice(cursor)))
+  }
+  const spans = fragment.codes.length
+    ? parseInlineCodeSpans(translated, fragment.codes, fragment.proseText)
+    : []
+  let cursor = 0
+  for (const span of spans) {
+    appendProse(translated.slice(cursor, span.start))
+    append(fragment.codes[span.codeIndex]!.cloneNode(true))
+    cursor = span.end
+  }
+  appendProse(translated.slice(cursor))
   appendTextNode(nodes, fragment.trailingWhitespace, document)
   return nodes
 }
@@ -430,6 +520,7 @@ export type HtmlTranslationPlan = {
   units: string[]
   batches: string[][]
   batchHasInlineCode: boolean[]
+  batchHasInlineMarkup: boolean[]
   batchPlainTexts: string[]
   batchContexts: Array<{ previousParagraph?: string }>
   validateBatchTranslations: (offset: number, values: readonly string[]) => void
@@ -440,14 +531,7 @@ export type HtmlTranslationPlan = {
   ) => string
 }
 
-type MeasuredAtom =
-  | { kind: "text"; text: string; serializedLength: number }
-  | {
-      kind: "code"
-      element: Element
-      rawText: string
-      serializedLength: number
-    }
+type MeasuredAtom = RunAtom & { serializedLength: number }
 
 type MeasuredSlice = {
   run: InlineRun
@@ -465,6 +549,7 @@ export const createHtmlTranslationPlan = (html: string): HtmlTranslationPlan => 
   const units: string[] = []
   const batches: string[][] = []
   const batchHasInlineCode: boolean[] = []
+  const batchHasInlineMarkup: boolean[] = []
   const batchPlainTexts: string[] = []
   const batchContexts: Array<{ previousParagraph?: string }> = []
   const unitFragments: RunFragment[] = []
@@ -475,30 +560,20 @@ export const createHtmlTranslationPlan = (html: string): HtmlTranslationPlan => 
     let combinedText = ""
     const atomicRanges: Array<[number, number]> = []
     const measuredSlices: MeasuredSlice[] = []
-    let tempCodeId = 0
+    const measuredCodes: Element[] = []
+    const measuredMarkups: Element[] = []
 
     for (const slice of paragraph) {
       const measuredAtoms: MeasuredAtom[] = []
       for (const atom of slice.atoms) {
+        const start = combinedText.length
         if (atom.kind === "text") {
           combinedText += atom.text
-          measuredAtoms.push({
-            kind: "text",
-            text: atom.text,
-            serializedLength: atom.text.length,
-          })
         } else {
-          const serialized = `<code id="${tempCodeId++}">${escapeCodePreview(atom.rawText)}</code>`
-          const rangeStart = combinedText.length
-          combinedText += serialized
-          atomicRanges.push([rangeStart, combinedText.length])
-          measuredAtoms.push({
-            kind: "code",
-            element: atom.element,
-            rawText: atom.rawText,
-            serializedLength: serialized.length,
-          })
+          combinedText += serializeInline(atom.element, measuredCodes, measuredMarkups, [])
+          atomicRanges.push([start, combinedText.length])
         }
+        measuredAtoms.push({ ...atom, serializedLength: combinedText.length - start })
       }
       measuredSlices.push({
         run: slice.run,
@@ -515,6 +590,7 @@ export const createHtmlTranslationPlan = (html: string): HtmlTranslationPlan => 
     for (const part of splitParagraphWithAtomicRanges(combinedText, atomicRanges)) {
       const batch: string[] = []
       let hasInlineCode = false
+      let hasInlineMarkup = false
       const plainParts: string[] = []
       let remaining = part.length
 
@@ -538,31 +614,32 @@ export const createHtmlTranslationPlan = (html: string): HtmlTranslationPlan => 
               charOffset = 0
             }
           } else {
-            fragmentAtoms.push({
-              kind: "code",
-              element: atom.element,
-              rawText: atom.rawText,
-            })
-            plainParts.push(atom.rawText)
+            fragmentAtoms.push(atom)
+            plainParts.push(atom.element.textContent ?? "")
             remaining -= atom.serializedLength
             atomIndex += 1
             charOffset = 0
           }
         }
 
-        const codes = fragmentAtoms
-          .filter((atom): atom is Extract<RunAtom, { kind: "code" }> => atom.kind === "code")
-          .map((atom) => atom.element)
-        const proseText = fragmentAtoms
-          .filter((atom): atom is Extract<RunAtom, { kind: "text" }> => atom.kind === "text")
-          .map((atom) => atom.text)
+        const codes: Element[] = []
+        const markups: Element[] = []
+        const prose: string[] = []
+        const raw = fragmentAtoms
+          .map((atom) => {
+            if (atom.kind === "inline") return serializeInline(atom.element, codes, markups, prose)
+            prose.push(atom.text)
+            return atom.text
+          })
           .join("")
+        const proseText = prose.join("")
 
         const fragment: RunFragment = {
           order: slice.order,
           subOrder: slice.subOrder++,
           atoms: fragmentAtoms,
           codes,
+          markups,
           proseText,
           leadingWhitespace: "",
           trailingWhitespace: "",
@@ -570,7 +647,6 @@ export const createHtmlTranslationPlan = (html: string): HtmlTranslationPlan => 
 
         // Only emit a translation unit if non-code prose has at least one letter or number.
         if (/[\p{L}\p{N}]/u.test(proseText)) {
-          const raw = serializeFragmentAtoms(fragmentAtoms)
           const translatable = raw.trim()
           const textStart = raw.indexOf(translatable)
           fragment.index = units.length
@@ -580,6 +656,7 @@ export const createHtmlTranslationPlan = (html: string): HtmlTranslationPlan => 
           unitFragments.push(fragment)
           batch.push(translatable)
           if (codes.length > 0) hasInlineCode = true
+          if (markups.length > 0) hasInlineMarkup = true
         }
 
         slice.run.fragments.push(fragment)
@@ -595,6 +672,7 @@ export const createHtmlTranslationPlan = (html: string): HtmlTranslationPlan => 
         const plainText = plainParts.join("").replace(/\s+/g, " ").trim()
         batches.push(batch)
         batchHasInlineCode.push(hasInlineCode)
+        batchHasInlineMarkup.push(hasInlineMarkup)
         batchPlainTexts.push(plainText)
         batchContexts.push(
           previousBatchPlainText
@@ -689,6 +767,7 @@ export const createHtmlTranslationPlan = (html: string): HtmlTranslationPlan => 
     units,
     batches,
     batchHasInlineCode,
+    batchHasInlineMarkup,
     batchPlainTexts,
     batchContexts,
     validateBatchTranslations,
