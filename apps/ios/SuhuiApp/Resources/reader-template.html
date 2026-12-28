@@ -250,6 +250,36 @@
         border-radius: 10px;
         background: #000;
       }
+      .suhui-video-actions {
+        display: flex;
+        justify-content: flex-end;
+        margin-top: 6px;
+      }
+      .x-tweet-media > .suhui-video-actions {
+        margin-top: -6px;
+      }
+      .suhui-video-download-btn {
+        appearance: none;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 5px 11px;
+        border-radius: 999px;
+        border: 1px solid color-mix(in srgb, var(--link) 38%, var(--rule));
+        background: color-mix(in srgb, var(--wash) 88%, transparent);
+        color: var(--link);
+        font:
+          550 0.76rem/1.2 -apple-system,
+          sans-serif;
+        cursor: pointer;
+      }
+      .suhui-video-download-btn::before {
+        content: "↓";
+        font-weight: 700;
+      }
+      .suhui-video-download-btn::after {
+        content: "保存视频";
+      }
       article p,
       article ul,
       article ol {
@@ -685,7 +715,11 @@
             acceptNode: (node) => {
               if (node.nodeType !== Node.ELEMENT_NODE) return NodeFilter.FILTER_ACCEPT
               const { tagName } = node
-              if (SKIPPED_TAGS.has(tagName) || node.hasAttribute("data-suhui-translation"))
+              if (
+                SKIPPED_TAGS.has(tagName) ||
+                node.hasAttribute("data-suhui-translation") ||
+                node.hasAttribute("data-suhui-ui")
+              )
                 return NodeFilter.FILTER_REJECT
               // Only <br> is visited as an element: it separates text without owning any.
               return tagName === "BR" ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP
@@ -815,7 +849,7 @@
       const progress = document.querySelector("#reading-progress")
       const protectedTags = new Set("pre code svg math img picture video iframe canvas".split(" "))
       const echoSkipSelector =
-        "pre, code, svg, math, script, style, a, button, [data-suhui-translation], [data-suhui-vocab-id]"
+        "pre, code, svg, math, script, style, a, button, [data-suhui-translation], [data-suhui-ui], [data-suhui-vocab-id]"
       const ENGLISH_TOKEN_RE = /[A-Za-z0-9]+(?:['’][A-Za-z]+|-[A-Za-z0-9]+)*/g
       const COMMON_ABBREVS = new Set([
         "mr",
@@ -859,7 +893,7 @@
       const BLOCK_SELECTOR =
         "p, h1, h2, h3, h4, h5, h6, li, figcaption, td, th, dt, dd, blockquote, div"
       const EXCLUDED_TRANSLATION_ANCESTOR_SELECTOR =
-        "pre, code, script, style, noscript, svg, math, .suhui-img-fallback, [data-suhui-translation]"
+        "pre, code, script, style, noscript, svg, math, .suhui-img-fallback, [data-suhui-translation], [data-suhui-ui]"
       const DUPLICATED_MEDIA_SELECTOR =
         "img, picture, source, video, audio, iframe, canvas, svg, pre, .suhui-img-fallback"
       let baseURL
@@ -1025,13 +1059,45 @@
         return template.content
       }
 
+      function isDownloadableVideoURL(url) {
+        if (!url || isWebVideoPageURL(url)) return false
+        try {
+          const parsed = new URL(url)
+          if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false
+          return !/\.m3u8(?:[?#]|$)/i.test(parsed.pathname)
+        } catch {
+          return false
+        }
+      }
+
+      function attachVideoDownloadAction(video) {
+        if (!video || !video.parentElement) return
+        if (video.nextElementSibling?.hasAttribute("data-suhui-ui")) return
+        const rawSrc =
+          video.getAttribute("src") || video.querySelector("source[src]")?.getAttribute("src")
+        const downloadURL = httpURL(rawSrc)
+        if (!downloadURL || !isDownloadableVideoURL(downloadURL)) return
+        const wrap = document.createElement("div")
+        wrap.className = "suhui-video-actions"
+        wrap.dataset.suhuiUi = "true"
+        const btn = document.createElement("button")
+        btn.type = "button"
+        btn.className = "suhui-video-download-btn"
+        btn.setAttribute("aria-label", "下载或保存视频")
+        btn.dataset.suhuiVideoDownload = downloadURL
+        wrap.append(btn)
+        video.after(wrap)
+      }
+
       function activateInlineVideos(container) {
         if (!container) return
         // WebKit binds HTMLVideoElement's viewport observer to its creation document and skips
         // <source> selection for videos adopted from <template>. Re-creating connected <video>
         // nodes in the live document allocates iOS inline WKVideoView / WebAVPlayerLayer.
         for (const video of container.querySelectorAll("video")) {
-          video.replaceWith(video.cloneNode(true))
+          const liveVideo = video.cloneNode(true)
+          video.replaceWith(liveVideo)
+          attachVideoDownloadAction(liveVideo)
         }
       }
 
@@ -2050,6 +2116,7 @@
             }
             video.append(source)
             figure.append(video)
+            attachVideoDownloadAction(video)
             fragment.append(figure)
           } else if (kind === "photo" || kind === "image") {
             seen.add(mediaURL)
@@ -2436,6 +2503,19 @@
             })
             return
           }
+        }
+        const videoBtn = event.target.closest("button[data-suhui-video-download]")
+        if (videoBtn) {
+          event.preventDefault()
+          event.stopPropagation()
+          const videoURL = httpURL(videoBtn.dataset.suhuiVideoDownload)
+          if (videoURL) {
+            window.webkit.messageHandlers.suhuiReader.postMessage({
+              type: "videoDownloadTap",
+              url: videoURL,
+            })
+          }
+          return
         }
         const image = event.target.closest(
           "img:not(.suhui-x-reply-avatar):not(.suhui-x-author-avatar)",

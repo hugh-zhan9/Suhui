@@ -1,3 +1,4 @@
+import { IN_ELECTRON } from "@suhui/shared/constants"
 import { nextFrame } from "@suhui/utils/dom"
 import { cn } from "@suhui/utils/utils"
 import { useForceUpdate } from "motion/react"
@@ -8,6 +9,7 @@ import { Blurhash, BlurhashCanvas } from "react-blurhash"
 import { useEventCallback } from "usehooks-ts"
 
 import { useGeneralSettingKey } from "~/atoms/settings/general"
+import { ipcServices } from "~/lib/client"
 import { useGetImageProxyUrl } from "~/lib/img-proxy"
 import { saveImageDimensionsToDb } from "~/store/image/db"
 
@@ -512,7 +514,7 @@ const VideoPreview: FC<{
   const [forceUpdate] = useForceUpdate()
   return (
     <div
-      className="size-full"
+      className="group/video relative size-full"
       onMouseEnter={() => {
         if (!autoPlayVideo) return
         videoRef?.controls.play()?.then(forceUpdate)
@@ -543,9 +545,26 @@ const VideoPreview: FC<{
         />
       )}
 
+      {IN_ELECTRON && !thumbnail && /^https?:\/\//i.test(src) && !/\.m3u8(?:[?#]|$)/i.test(src) && (
+        <button
+          type="button"
+          aria-label="下载视频"
+          title="下载视频"
+          data-testid="inline-video-download-button"
+          className="center absolute bottom-3 right-3 z-10 size-8 rounded-full bg-black/55 text-white opacity-0 backdrop-blur-sm transition-opacity duration-200 hover:bg-black/75 group-hover/video:opacity-100"
+          onClick={(e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            void ipcServices?.app?.download?.(src)
+          }}
+        >
+          <i className="i-mgc-download-2-cute-re size-4" />
+        </button>
+      )}
+
       <div
         className={cn(
-          "absolute left-1/2 top-1/2 flex -translate-x-1/2 -translate-y-1/2 rounded-full bg-black/50 p-2 text-3xl text-white/80 duration-200",
+          "pointer-events-none absolute left-1/2 top-1/2 flex -translate-x-1/2 -translate-y-1/2 rounded-full bg-black/50 p-2 text-3xl text-white/80 duration-200",
           isPaused ? "opacity-100" : "opacity-0",
         )}
       >

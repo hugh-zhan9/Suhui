@@ -187,6 +187,7 @@ struct ReaderWebView: UIViewRepresentable {
     var onVocabEchoTap: ((RawVocabEchoTap) -> Void)? = nil
     var onLoadXReplies: ((Bool) -> Void)? = nil
     var onCopyText: ((String) -> Void)? = nil
+    var onDownloadVideo: ((URL) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
@@ -295,6 +296,10 @@ struct ReaderWebView: UIViewRepresentable {
             case "imageTap":
                 if let address = body["url"] as? String, let url = URL(string: address), Self.isWebURL(url) {
                     parent.openImage(url)
+                }
+            case "videoDownloadTap":
+                if let address = body["url"] as? String, let url = URL(string: address), Self.isWebURL(url) {
+                    parent.onDownloadVideo?(url)
                 }
             case "linkTap":
                 if let address = body["url"] as? String, let url = URL(string: address), Self.isWebURL(url) {

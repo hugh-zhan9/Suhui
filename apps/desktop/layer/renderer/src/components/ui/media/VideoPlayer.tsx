@@ -3,6 +3,7 @@ import { Spring } from "@suhui/components/constants/spring.js"
 import { ActionButton, MotionButtonBase } from "@suhui/components/ui/button/index.js"
 import type { HTMLMediaState } from "@suhui/hooks"
 import { useRefValue, useVideo } from "@suhui/hooks"
+import { IN_ELECTRON } from "@suhui/shared/constants"
 import { nextFrame, stopPropagation } from "@suhui/utils/dom"
 import { clsx, cn } from "@suhui/utils/utils"
 import { m, useDragControls, useSpring } from "motion/react"
@@ -25,6 +26,8 @@ import { AudioPlayer } from "~/atoms/player"
 import { Focusable } from "~/components/common/Focusable"
 import { IconScaleTransition } from "~/components/ux/transition/icon"
 import { HotkeyScope } from "~/constants"
+import { ipcServices } from "~/lib/client"
+import { toast } from "~/lib/toast"
 
 import { VolumeSlider } from "./VolumeSlider"
 
@@ -320,23 +323,40 @@ const DownloadVideo = () => {
   const { t } = useTranslation()
   const src = useContextSelector(VideoPlayerContext, (v) => v.src)
   const [isDownloading, setIsDownloading] = useState(false)
-  const download = useEventCallback(() => {
+  const download = useEventCallback(async () => {
+    if (isDownloading || !src) return
     setIsDownloading(true)
-    fetch(src)
-      .then((res) => res.blob())
-      .then((blob) => {
-        const url = URL.createObjectURL(blob)
-        const a = document.createElement("a")
-        a.href = url
-        a.download = src.split("/").pop()!
-        a.click()
-        URL.revokeObjectURL(url)
-        setIsDownloading(false)
+    try {
+      if (IN_ELECTRON && ipcServices?.app?.download) {
+        await ipcServices.app.download(src)
+        return
+      }
+      const res = await fetch(src)
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const blob = await res.blob()
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement("a")
+      a.href = url
+      let filename = "video.mp4"
+      try {
+        filename = decodeURIComponent(new URL(src).pathname.split("/").pop() || "") || "video.mp4"
+      } catch {
+        filename = src.split(/[?#]/, 1)[0]?.split("/").pop() || "video.mp4"
+      }
+      a.download = filename
+      a.click()
+      URL.revokeObjectURL(url)
+    } catch (error) {
+      toast.error("视频下载失败", {
+        description: error instanceof Error ? error.message : String(error),
       })
+    } finally {
+      setIsDownloading(false)
+    }
   })
 
   return (
-    <ActionIcon shortcut="d" label={t("player.download")} onClick={download}>
+    <ActionIcon shortcut="d" label={t("player.download")} onClick={() => void download()}>
       {isDownloading ? (
         <i className="i-mgc-loading-3-cute-re animate-spin" />
       ) : (

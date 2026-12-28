@@ -116,12 +116,13 @@ describe("DownloadEntryImagesButton", () => {
     vi.clearAllMocks()
   })
 
-  it("hides cleanly when there are 0 downloadable images or outside Electron", async () => {
+  it("hides cleanly when there are 0 downloadable images/videos or outside Electron", async () => {
     state.entry = {
       title: "Text Only",
       url: "https://example.com/text",
-      content: '<p>Just text</p><img src="https://track.example.com/1x1.gif" width="1" />',
-      media: [{ type: "video", url: "https://cdn.example.com/video.mp4" }],
+      content:
+        '<p>Just text</p><img src="https://track.example.com/1x1.gif" width="1" /><video src="https://cdn.example.com/live.m3u8"></video>',
+      media: [{ type: "video", url: "https://www.youtube.com/embed/dQw4w9WgXcQ" }],
     }
 
     await act(async () =>
@@ -139,6 +140,91 @@ describe("DownloadEntryImagesButton", () => {
       root.render(<DownloadEntryImagesButton entryId="entry-img" id="btn-img" />),
     )
     expect(container.querySelector("button")).toBeNull()
+  })
+
+  it("supports video-only and mixed photo+video entries with tailored tooltips and toasts", async () => {
+    state.entry = {
+      title: "X Video Tweet",
+      url: "https://x.com/alice/status/123",
+      content:
+        '<video controls src="https://video.twimg.com/ext_tw_video/1/pu/vid/clip.mp4"></video>',
+      media: [{ type: "video", url: "https://video.twimg.com/ext_tw_video/1/pu/vid/clip.mp4" }],
+    }
+    downloadImagesSpy.mockResolvedValueOnce({
+      canceled: false,
+      directory: "/Users/alice/Downloads/X Video Tweet",
+      total: 1,
+      succeeded: 1,
+      failed: 0,
+      failedUrls: [],
+    })
+
+    await act(async () => root.render(<DownloadEntryImagesButton entryId="entry-video" />))
+    let button = container.querySelector("button") as HTMLButtonElement
+    expect(button).not.toBeNull()
+    expect(button.dataset.tooltip).toBe("下载全部视频（共 1 个）")
+
+    await act(async () => {
+      button.click()
+    })
+    expect(toastLoadingSpy).toHaveBeenCalledWith("正在准备下载视频…", {
+      description: "共 1 个视频",
+    })
+    expect(downloadImagesSpy).toHaveBeenCalledWith({
+      urls: ["https://video.twimg.com/ext_tw_video/1/pu/vid/clip.mp4"],
+      folderName: "X Video Tweet",
+      refererUrl: "https://x.com/alice/status/123",
+    })
+    expect(toastSuccessSpy).toHaveBeenCalledWith(
+      "已下载 1 个视频",
+      expect.objectContaining({ description: "X Video Tweet" }),
+    )
+
+    // Mixed photo + video entry
+    toastLoadingSpy.mockClear()
+    toastSuccessSpy.mockClear()
+    downloadImagesSpy.mockClear()
+    state.entry = {
+      title: "Mixed Post",
+      url: "https://x.com/alice/status/456",
+      content: '<p><img src="https://pbs.twimg.com/media/p1.jpg" /></p>',
+      media: [
+        { type: "photo", url: "https://pbs.twimg.com/media/p2.png" },
+        { type: "video", url: "https://video.twimg.com/ext_tw_video/2/pu/vid/clip2.mp4" },
+      ],
+    }
+    downloadImagesSpy.mockResolvedValueOnce({
+      canceled: false,
+      directory: "/Users/alice/Downloads/Mixed Post",
+      total: 3,
+      succeeded: 3,
+      failed: 0,
+      failedUrls: [],
+    })
+
+    await act(async () => root.render(<DownloadEntryImagesButton entryId="entry-mixed" />))
+    button = container.querySelector("button") as HTMLButtonElement
+    expect(button.dataset.tooltip).toBe("下载全部图片与视频（共 3 项）")
+
+    await act(async () => {
+      button.click()
+    })
+    expect(toastLoadingSpy).toHaveBeenCalledWith("正在准备下载媒体…", {
+      description: "共 2 张图片、1 个视频",
+    })
+    expect(downloadImagesSpy).toHaveBeenCalledWith({
+      urls: [
+        "https://pbs.twimg.com/media/p1.jpg",
+        "https://pbs.twimg.com/media/p2.png",
+        "https://video.twimg.com/ext_tw_video/2/pu/vid/clip2.mp4",
+      ],
+      folderName: "Mixed Post",
+      refererUrl: "https://x.com/alice/status/456",
+    })
+    expect(toastSuccessSpy).toHaveBeenCalledWith(
+      "已下载 3 项媒体",
+      expect.objectContaining({ description: "Mixed Post" }),
+    )
   })
 
   it("renders with image count tooltip and handles loading -> success toast with open-folder action", async () => {

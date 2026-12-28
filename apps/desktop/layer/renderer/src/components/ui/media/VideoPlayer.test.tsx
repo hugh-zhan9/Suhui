@@ -10,6 +10,32 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { VideoPlayerRef } from "./VideoPlayer"
 import { VideoPlayer } from "./VideoPlayer"
 
+const electronState = vi.hoisted(() => ({
+  inElectron: true,
+  downloadSpy: vi.fn(),
+  toastErrorSpy: vi.fn(),
+}))
+
+vi.mock("@suhui/shared/constants", () => ({
+  get IN_ELECTRON() {
+    return electronState.inElectron
+  },
+}))
+
+vi.mock("~/lib/client", () => ({
+  ipcServices: {
+    app: {
+      download: (...args: unknown[]) => electronState.downloadSpy(...args),
+    },
+  },
+}))
+
+vi.mock("~/lib/toast", () => ({
+  toast: {
+    error: (...args: unknown[]) => electronState.toastErrorSpy(...args),
+  },
+}))
+
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({ t: (key: string) => key }),
 }))
@@ -452,5 +478,32 @@ describe("VideoPlayer", () => {
     })
     expect(parentClickSpy).not.toHaveBeenCalled()
     expect(video.muted).toBe(true)
+  })
+
+  it("delegates player.download control-bar button to ipcServices.app.download in Electron", async () => {
+    electronState.inElectron = true
+    electronState.downloadSpy.mockReset().mockResolvedValueOnce(undefined)
+
+    await act(async () =>
+      root.render(
+        <VideoPlayer
+          src="https://video.twimg.com/ext_tw_video/1/pu/vid/720x1280/clip.mp4?tag=12"
+          variant="player"
+        />,
+      ),
+    )
+
+    const downloadBtn = container.querySelector(
+      'button[aria-label="player.download"]',
+    ) as HTMLButtonElement
+    expect(downloadBtn).not.toBeNull()
+
+    await act(async () => {
+      downloadBtn.click()
+    })
+
+    expect(electronState.downloadSpy).toHaveBeenCalledWith(
+      "https://video.twimg.com/ext_tw_video/1/pu/vid/720x1280/clip.mp4?tag=12",
+    )
   })
 })

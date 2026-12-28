@@ -1,7 +1,7 @@
 # AI-CONTEXT.md
 
 > 单一事实源（Single Source of Truth）
-> 最后更新时间：2026-12-27（X 只读客户端平权多账号与按账号独立订阅 `?account=<accountId>`、iOS 5 次连击开发者隐藏面板支持多内容类型与多 X 账号分别独立隐藏、双机 Hub/Replica 跨方言异步同步引擎、桌面「多设备同步」设置页、`.suhui-backup` 纳入 `x_entry_replies` 与基线元数据，以及 iOS 按物理节点游标与防旧副本回退的局域网无感切换；已移除旧版 Git 同步原型）
+> 最后更新时间：2026-12-28（X `For You` 与同账号 `Following`/`Bookmarks`/`List` 及公开 `@博主` 双向去重、iOS 汇总视图 X 同推文折叠与本地跨源已读联动，以及桌面端与 iOS 端视频下载保存支持）
 
 ## 上下文委派策略
 
@@ -436,6 +436,12 @@
 - 个人时间线与列表支持按账号绑定（`x://timeline/following?account=<accountId>`、`x://timeline/for-you?account=<accountId>`、`x://bookmarks?account=<accountId>`、`x://list/<listId>?account=<accountId>`），未带 `?account=` 的历史个人订阅兼容回退到默认首账号；公开 `@博主`（`x://user/<handle>`）以及未绑定账号的推文回复与长文读取，由所有可用 `connected` 账号按 Round-Robin 平权轮询分担并自动跳过限流/失效账号；绑定账号的订阅严格使用对应账号抓取与取关，绝不静默降级到其他账号；浏览公开源且存在多个已连接 X 账号时，桌面端取关确认弹窗支持选择执行取关的具体账号。
 - Remote HTTP 提供 `GET /api/x/accounts`、`DELETE /api/x/accounts/:accountId`（保留 `POST /api/x/accounts/primary` 与 `isPrimary` 协议字段向后兼容），既有 `/api/x/status`、`/api/x/session`、`/api/x/lists`、`/api/x/unfollow` 与新增手动拉黑 `POST /api/x/block`（调用 X `blocks/create.json` 并在本地软删该博主所有未收藏且无笔记/高亮的推文，`EntryService.upsertMany` 通过 `preserveDeleted` 防止后续刷新复活）均支持可选 `accountId`；Desktop（`modules/x`）与 iOS（`SuhuiCore` + `SuhuiApp`）均支持平权多账号添加、按账号重登、移除、选号一键订阅与二次确认拉黑清理。
 - iOS「设置 → 关于」连击 5 次「溯洄版本」临时解锁隐藏控制面板（离开设置页或退后台自动重锁），支持分别独立勾选隐藏全部 6 种内容类型（`文章`、`社交`、`图片`、`视频`、`音频`、`通知`，平滑迁移旧 `reader.hideNotificationsView`）以及任意已绑定 X 账号；开启隐藏后在订阅列表、视图标签栏、概览计数、文章流、收藏、稍后读、在线/离线搜索、笔记高亮汇总以及 X 账号管理与告警入口全链路零泄漏过滤（`SQLiteStore` 支持 `excludedViews` + `excludedFeedIDs` 联合过滤）。
+- **X `For You` 推文去重与 iOS 汇总折叠（2026-12-28）**：
+  - 主库入库与自愈去重（`application/x/for-you-dedup.ts`）：`x://timeline/for-you` 在订阅与刷新时自动跳过同 X 账号（含临时 ID 别名映射）下有效 `Following` / `Bookmarks` / `List` 订阅或任意有效公开 `x://user/<handle>` 订阅中已存在的推文（`guid = x:tweet:<id>`），不同 X 账号互不抑制以保障 iOS 按账号隐藏隔离；反向在非 `For You` 源入库及 Desktop/Server 主节点启动时（`reconcileXForYouDuplicates`，`replica` 跳过），自动软删已被覆盖且无收藏/笔记/高亮/稍后读保护的 `For You` 冗余副本，并将被删 `For You` 副本上的已读状态继承至存活兄弟记录、重算未读数并广播。
+  - iOS 本地汇总折叠与秒级跨源已读联动（`SQLiteStore.swift`）：注册 `suhui_x_tweet_id` / `suhui_entry_dedup_key` SQLite 确定性函数，在多源汇总视图与概览未读计数中按标准推文状态 ID 折叠重复项（优先保留已收藏及非 `For You` 来源），单订阅源视图保持直出；本地 `markEntriesRead` 同步更新同推文兄弟条目读状态、各源 `unread` 计数及离线 `outbox` 覆盖集。
+- **双端视频下载与保存（2026-12-28）**：
+  - Desktop：文章头部批量下载（`DownloadEntryImagesButton` + `entry-images.ts` `extractEntryVideoUrls` + `batch-image-download.ts` `.mp4`/`.mov`/`.webm`/`.m4v`/`.ogv` 识别与 120s 视频超时）支持纯视频与图文视频混排条目一键批量下载并打开文件夹；内联 `VideoPreview`（`Media.tsx`）新增悬浮下载按钮，`VideoPlayer.tsx` 控制栏下载按钮在 Electron 内统一走主进程 `ipcServices.app.download`。
+  - iOS：阅读器内联视频下方新增 `↓ 保存视频` 胶囊按钮（`reader-template.html`，采用 `data-suhui-ui="true"` 与伪元素文案确保零正文偏移、不影响高亮锚定与翻译段落）并在底栏 `...` 更多菜单提供「保存视频」入口（`EntryReaderView.swift`），流式下载至临时文件后弹出系统分享面板（支持一键「存储视频」到系统相册、`Info.plist` 已配置 `NSPhotoLibraryAddUsageDescription`）。
 
 ### 代码入口
 

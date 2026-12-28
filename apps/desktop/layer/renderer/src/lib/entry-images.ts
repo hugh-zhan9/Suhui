@@ -281,6 +281,85 @@ export function extractEntryImageUrls({
   return urls
 }
 
+const VIDEO_OR_SOURCE_TAG_REGEX = /<(?:video|source)\b((?:"[^"]*"|'[^']*'|[^>"'])*)>/gi
+const WEB_VIDEO_EMBED_HOSTS = ["youtu.be", "youtube.com", "youtube-nocookie.com", "bilibili.com"]
+
+function isDownloadableHttpVideoUrl(urlString: string): boolean {
+  try {
+    const parsed = new URL(urlString)
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false
+    const pathname = parsed.pathname.toLowerCase()
+    if (pathname.endsWith(".m3u8")) return false
+    const host = parsed.hostname.toLowerCase()
+    const isEmbedHost = WEB_VIDEO_EMBED_HOSTS.some((h) => host === h || host.endsWith(`.${h}`))
+    if (isEmbedHost && !/\.(?:mp4|m4v|webm|mov|ogv)$/.test(pathname)) {
+      return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function extractEntryVideoUrls({
+  html,
+  media,
+  baseUrl,
+}: ExtractEntryImageUrlsInput): string[] {
+  const validBaseUrl = parseHttpBaseUrl(baseUrl)
+  const urls: string[] = []
+  const seen = new Set<string>()
+
+  const pushUnique = (raw?: string | null) => {
+    const resolved = resolveHttpImageUrl(raw, validBaseUrl)
+    if (!resolved || seen.has(resolved) || !isDownloadableHttpVideoUrl(resolved)) return
+    seen.add(resolved)
+    urls.push(resolved)
+  }
+
+  if (html && html.trim().length > 0) {
+    if (typeof DOMParser !== "undefined") {
+      const doc = new DOMParser().parseFromString(html, "text/html")
+      for (const video of doc.querySelectorAll("video")) {
+        const directSrc = video.getAttribute("src")
+        if (directSrc) {
+          pushUnique(directSrc)
+        } else {
+          for (const source of video.querySelectorAll("source[src]")) {
+            const src = source.getAttribute("src")
+            if (src) {
+              pushUnique(src)
+              break
+            }
+          }
+        }
+      }
+    } else {
+      const cleanedHtml = html.replaceAll(HTML_COMMENT_REGEX, "")
+      for (const tagMatch of cleanedHtml.matchAll(VIDEO_OR_SOURCE_TAG_REGEX)) {
+        const rawAttrs = tagMatch[1] ?? ""
+        for (const attrMatch of rawAttrs.matchAll(IMG_ATTR_REGEX)) {
+          if (attrMatch[1]?.toLowerCase() === "src") {
+            const rawValue = attrMatch[2] ?? attrMatch[3] ?? attrMatch[4] ?? ""
+            pushUnique(decodeHtmlEntities(rawValue))
+            break
+          }
+        }
+      }
+    }
+  }
+
+  if (media && media.length > 0) {
+    for (const item of media) {
+      const kind = item?.type?.toLowerCase()
+      if (kind !== "video" && kind !== "animated_gif") continue
+      pushUnique(item?.url)
+    }
+  }
+
+  return urls
+}
+
 export function mergeEntryMediaWithHtmlImages(input: {
   media?: ReadonlyArray<MediaModel> | null
   html?: string | null

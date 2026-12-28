@@ -5,6 +5,7 @@ import path from "pathe"
 export const MAX_BATCH_IMAGES = 500
 const DEFAULT_CONCURRENCY = 4
 const DEFAULT_TIMEOUT_MS = 30_000
+const DEFAULT_VIDEO_TIMEOUT_MS = 120_000
 const DEFAULT_RETRY_DELAY_MS = 200
 const MAX_FOLDER_NAME_LENGTH = 80
 const MAX_DUPLICATE_SUFFIX = 999
@@ -28,6 +29,11 @@ const CONTENT_TYPE_TO_EXT: Record<string, string> = {
   "image/bmp": ".bmp",
   "image/x-ms-bmp": ".bmp",
   "image/svg+xml": ".svg",
+  "video/mp4": ".mp4",
+  "video/quicktime": ".mov",
+  "video/webm": ".webm",
+  "video/x-m4v": ".m4v",
+  "video/ogg": ".ogv",
 }
 
 const FORMAT_TO_EXT: Record<string, string> = {
@@ -39,6 +45,11 @@ const FORMAT_TO_EXT: Record<string, string> = {
   avif: ".avif",
   bmp: ".bmp",
   svg: ".svg",
+  mp4: ".mp4",
+  mov: ".mov",
+  webm: ".webm",
+  m4v: ".m4v",
+  ogv: ".ogv",
 }
 
 const PATH_EXT_TO_EXT: Record<string, string> = {
@@ -50,6 +61,22 @@ const PATH_EXT_TO_EXT: Record<string, string> = {
   ".avif": ".avif",
   ".bmp": ".bmp",
   ".svg": ".svg",
+  ".mp4": ".mp4",
+  ".mov": ".mov",
+  ".webm": ".webm",
+  ".m4v": ".m4v",
+  ".ogv": ".ogv",
+}
+
+function isLikelyVideoUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url)
+    if (parsed.hostname.toLowerCase() === "video.twimg.com") return true
+    const ext = path.extname(parsed.pathname).toLowerCase()
+    return ext === ".mp4" || ext === ".mov" || ext === ".webm" || ext === ".m4v" || ext === ".ogv"
+  } catch {
+    return false
+  }
 }
 
 export interface BatchImageDownloadInput {
@@ -463,7 +490,7 @@ async function downloadSingleImage(params: {
     try {
       const headers: Record<string, string> = {
         "User-Agent": BROWSER_USER_AGENT,
-        Accept: IMAGE_ACCEPT_HEADER,
+        Accept: isLikelyVideoUrl(url) ? "*/*" : IMAGE_ACCEPT_HEADER,
       }
       const init: RequestInit = {
         method: "GET",
@@ -563,7 +590,8 @@ export async function downloadImageBatch(
 
   const refererHeader = resolveRefererHeader(options.refererUrl)
   const concurrency = Math.max(1, Math.floor(options.concurrency ?? DEFAULT_CONCURRENCY))
-  const timeoutMs = Math.max(1, Math.floor(options.timeoutMs ?? DEFAULT_TIMEOUT_MS))
+  const explicitTimeoutMs =
+    options.timeoutMs !== undefined ? Math.max(1, Math.floor(options.timeoutMs)) : null
   const retryDelayMs = Math.max(0, Math.floor(options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS))
   const fetchImpl = options.fetchImpl ?? globalThis.fetch
 
@@ -576,6 +604,8 @@ export async function downloadImageBatch(
       const index = cursor++
       if (index >= validUrls.length) break
       const url = validUrls[index]!
+      const timeoutMs =
+        explicitTimeoutMs ?? (isLikelyVideoUrl(url) ? DEFAULT_VIDEO_TIMEOUT_MS : DEFAULT_TIMEOUT_MS)
       outcomes[index] = await downloadSingleImage({
         url,
         index,

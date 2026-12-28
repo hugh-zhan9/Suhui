@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   downloadEntryImages,
   extractEntryImageUrls,
+  extractEntryVideoUrls,
   mergeEntryMediaWithHtmlImages,
   openDownloadedImageFolder,
 } from "./entry-images"
@@ -161,6 +162,63 @@ describe("extractEntryImageUrls", () => {
         ],
       }),
     ).toEqual(["https://cdn.example.com/ok.jpg"])
+  })
+})
+
+describe("extractEntryVideoUrls", () => {
+  it("extracts <video src>, <source src>, and video/animated_gif media while skipping HLS and embed hosts", () => {
+    const html = `
+      <article>
+        <video controls src="https://video.twimg.com/ext_tw_video/1/pu/vid/720x1280/a.mp4?tag=12"></video>
+        <video controls>
+          <source src="/media/clip-b.webm" type="video/webm" />
+          <source src="/media/clip-b-fallback.mp4" type="video/mp4" />
+        </video>
+        <video src="https://video.twimg.com/ext_tw_video/1/pu/pl/master.m3u8"></video>
+        <video src="blob:https://example.com/123"></video>
+      </article>
+    `
+
+    expect(
+      extractEntryVideoUrls({
+        html,
+        baseUrl: "https://example.com/posts/hello",
+        media: [
+          {
+            type: "video",
+            url: "https://video.twimg.com/ext_tw_video/1/pu/vid/720x1280/a.mp4?tag=12",
+          },
+          { type: "animated_gif", url: "https://video.twimg.com/tweet_video/loop.mp4" },
+          { type: "video", url: "https://www.youtube.com/embed/dQw4w9WgXcQ" },
+          { type: "video", url: "https://player.bilibili.com/player.html?bvid=BV1xx" },
+          { type: "photo", url: "https://cdn.example.com/photo.jpg" },
+        ],
+      }),
+    ).toEqual([
+      "https://video.twimg.com/ext_tw_video/1/pu/vid/720x1280/a.mp4?tag=12",
+      "https://example.com/media/clip-b.webm",
+      "https://video.twimg.com/tweet_video/loop.mp4",
+    ])
+  })
+
+  it("falls back cleanly to regex parsing when DOMParser is unavailable", () => {
+    const originalDOMParser = globalThis.DOMParser
+    Reflect.deleteProperty(globalThis, "DOMParser")
+    try {
+      const html = `
+        <!-- <video src="https://cdn.example.com/commented.mp4"></video> -->
+        <video controls src="https://video.twimg.com/vid/1.mp4?tag=12&amp;v=1"></video>
+        <video><source src="/clips/2.mov" type="video/quicktime" /></video>
+      `
+      expect(
+        extractEntryVideoUrls({
+          html,
+          baseUrl: "https://example.com/article",
+        }),
+      ).toEqual(["https://video.twimg.com/vid/1.mp4?tag=12&v=1", "https://example.com/clips/2.mov"])
+    } finally {
+      globalThis.DOMParser = originalDOMParser
+    }
   })
 })
 

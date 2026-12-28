@@ -8,6 +8,7 @@ import { useEntryIsInReadability } from "~/atoms/readability"
 import {
   downloadEntryImages,
   extractEntryImageUrls,
+  extractEntryVideoUrls,
   openDownloadedImageFolder,
 } from "~/lib/entry-images"
 import { toast } from "~/lib/toast"
@@ -76,14 +77,43 @@ function DownloadEntryImagesButtonContent({
     [activeHtml, entry?.media, entry?.url],
   )
 
+  const videoUrls = useMemo(
+    () =>
+      extractEntryVideoUrls({
+        html: activeHtml,
+        media: entry?.media,
+        baseUrl: entry?.url,
+      }),
+    [activeHtml, entry?.media, entry?.url],
+  )
+
+  const mediaUrls = useMemo(
+    () => Array.from(new Set([...imageUrls, ...videoUrls])),
+    [imageUrls, videoUrls],
+  )
+
+  const isVideoOnly = imageUrls.length === 0 && videoUrls.length > 0
+  const isMixedMedia = imageUrls.length > 0 && videoUrls.length > 0
+
   const handleDownload = useCallback(async () => {
-    if (inFlightRef.current || imageUrls.length === 0) return
+    if (inFlightRef.current || mediaUrls.length === 0) return
 
     inFlightRef.current = true
     setIsDownloading(true)
 
-    const toastId = toast.loading("正在准备下载图片…", {
-      description: `共 ${imageUrls.length} 张图片`,
+    const loadingTitle = isVideoOnly
+      ? "正在准备下载视频…"
+      : isMixedMedia
+        ? "正在准备下载媒体…"
+        : "正在准备下载图片…"
+    const loadingDesc = isVideoOnly
+      ? `共 ${videoUrls.length} 个视频`
+      : isMixedMedia
+        ? `共 ${imageUrls.length} 张图片、${videoUrls.length} 个视频`
+        : `共 ${imageUrls.length} 张图片`
+
+    const toastId = toast.loading(loadingTitle, {
+      description: loadingDesc,
     })
     let loadingDismissed = false
     const dismissLoadingToast = () => {
@@ -92,9 +122,13 @@ function DownloadEntryImagesButtonContent({
       toast.dismiss(toastId)
     }
 
+    const noun = isVideoOnly ? "个视频" : isMixedMedia ? "项媒体" : "张图片"
+    const unit = isVideoOnly ? "个" : isMixedMedia ? "项" : "张"
+    const failTitle = isVideoOnly ? "视频下载失败" : isMixedMedia ? "媒体下载失败" : "图片下载失败"
+
     try {
       const result = await downloadEntryImages({
-        urls: imageUrls,
+        urls: mediaUrls,
         folderName: entry?.title,
         refererUrl: entry?.url,
       })
@@ -117,23 +151,30 @@ function DownloadEntryImagesButtonContent({
         : undefined
 
       if (result.succeeded > 0 && result.failed === 0) {
-        toast.success(`已下载 ${result.succeeded} 张图片`, {
+        toast.success(`已下载 ${result.succeeded} ${noun}`, {
           description: folderLabel,
           action,
         })
       } else if (result.succeeded > 0 && result.failed > 0) {
-        toast.warning(`已下载 ${result.succeeded}/${result.total} 张，${result.failed} 张失败`, {
-          description: folderLabel,
-          action,
-        })
+        toast.warning(
+          `已下载 ${result.succeeded}/${result.total} ${unit}，${result.failed} ${unit}失败`,
+          {
+            description: folderLabel,
+            action,
+          },
+        )
       } else {
-        toast.error("图片下载失败", {
-          description: "未能成功下载任何图片，请检查网络或稍后重试",
+        toast.error(failTitle, {
+          description: isVideoOnly
+            ? "未能成功下载任何视频，请检查网络或稍后重试"
+            : isMixedMedia
+              ? "未能成功下载任何媒体文件，请检查网络或稍后重试"
+              : "未能成功下载任何图片，请检查网络或稍后重试",
         })
       }
     } catch (error) {
       dismissLoadingToast()
-      toast.error("图片下载失败", {
+      toast.error(failTitle, {
         description: error instanceof Error ? error.message : String(error),
       })
     } finally {
@@ -143,15 +184,31 @@ function DownloadEntryImagesButtonContent({
         setIsDownloading(false)
       }
     }
-  }, [entry?.title, entry?.url, imageUrls])
+  }, [
+    entry?.title,
+    entry?.url,
+    imageUrls.length,
+    isMixedMedia,
+    isVideoOnly,
+    mediaUrls,
+    videoUrls.length,
+  ])
 
-  if (imageUrls.length === 0) {
+  if (mediaUrls.length === 0) {
     return null
   }
 
-  const label = isDownloading
-    ? `正在下载图片（共 ${imageUrls.length} 张）…`
-    : `下载全部图片（共 ${imageUrls.length} 张）`
+  const label = isVideoOnly
+    ? isDownloading
+      ? `正在下载视频（共 ${videoUrls.length} 个）…`
+      : `下载全部视频（共 ${videoUrls.length} 个）`
+    : isMixedMedia
+      ? isDownloading
+        ? `正在下载图片与视频（共 ${mediaUrls.length} 项）…`
+        : `下载全部图片与视频（共 ${mediaUrls.length} 项）`
+      : isDownloading
+        ? `正在下载图片（共 ${imageUrls.length} 张）…`
+        : `下载全部图片（共 ${imageUrls.length} 张）`
 
   return (
     <ActionButton

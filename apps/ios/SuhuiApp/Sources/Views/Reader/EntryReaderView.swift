@@ -81,7 +81,15 @@ struct EntryReaderView: View {
     @State private var pendingHighlight: EntryHighlight?
     @State private var showingAppearance = false
     @State private var presentedURL: PresentedURL?
+    @State private var downloadingVideo = false
+    @State private var videoDownloadTask: Task<Void, Never>?
+    @State private var downloadedVideoFile: DownloadedVideoFile?
     @State private var error: String?
+
+    private struct DownloadedVideoFile: Identifiable {
+        let id = UUID()
+        let fileURL: URL
+    }
 
     private var wantsFull: Bool {
         showingFullText || choice == .full
@@ -263,6 +271,51 @@ struct EntryReaderView: View {
         return (detail.content?.allSatisfy(\.isWhitespace) == false ? detail.content : detail.description) ?? ""
     }
 
+    private var downloadableVideoURLs: [URL] {
+        guard let detail else { return [] }
+        var seen = Set<String>()
+        var urls: [URL] = []
+        let base = originalURL
+        func appendCandidate(_ raw: String?) {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty,
+                  let resolved = URL(string: trimmed, relativeTo: base)?.absoluteURL,
+                  let scheme = resolved.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let host = resolved.host?.lowercased() else {
+                return
+            }
+            let embedHosts = ["youtu.be", "youtube.com", "youtube-nocookie.com", "bilibili.com"]
+            let isEmbedPage = embedHosts.contains(where: { host == $0 || host.hasSuffix(".\($0)") })
+                && !["mp4", "m4v", "webm", "mov", "ogv"].contains(resolved.pathExtension.lowercased())
+            guard !isEmbedPage, resolved.pathExtension.lowercased() != "m3u8" else { return }
+            let key = resolved.absoluteString
+            if seen.insert(key).inserted {
+                urls.append(resolved)
+            }
+        }
+
+        let html = activeHTML
+        if !html.isEmpty {
+            let pattern = #"<(?:video|source)\b[^>]*\bsrc\s*=\s*["']([^"']+)["']"#
+            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+                let nsHTML = html as NSString
+                for match in regex.matches(in: html, range: NSRange(location: 0, length: nsHTML.length))
+                where match.numberOfRanges > 1 {
+                    let raw = decodeHTMLEntities(nsHTML.substring(with: match.range(at: 1)))
+                    appendCandidate(raw)
+                }
+            }
+        }
+        for item in detail.media ?? [] {
+            let kind = item.type.lowercased()
+            if kind == "video" || kind == "animated_gif" {
+                appendCandidate(item.url)
+            }
+        }
+        return urls
+    }
+
     private var vocabEchoTaskKey: String {
         "\(state.preferences.vocabEnabled)|\(entryID)|\(showingFullText)|\(activeHTML.count)|\(xReplies.count)|\(state.vocabRevision)|\(state.isEnglishDictionaryInstalled)"
     }
@@ -372,6 +425,9 @@ struct EntryReaderView: View {
                     onCopyText: { text in
                         UIPasteboard.general.string = text
                         showCopiedToast("已复制回复内容")
+                    },
+                    onDownloadVideo: { url in
+                        startVideoDownload(url)
                     }
                 )
                 .id(entryID)
@@ -443,6 +499,21 @@ struct EntryReaderView: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
+                if downloadingVideo {
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text("正在下载视频…")
+                            .font(.footnote.weight(.medium))
+                        Button("取消") {
+                            cancelVideoDownload()
+                        }
+                        .font(.footnote.weight(.semibold))
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.regularMaterial, in: .capsule)
+                    .padding(.bottom, 6)
+                }
                 if let copiedToast {
                     Label(copiedToast, systemImage: "checkmark.circle.fill")
                         .font(.footnote.weight(.medium))
@@ -509,6 +580,10 @@ struct EntryReaderView: View {
             case let .image(url): ImageLightboxView(url: url, cache: state.imageCache)
             case let .link(url): SafariView(url: url).ignoresSafeArea()
             }
+        }
+        .sheet(item: $downloadedVideoFile, onDismiss: cleanupDownloadedVideoFile) { item in
+            VideoActivitySheet(fileURL: item.fileURL)
+                .ignoresSafeArea()
         }
         .alert("阅读提示", isPresented: Binding(
             get: { detail != nil && error != nil }, set: { if !$0 { error = nil } }
@@ -596,6 +671,8 @@ struct EntryReaderView: View {
             translationTask = nil
             copiedToastTask?.cancel()
             copiedToastTask = nil
+            cancelVideoDownload()
+            cleanupDownloadedVideoFile()
         }
     }
 
@@ -711,6 +788,24 @@ struct EntryReaderView: View {
                             .disabled(allBlocked || isBlockingXUser || !state.canUseServer)
                         }
                     }
+                    Divider()
+                }
+                let videos = downloadableVideoURLs
+                if videos.count == 1, let videoURL = videos.first {
+                    Button("保存视频", systemImage: "arrow.down.to.line") {
+                        startVideoDownload(videoURL)
+                    }
+                    .disabled(downloadingVideo)
+                    Divider()
+                } else if videos.count > 1 {
+                    Menu("保存视频（\(videos.count) 个）", systemImage: "arrow.down.to.line") {
+                        ForEach(Array(videos.enumerated()), id: \.offset) { idx, videoURL in
+                            Button("保存视频 \(idx + 1)", systemImage: "arrow.down.to.line") {
+                                startVideoDownload(videoURL)
+                            }
+                        }
+                    }
+                    .disabled(downloadingVideo)
                     Divider()
                 }
                 if let originalURL {
@@ -1362,7 +1457,96 @@ struct EntryReaderView: View {
         extractionID = nil
         pendingHighlight = nil
         error = nil
+        cancelVideoDownload()
+        cleanupDownloadedVideoFile()
         entryID = next
+    }
+
+    private func cancelVideoDownload() {
+        videoDownloadTask?.cancel()
+        videoDownloadTask = nil
+        downloadingVideo = false
+    }
+
+    private func cleanupDownloadedVideoFile() {
+        if let fileURL = downloadedVideoFile?.fileURL {
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+        downloadedVideoFile = nil
+    }
+
+    private static func inferVideoExtension(url: URL, mimeType: String?) -> String {
+        if let mime = mimeType?.split(separator: ";").first?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            switch mime {
+            case "video/mp4": return "mp4"
+            case "video/quicktime": return "mov"
+            case "video/x-m4v": return "m4v"
+            case "video/webm": return "webm"
+            default: break
+            }
+        }
+        let pathExt = url.pathExtension.lowercased()
+        if ["mp4", "mov", "m4v", "webm"].contains(pathExt) {
+            return pathExt
+        }
+        return "mp4"
+    }
+
+    private func startVideoDownload(_ url: URL) {
+        cancelVideoDownload()
+        cleanupDownloadedVideoFile()
+        downloadingVideo = true
+        let currentEntry = entryID
+        let referer = originalURL
+        videoDownloadTask = Task {
+            defer {
+                if currentEntry == entryID {
+                    downloadingVideo = false
+                    videoDownloadTask = nil
+                }
+            }
+            do {
+                var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 120)
+                if let referer, let scheme = referer.scheme, let host = referer.host {
+                    request.setValue("\(scheme)://\(host)/", forHTTPHeaderField: "Referer")
+                }
+                let maxBytes: Int64 = 250 * 1024 * 1024
+                let (tempURL, response) = try await URLSession.shared.download(for: request)
+                defer { try? FileManager.default.removeItem(at: tempURL) }
+                try Task.checkCancellation()
+                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                    throw URLError(.badServerResponse)
+                }
+                let lowerMime = response.mimeType?.lowercased() ?? ""
+                if lowerMime.hasPrefix("text/html") || lowerMime.contains("mpegurl") {
+                    throw URLError(.cannotDecodeContentData)
+                }
+                if response.expectedContentLength > maxBytes {
+                    throw URLError(.dataLengthExceedsMaximum)
+                }
+                let attrs = try FileManager.default.attributesOfItem(atPath: tempURL.path)
+                let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                guard size > 0, size <= maxBytes else {
+                    throw size <= 0 ? URLError(.zeroByteResource) : URLError(.dataLengthExceedsMaximum)
+                }
+                let ext = Self.inferVideoExtension(url: url, mimeType: response.mimeType)
+                let fileName = "suhui-video-\(UUID().uuidString.prefix(8)).\(ext)"
+                let destination = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
+                try? FileManager.default.removeItem(at: destination)
+                try FileManager.default.moveItem(at: tempURL, to: destination)
+                guard !Task.isCancelled, currentEntry == entryID else {
+                    try? FileManager.default.removeItem(at: destination)
+                    return
+                }
+                downloadedVideoFile = DownloadedVideoFile(fileURL: destination)
+            } catch is CancellationError {
+                return
+            } catch {
+                if currentEntry == entryID {
+                    self.error = "视频下载失败：\(error.localizedDescription)"
+                }
+            }
+        }
     }
 
     private func performXBlock(handle: String, account: XAccountItem?) async {
@@ -1735,4 +1919,14 @@ struct EntryReaderView: View {
             locate(highlight)
         }
     }
+}
+
+private struct VideoActivitySheet: UIViewControllerRepresentable {
+    let fileURL: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

@@ -86,6 +86,7 @@ final class ReaderTemplateVideoTests: XCTestCase {
                 setDocument(article);
                 await new Promise((resolve) => setTimeout(resolve, 60));
                 const v = document.querySelector('#original video');
+                const dlBtn = document.querySelector('#original button[data-suhui-video-download]');
                 return {
                     exists: Boolean(v),
                     sameDoc: v ? v.ownerDocument === document : false,
@@ -93,7 +94,9 @@ final class ReaderTemplateVideoTests: XCTestCase {
                     sawLoadStart,
                     sourceCandidate,
                     poster: v ? (v.getAttribute("poster") || "") : "",
-                    playsinline: v ? v.hasAttribute("playsinline") : false
+                    playsinline: v ? v.hasAttribute("playsinline") : false,
+                    downloadURL: dlBtn ? (dlBtn.dataset.suhuiVideoDownload || "") : "",
+                    bodyText: document.querySelector('#original')?.textContent?.trim() || ""
                 };
             """, arguments: ["article": article], in: nil, in: .page) { result in
                 switch result {
@@ -113,6 +116,8 @@ final class ReaderTemplateVideoTests: XCTestCase {
         XCTAssertNotEqual(info["networkState"] as? Int, 0)
         XCTAssertEqual(info["sawLoadStart"] as? Bool, true)
         XCTAssertEqual(info["sourceCandidate"] as? String, mp4URL)
+        XCTAssertEqual(info["downloadURL"] as? String, mp4URL)
+        XCTAssertEqual(info["bodyText"] as? String, "Inline video regression")
         XCTAssertEqual(
             info["poster"] as? String,
             "suhui-image://asset/?url=https%3A%2F%2Fpbs.twimg.com%2Fposter.jpg"

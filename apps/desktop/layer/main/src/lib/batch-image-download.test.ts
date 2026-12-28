@@ -119,6 +119,17 @@ describe("batch-image-download helpers", () => {
       expect(inferImageExtension("https://cdn.example.com/pic", "image/avif")).toBe(".avif")
       expect(inferImageExtension("https://cdn.example.com/pic", "image/bmp")).toBe(".bmp")
       expect(inferImageExtension("https://cdn.example.com/pic", "image/svg+xml")).toBe(".svg")
+      expect(inferImageExtension("https://video.twimg.com/clip", "video/mp4")).toBe(".mp4")
+      expect(inferImageExtension("https://cdn.example.com/clip", "video/quicktime")).toBe(".mov")
+      expect(inferImageExtension("https://cdn.example.com/clip", "video/webm")).toBe(".webm")
+      expect(inferImageExtension("https://cdn.example.com/clip", "video/x-m4v")).toBe(".m4v")
+      expect(inferImageExtension("https://cdn.example.com/clip", "video/ogg")).toBe(".ogv")
+      expect(
+        inferImageExtension(
+          "https://video.twimg.com/ext_tw_video/1/pu/vid/720x1280/abc.mp4?tag=12",
+          "application/octet-stream",
+        ),
+      ).toBe(".mp4")
     })
 
     it("falls back to ?format= query param, then pathname extension, then .jpg", () => {
@@ -530,5 +541,39 @@ describe("downloadImageBatch", () => {
     })
     expect(fetchImpl).not.toHaveBeenCalled()
     expect(await fsp.readdir(tmpRoot)).toEqual([])
+  })
+
+  it("downloads video URLs alongside images with Accept: */* and .mp4 extension", async () => {
+    const seenAccepts: Array<[string, string | null]> = []
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const headers = new Headers(init?.headers)
+      seenAccepts.push([url, headers.get("accept")])
+      if (url.includes("video.twimg.com")) {
+        return makeImageResponse("mp4-bytes", { contentType: "video/mp4" })
+      }
+      return makeImageResponse("jpg-bytes", { contentType: "image/jpeg" })
+    })
+
+    const result = await downloadImageBatch({
+      urls: [
+        "https://pbs.twimg.com/media/p1.jpg",
+        "https://video.twimg.com/ext_tw_video/1/pu/vid/720x1280/clip.mp4?tag=12",
+      ],
+      parentDir: tmpRoot,
+      folderName: "Mixed Media",
+      retryDelayMs: 0,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    })
+
+    expect(result.succeeded).toBe(2)
+    expect(result.failed).toBe(0)
+    expect(seenAccepts).toEqual([
+      ["https://pbs.twimg.com/media/p1.jpg", expect.stringContaining("image/")],
+      ["https://video.twimg.com/ext_tw_video/1/pu/vid/720x1280/clip.mp4?tag=12", "*/*"],
+    ])
+    const files = (await fsp.readdir(result.directory!)).sort()
+    expect(files).toEqual(["001.jpg", "002.mp4"])
+    expect(await fsp.readFile(path.join(result.directory!, "002.mp4"), "utf8")).toBe("mp4-bytes")
   })
 })
