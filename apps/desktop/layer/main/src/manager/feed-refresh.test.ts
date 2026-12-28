@@ -4,18 +4,26 @@ import { sqliteMigrations } from "@suhui/database/drizzle/sqlite-baseline"
 import { resetRuntimeDbType, setRuntimeDbType } from "@suhui/database/schemas/runtime"
 import * as schema from "@suhui/database/schemas/sqlite"
 import { EntryService } from "@suhui/database/services/entry"
+import { UnreadService } from "@suhui/database/services/unread"
 import { drizzle } from "drizzle-orm/sqlite-proxy"
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { localReadingPipeline } from "~/application/local-reading/pipeline"
+import { subscriptionApplicationService } from "~/application/subscription/service"
+import { setActiveRole } from "~/application/sync/replica-config"
+import { reconcileXForYouDuplicates } from "~/application/x/for-you-dedup"
 import {
   buildStableXEntryId,
   X_DEFAULT_FEED_VIEW,
   xApplicationService,
 } from "~/application/x/service"
+import { xSessionStore } from "~/application/x/session"
 import { XPollThrottledError, XVerificationRequiredError } from "~/application/x/types"
 import { parseXSourceUrl } from "~/application/x/url"
 import { DbService } from "~/ipc/services/db"
+import { DBManager } from "~/manager/db"
+import { RemoteServerManager } from "~/remote/manager"
+import { getMainRuntime } from "~/runtime/registry"
 
 import { FeedRefreshService } from "./feed-refresh"
 
@@ -46,9 +54,14 @@ vi.mock("~/lib/store", () => ({
 vi.mock("~/manager/db", () => ({
   DBManager: {
     getDB: () => database.db,
+    isReady: () => true,
     waitUntilUsable: async () => {},
     runTrackedOperation: <T>(operation: () => Promise<T>) => operation(),
   },
+}))
+
+vi.mock("~/remote/manager", () => ({
+  RemoteServerManager: { broadcast: vi.fn() },
 }))
 
 vi.mock("~/manager/refresh-audit-log", () => ({
@@ -96,8 +109,9 @@ database.db = drizzle(
       statement.run(...(params as never[]))
       return { rows: [] }
     }
-    const rows = statement.all(...(params as never[])) as unknown as unknown[][]
-    return { rows: method === "get" ? (rows[0] ?? []) : rows }
+    if (method === "get")
+      return { rows: statement.get(...(params as never[])) as unknown as unknown[] }
+    return { rows: statement.all(...(params as never[])) as unknown as unknown[][] }
   },
   { schema },
 )
@@ -140,12 +154,20 @@ function makeMappedXEntry(
 
 beforeEach(() => {
   setRuntimeDbType("sqlite")
+  vi.clearAllMocks()
+  vi.spyOn(xSessionStore, "getAccount").mockReturnValue(null)
+  vi.spyOn(getMainRuntime(), "broadcastFeedRefresh").mockImplementation(() => {})
   fetchFeedUrl.mockReset()
   for (const key of Object.keys(storeValues)) delete storeValues[key]
-  raw.exec("DELETE FROM entries; DELETE FROM subscriptions; DELETE FROM feeds;")
+  raw.exec(`
+    DELETE FROM collections; DELETE FROM entry_notes; DELETE FROM entry_highlights;
+    DELETE FROM reading_queue; DELETE FROM unread;
+    DELETE FROM entries; DELETE FROM subscriptions; DELETE FROM feeds;
+  `)
 })
 
 afterEach(() => {
+  setActiveRole("standalone")
   vi.restoreAllMocks()
   resetRuntimeDbType()
 })
@@ -230,6 +252,289 @@ describe("FeedRefreshService X feed refresh policy & persistence", () => {
       )
       .run(`feed/${id}`, id)
   }
+
+  function xResult(url: string, feedId: string, ...tweets: string[]) {
+    const descriptor = parseXSourceUrl(url)!
+    return {
+      descriptor,
+      feed: {
+        url,
+        title: "X Feed",
+        description: null,
+        siteUrl: descriptor.webUrl,
+        image: null,
+        defaultView: X_DEFAULT_FEED_VIEW,
+      },
+      entries: tweets.map((id) => makeMappedXEntry(feedId, id, `Tweet ${id}`)),
+      cursors: { top: null, bottom: null },
+      filteredPromotedCount: 0,
+      fetchedAt: 1_760_000_005_000,
+    }
+  }
+
+  function refreshX(feedId: string, ...tweets: string[]) {
+    vi.spyOn(xApplicationService, "fetchFeedEntries").mockImplementationOnce(async (url) =>
+      xResult(url, feedId, ...tweets),
+    )
+    return FeedRefreshService.refreshFeed(feedId)
+  }
+
+  function subscribeX(url: string, ...tweets: string[]) {
+    vi.spyOn(xApplicationService, "previewSource").mockImplementationOnce(async (_, options) =>
+      xResult(url, options!.feedId!, ...tweets),
+    )
+    return subscriptionApplicationService.createSubscription({ url, view: X_DEFAULT_FEED_VIEW })
+  }
+
+  function tweetRow(feedId: string, id: string) {
+    return raw
+      .prepare("SELECT deleted_at FROM entries WHERE feed_id = ? AND guid = ?")
+      .get(feedId, `x:tweet:${id}`)
+  }
+
+  it("filters new For You entries before upsert and the reading pipeline, including fully covered batches", async () => {
+    subscribeFeed("following", "x://timeline/following?account=A")
+    subscribeFeed("fy", "x://timeline/for-you?account=a")
+    await refreshX("following", "101")
+    const save = vi.spyOn(EntryService, "upsertMany")
+
+    expect(await refreshX("fy", "101", "102")).toMatchObject({ entriesCount: 1 })
+    expect(save.mock.calls[0]![0].map((entry) => entry.guid)).toEqual(["x:tweet:102"])
+    expect(localReadingPipeline.processNewEntries).toHaveBeenLastCalledWith([
+      buildStableXEntryId("fy", "102"),
+    ])
+    expect(tweetRow("fy", "101")).toBeUndefined()
+    expect(tweetRow("fy", "102")).toMatchObject({ deleted_at: null })
+    expect(await refreshX("fy", "101")).toMatchObject({ entriesCount: 0 })
+    expect(save).toHaveBeenCalledTimes(1)
+  })
+
+  it("soft-deletes only unprotected For You copies and publishes the affected feed once", async () => {
+    subscribeFeed("fy", "x://timeline/for-you?account=a")
+    subscribeFeed("following", "x://timeline/following?account=a")
+    const tweets = ["201", "202", "203", "204", "205"]
+    await refreshX("fy", ...tweets)
+    expect(await UnreadService.getUnreadAll()).toContainEqual({ id: "fy", count: 5 })
+    raw
+      .prepare("INSERT INTO collections (entry_id, feed_id, view) VALUES (?, 'fy', 1)")
+      .run(buildStableXEntryId("fy", "202"))
+    raw
+      .prepare(
+        "INSERT INTO entry_notes (id, entry_id, content, created_at, updated_at) VALUES ('note', ?, 'Keep', 1, 1)",
+      )
+      .run(buildStableXEntryId("fy", "203"))
+    raw
+      .prepare(
+        "INSERT INTO entry_highlights (id, entry_id, source, quote, created_at, updated_at) VALUES ('highlight', ?, 'rss', 'Tweet 204', 1, 1)",
+      )
+      .run(buildStableXEntryId("fy", "204"))
+    raw
+      .prepare(
+        "INSERT INTO reading_queue (entry_id, status, added_at, updated_at) VALUES (?, 'pending', 1, 1)",
+      )
+      .run(buildStableXEntryId("fy", "205"))
+
+    await refreshX("following", ...tweets)
+    expect(tweetRow("fy", "201")).toMatchObject({ deleted_at: expect.any(Number) })
+    for (const id of tweets.slice(1)) expect(tweetRow("fy", id)).toMatchObject({ deleted_at: null })
+    expect(raw.prepare("SELECT count FROM unread WHERE subscription_id = 'fy'").get()).toEqual({
+      count: 4,
+    })
+    expect(getMainRuntime().broadcastFeedRefresh).toHaveBeenCalledTimes(1)
+    const event = vi.mocked(getMainRuntime().broadcastFeedRefresh).mock.calls[0]![0]
+    expect(event).toMatchObject({
+      reason: "refresh",
+      source: "main",
+      scope: "feeds",
+      feedIds: ["fy"],
+    })
+    expect(RemoteServerManager.broadcast).toHaveBeenCalledWith("entries.updated", event)
+    await refreshX("fy", ...tweets)
+    expect(tweetRow("fy", "201")).toMatchObject({ deleted_at: expect.any(Number) })
+    expect(RemoteServerManager.broadcast).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(["timeline/following", "bookmarks", "list/123"])(
+    "isolates another account's %s but lets public users cover either account",
+    async (path) => {
+      subscribeFeed("fy", "x://timeline/for-you?account=a")
+      subscribeFeed("private", `x://${path}?account=b`)
+      subscribeFeed("public", "x://user/karpathy")
+      await refreshX("private", "301")
+      await refreshX("fy", "301", "302")
+      await refreshX("private", "302")
+      for (const id of ["301", "302"])
+        expect(tweetRow("fy", id)).toMatchObject({ deleted_at: null })
+      await refreshX("public", "301", "303")
+      expect(tweetRow("fy", "301")).toMatchObject({ deleted_at: expect.any(Number) })
+      await refreshX("fy", "303")
+      expect(tweetRow("fy", "303")).toBeUndefined()
+      expect(tweetRow("fy", "302")).toMatchObject({ deleted_at: null })
+    },
+  )
+
+  it("filters new and repeated For You subscriptions and reconciles new and reactivated X sources", async () => {
+    const url = "x://timeline/for-you?account=a"
+    const list = "x://list/12?account=a"
+    await subscribeX("x://bookmarks?account=a", "401")
+    const created = await subscribeX(url, "401", "402")
+    const id = created.feed!.id
+    expect(created.entries.map((entry) => entry.guid)).toEqual(["x:tweet:402"])
+    expect(localReadingPipeline.processNewEntries).toHaveBeenLastCalledWith([
+      buildStableXEntryId(id, "402"),
+    ])
+    const repeated = await subscribeX(url, "401", "402", "403")
+    expect(repeated.entries.map((entry) => entry.guid).sort()).toEqual([
+      "x:tweet:402",
+      "x:tweet:403",
+    ])
+    expect(localReadingPipeline.processNewEntries).toHaveBeenLastCalledWith([
+      repeated.entries.find((entry) => entry.guid === "x:tweet:403")!.id,
+    ])
+    expect(tweetRow(id, "401")).toBeUndefined()
+    const added = await subscribeX(list, "402")
+    expect(tweetRow(id, "402")).toMatchObject({ deleted_at: expect.any(Number) })
+    raw.prepare("UPDATE subscriptions SET deleted_at = 1 WHERE feed_id = ?").run(added.feed!.id)
+    await subscribeX(list, "403")
+    expect(tweetRow(id, "403")).toMatchObject({ deleted_at: expect.any(Number) })
+  })
+
+  it("sweeps legacy aliases once, ignoring inactive sources, deleted copies, and other accounts", async () => {
+    vi.mocked(xSessionStore.getAccount).mockImplementation((accountId?: string | null) =>
+      !accountId || accountId.toLowerCase() === "a"
+        ? {
+            connected: true,
+            status: "connected",
+            accountId: "A",
+            isPrimary: true,
+            lastError: null,
+            updatedAt: 1_760_000_000_000,
+            rateLimitResetAt: null,
+          }
+        : null,
+    )
+    subscribeFeed("legacy", "x://timeline/for-you")
+    subscribeFeed("scoped", "x://timeline/for-you?account=a")
+    subscribeFeed("following", "x://timeline/following")
+    subscribeFeed("other", "x://timeline/for-you?account=b")
+    subscribeFeed("inactive", "x://bookmarks?account=a")
+    subscribeFeed("removed", "x://list/321?account=a")
+    raw.exec(
+      "UPDATE subscriptions SET deleted_at = 1 WHERE feed_id = 'inactive'; UPDATE feeds SET deleted_at = 1 WHERE id = 'removed'",
+    )
+    await EntryService.upsertMany([
+      ...["501", "502", "503", "504", "505", "506"].map((id) =>
+        makeMappedXEntry("scoped", id, "Tweet"),
+      ),
+      makeMappedXEntry("other", "501", "Tweet"),
+      makeMappedXEntry("following", "501", "Tweet"),
+      makeMappedXEntry("legacy", "502", "Tweet"),
+      makeMappedXEntry("inactive", "503", "Tweet"),
+      makeMappedXEntry("removed", "504", "Tweet"),
+      { ...makeMappedXEntry("following", "505", "Tweet"), deletedAt: 1_760_000_000_000 },
+    ])
+    raw
+      .prepare("INSERT INTO collections (entry_id, view, deleted_at) VALUES (?, 1, 1)")
+      .run(buildStableXEntryId("scoped", "501"))
+    raw
+      .prepare("INSERT INTO collections (entry_id, view) VALUES (?, 1)")
+      .run(buildStableXEntryId("scoped", "502"))
+
+    setActiveRole("replica")
+    expect(await reconcileXForYouDuplicates()).toEqual({ removedEntryIds: [] })
+    setActiveRole("standalone")
+    vi.spyOn(DBManager, "isReady").mockReturnValueOnce(false)
+    expect(await reconcileXForYouDuplicates()).toEqual({ removedEntryIds: [] })
+    const result = await reconcileXForYouDuplicates()
+    expect(result.removedEntryIds.sort()).toEqual(
+      [buildStableXEntryId("scoped", "501"), buildStableXEntryId("legacy", "502")].sort(),
+    )
+    expect(tweetRow("other", "501")).toMatchObject({ deleted_at: null })
+    for (const id of ["502", "503", "504", "505", "506"])
+      expect(tweetRow("scoped", id)).toMatchObject({ deleted_at: null })
+    expect(await reconcileXForYouDuplicates()).toEqual({ removedEntryIds: [] })
+    await refreshX("legacy", "506")
+    expect(tweetRow("legacy", "506")).toBeUndefined()
+  })
+
+  it("reconciles only incoming tweets on For You refresh without an extra broadcast", async () => {
+    subscribeFeed("fy", "x://timeline/for-you")
+    subscribeFeed("following", "x://timeline/following")
+    await EntryService.upsertMany(
+      ["601", "602"].flatMap((id) => [
+        makeMappedXEntry("fy", id, "Old"),
+        makeMappedXEntry("following", id, "Tweet"),
+      ]),
+    )
+    await refreshX("fy", "601")
+    expect(tweetRow("fy", "601")).toMatchObject({ deleted_at: expect.any(Number) })
+    expect(tweetRow("fy", "602")).toMatchObject({ deleted_at: null })
+    expect(raw.prepare("SELECT count FROM unread WHERE subscription_id = 'fy'").get()).toEqual({
+      count: 1,
+    })
+    expect(getMainRuntime().broadcastFeedRefresh).not.toHaveBeenCalled()
+    expect(RemoteServerManager.broadcast).not.toHaveBeenCalled()
+  })
+
+  it("chunks cleanup beyond 500 tweets and preserves one unprotected copy across For You aliases", async () => {
+    subscribeFeed("first", "x://timeline/for-you")
+    subscribeFeed("second", "x://timeline/for-you?account=a")
+    vi.mocked(xSessionStore.getAccount).mockReturnValue({
+      connected: true,
+      status: "connected",
+      accountId: "a",
+      isPrimary: true,
+      lastError: null,
+      updatedAt: 1_760_000_000_000,
+      rateLimitResetAt: null,
+    })
+    const tweets = Array.from({ length: 501 }, (_, i) => String(i + 1))
+    const guids = tweets.map((id) => `x:tweet:${id}`)
+    for (const feed of ["first", "second"]) {
+      await EntryService.upsertMany(tweets.map((id) => makeMappedXEntry(feed, id, "Tweet")))
+    }
+    const remove = vi.spyOn(EntryService, "deleteMany")
+    const result = await reconcileXForYouDuplicates({ guids, broadcast: true })
+    expect(result.removedEntryIds).toHaveLength(501)
+    expect(remove.mock.calls.map(([ids]) => ids.length)).toEqual([500, 1])
+    expect(
+      raw.prepare("SELECT count(DISTINCT guid) AS n FROM entries WHERE deleted_at IS NULL").get(),
+    ).toEqual({ n: 501 })
+    expect(RemoteServerManager.broadcast).toHaveBeenCalledTimes(1)
+    expect(await reconcileXForYouDuplicates()).toEqual({ removedEntryIds: [] })
+  })
+
+  it("propagates read state from removed For You copy to surviving sibling and resolves account aliases", async () => {
+    vi.mocked(xSessionStore.getAccount).mockImplementation((accountId?: string | null) => {
+      if (!accountId || accountId === "temp_a" || accountId.toLowerCase() === "a") {
+        return {
+          connected: true,
+          status: "connected",
+          accountId: "A",
+          isPrimary: true,
+          lastError: null,
+          updatedAt: 1_760_000_000_000,
+          rateLimitResetAt: null,
+        }
+      }
+      return null
+    })
+    subscribeFeed("fy", "x://timeline/for-you?account=temp_a")
+    subscribeFeed("following", "x://timeline/following?account=A")
+    await EntryService.upsertMany([
+      { ...makeMappedXEntry("fy", "901", "Already read in For You"), read: true },
+      { ...makeMappedXEntry("following", "901", "Unread copy in Following"), read: false },
+    ])
+
+    const result = await reconcileXForYouDuplicates({ broadcast: true })
+    expect(result.removedEntryIds).toEqual([buildStableXEntryId("fy", "901")])
+    expect(tweetRow("fy", "901")).toMatchObject({ deleted_at: expect.any(Number) })
+    const [surviving] = await EntryService.getEntryMany([buildStableXEntryId("following", "901")])
+    expect(surviving?.read).toBe(true)
+    expect(
+      raw.prepare("SELECT count FROM unread WHERE subscription_id = 'following'").get(),
+    ).toEqual({ count: 0 })
+  })
 
   it("skips account-bound For You before consulting the background poller", async () => {
     subscribeFeed("fx-scoped", "x://timeline/for-you?account=222", "X · For You (@bob)")
@@ -519,20 +824,20 @@ describe("FeedRefreshService X feed refresh policy & persistence", () => {
 
   it("inserts already-read cross-feed X tweets as read, harmonizes existing split-read rows, and preserves insertedAt on refresh", async () => {
     subscribeFeed("fx-following", "x://timeline/following", "X · Following")
-    subscribeFeed("fx-foryou", "x://timeline/for-you", "X · For You")
+    subscribeFeed("fx-bookmarks", "x://bookmarks", "X · Bookmarks")
     subscribeFeed("fx-lists", "x://list/77", "X · Lists")
 
     const originalSplitInsertedAt = 1_700_000_111_000
     const originalUnreadInsertedAt = 1_700_000_222_000
-    const forYouSplitId = buildStableXEntryId("fx-foryou", "8801")
-    const forYouUnreadId = buildStableXEntryId("fx-foryou", "8802")
+    const bookmarkSplitId = buildStableXEntryId("fx-bookmarks", "8801")
+    const bookmarkUnreadId = buildStableXEntryId("fx-bookmarks", "8802")
 
     // Seed:
-    // - 7701 is already read in Following (not yet in For You)
-    // - 7702 is unread in Following (not yet in For You)
-    // - 7703 is read ONLY in a soft-deleted row in Lists (should NOT mark For You read)
-    // - 8801 is already read in Following AND already stored as unread (split-read) in For You
-    // - 8802 is already stored as unread in For You with an earlier insertedAt
+    // - 7701 is already read in Following (not yet in Bookmarks)
+    // - 7702 is unread in Following (not yet in Bookmarks)
+    // - 7703 is read ONLY in a soft-deleted row in Lists (should NOT mark Bookmarks read)
+    // - 8801 is already read in Following AND already stored as unread (split-read) in Bookmarks
+    // - 8802 is already stored as unread in Bookmarks with an earlier insertedAt
     await EntryService.upsertMany([
       {
         ...makeMappedXEntry("fx-following", "7701", "Read in Following"),
@@ -552,24 +857,24 @@ describe("FeedRefreshService X feed refresh policy & persistence", () => {
         read: true,
       },
       {
-        ...makeMappedXEntry("fx-foryou", "8801", "Split-read local copy"),
-        id: forYouSplitId,
+        ...makeMappedXEntry("fx-bookmarks", "8801", "Split-read local copy"),
+        id: bookmarkSplitId,
         read: false,
         insertedAt: originalSplitInsertedAt,
       },
       {
-        ...makeMappedXEntry("fx-foryou", "8802", "Existing unread copy"),
-        id: forYouUnreadId,
+        ...makeMappedXEntry("fx-bookmarks", "8802", "Existing unread copy"),
+        id: bookmarkUnreadId,
         read: false,
         insertedAt: originalUnreadInsertedAt,
       },
     ] as any)
 
     vi.spyOn(xApplicationService, "fetchFeedEntries").mockResolvedValueOnce({
-      descriptor: parseXSourceUrl("x://timeline/for-you")!,
+      descriptor: parseXSourceUrl("x://bookmarks")!,
       feed: {
-        url: "x://timeline/for-you",
-        title: "X · For You",
+        url: "x://bookmarks",
+        title: "X · Bookmarks",
         description: null,
         siteUrl: "https://x.com/home",
         image: null,
@@ -577,27 +882,27 @@ describe("FeedRefreshService X feed refresh policy & persistence", () => {
       },
       entries: [
         {
-          ...makeMappedXEntry("fx-foryou", "7701", "Read in Following"),
+          ...makeMappedXEntry("fx-bookmarks", "7701", "Read in Following"),
           insertedAt: 1_760_000_999_001,
           read: false,
         },
         {
-          ...makeMappedXEntry("fx-foryou", "7702", "Unread in Following"),
+          ...makeMappedXEntry("fx-bookmarks", "7702", "Unread in Following"),
           insertedAt: 1_760_000_999_002,
           read: false,
         },
         {
-          ...makeMappedXEntry("fx-foryou", "7703", "Deleted read copy"),
+          ...makeMappedXEntry("fx-bookmarks", "7703", "Deleted read copy"),
           insertedAt: 1_760_000_999_003,
           read: false,
         },
         {
-          ...makeMappedXEntry("fx-foryou", "8801", "Split-read local copy updated"),
+          ...makeMappedXEntry("fx-bookmarks", "8801", "Split-read local copy updated"),
           insertedAt: 1_760_000_999_004,
           read: false,
         },
         {
-          ...makeMappedXEntry("fx-foryou", "8802", "Existing unread copy updated"),
+          ...makeMappedXEntry("fx-bookmarks", "8802", "Existing unread copy updated"),
           insertedAt: 1_760_000_999_005,
           read: false,
         },
@@ -607,14 +912,14 @@ describe("FeedRefreshService X feed refresh policy & persistence", () => {
       fetchedAt: 1_760_000_999_999,
     })
 
-    await FeedRefreshService.refreshFeed("fx-foryou")
+    await FeedRefreshService.refreshFeed("fx-bookmarks")
 
     const entries = await EntryService.getEntryMany([
-      buildStableXEntryId("fx-foryou", "7701"),
-      buildStableXEntryId("fx-foryou", "7702"),
-      buildStableXEntryId("fx-foryou", "7703"),
-      forYouSplitId,
-      forYouUnreadId,
+      buildStableXEntryId("fx-bookmarks", "7701"),
+      buildStableXEntryId("fx-bookmarks", "7702"),
+      buildStableXEntryId("fx-bookmarks", "7703"),
+      bookmarkSplitId,
+      bookmarkUnreadId,
     ])
     const byGuid = new Map(entries.map((entry) => [entry.guid, entry]))
 
@@ -631,13 +936,13 @@ describe("FeedRefreshService X feed refresh policy & persistence", () => {
       insertedAt: 1_760_000_999_003,
     })
     expect(byGuid.get("x:tweet:8801")).toMatchObject({
-      id: forYouSplitId,
+      id: bookmarkSplitId,
       title: "Split-read local copy updated",
       read: true,
       insertedAt: originalSplitInsertedAt,
     })
     expect(byGuid.get("x:tweet:8802")).toMatchObject({
-      id: forYouUnreadId,
+      id: bookmarkUnreadId,
       title: "Existing unread copy updated",
       read: false,
       insertedAt: originalUnreadInsertedAt,

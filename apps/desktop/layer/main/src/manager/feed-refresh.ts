@@ -11,6 +11,11 @@ import {
   resolveRefreshEntryPublishedAt,
 } from "~/application/feed/published-at-fallback"
 import { localReadingPipeline } from "~/application/local-reading/pipeline"
+import {
+  getCoveredForYouGuids,
+  getIncomingXGuids,
+  reconcileXForYouDuplicates,
+} from "~/application/x/for-you-dedup"
 import { xApplicationService } from "~/application/x/service"
 import type { XPollTrigger } from "~/application/x/types"
 import {
@@ -69,13 +74,7 @@ export type FeedRefreshBatchItemResult = {
   skipReason?: string
 }
 
-const X_TWEET_GUID_PREFIX = "x:tweet:"
 const SQL_IN_CHUNK_SIZE = 400
-
-const isXTweetGuid = (guid: unknown): guid is string =>
-  typeof guid === "string" &&
-  guid.startsWith(X_TWEET_GUID_PREFIX) &&
-  guid.length > X_TWEET_GUID_PREFIX.length
 
 const isXAccountPauseOrThrottleError = (error: unknown): boolean =>
   error instanceof XPollThrottledError ||
@@ -321,6 +320,7 @@ export class FeedRefreshService {
       await FeedService.upsertMany([refreshedFeed] as any)
 
       const { entries } = fetched
+      let entriesCount = 0
       if (entries.length > 0) {
         const existingEntries = await db.query.entriesTable.findMany({
           where: (entriesTable) => eq(entriesTable.feedId, feedId),
@@ -339,9 +339,8 @@ export class FeedRefreshService {
         const existingReuseIndex = buildExistingEntryReuseIndex(existingEntries as any)
         const existingById = new Map(existingEntries.map((entry) => [entry.id, entry]))
 
-        const incomingXGuids = Array.from(
-          new Set(entries.map((entry) => entry.guid).filter(isXTweetGuid)),
-        )
+        const incomingXGuids = getIncomingXGuids(entries)
+        const covered = await getCoveredForYouGuids(feedId, fetched.descriptor, incomingXGuids)
         const alreadyReadGuids = new Set<string>()
         for (let i = 0; i < incomingXGuids.length; i += SQL_IN_CHUNK_SIZE) {
           const chunk = incomingXGuids.slice(i, i + SQL_IN_CHUNK_SIZE)
@@ -360,10 +359,11 @@ export class FeedRefreshService {
         }
 
         const splitReadEntryIdsToMarkRead = new Set<string>()
-        const entriesToSave = entries.map((entry) => {
+        const entriesToSave = entries.flatMap((entry) => {
           const existingEntryId = resolveExistingEntryIdForRefresh(existingReuseIndex, entry as any)
           const resolvedId = existingEntryId || entry.id
           const existing = existingById.get(resolvedId)
+          if (!existing && covered.has(entry.guid)) return []
           const parsedExistingInsertedAt = toTimestampMs(existing?.insertedAt)
           const existingInsertedAt =
             parsedExistingInsertedAt !== null && parsedExistingInsertedAt > 0
@@ -393,14 +393,23 @@ export class FeedRefreshService {
           }
         })
 
-        await EntryService.upsertMany(entriesToSave as any, {
-          preserveReadability: true,
-          preserveRead: true,
-          preserveDeleted: true,
-          preserveExtra: true,
-          preserveCorrectedPublishedAt: true,
-          skipUnchanged: true,
-        })
+        entriesCount = entriesToSave.length
+        if (entriesCount > 0) {
+          await EntryService.upsertMany(entriesToSave as any, {
+            preserveReadability: true,
+            preserveRead: true,
+            preserveDeleted: true,
+            preserveExtra: true,
+            preserveCorrectedPublishedAt: true,
+            skipUnchanged: true,
+          })
+        }
+        if (incomingXGuids.length) {
+          await reconcileXForYouDuplicates({
+            guids: incomingXGuids,
+            broadcast: fetched.descriptor.kind !== "for_you",
+          })
+        }
         if (splitReadEntryIdsToMarkRead.size > 0) {
           const splitIds = Array.from(splitReadEntryIdsToMarkRead)
           for (let i = 0; i < splitIds.length; i += SQL_IN_CHUNK_SIZE) {
@@ -418,7 +427,7 @@ export class FeedRefreshService {
 
       return {
         feed: refreshedFeed,
-        entriesCount: entries.length,
+        entriesCount,
       }
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error)

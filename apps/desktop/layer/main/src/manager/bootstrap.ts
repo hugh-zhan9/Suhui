@@ -11,6 +11,7 @@ import { join } from "pathe"
 
 import { isReplica } from "~/application/sync/replica-config"
 import { replicaCoordinator } from "~/application/sync/replica-coordinator"
+import { reconcileXForYouDuplicates } from "~/application/x/for-you-dedup"
 import { appendBootLog } from "~/manager/boot-log"
 import { DBManager } from "~/manager/db"
 import { appendRefreshAuditLog } from "~/manager/refresh-audit-log"
@@ -146,6 +147,11 @@ export class BootstrapManager {
           // Keep the durable journal for the next startup; settings projection
           // must not turn an otherwise usable database into a startup failure.
           logger.error("[Startup] pending restored settings could not be applied", error)
+        }
+        try {
+          if (!isReplica()) await reconcileXForYouDuplicates({ broadcast: true })
+        } catch (error) {
+          logger.error("[Startup] X For You duplicate cleanup failed", error)
         }
         return true
       })

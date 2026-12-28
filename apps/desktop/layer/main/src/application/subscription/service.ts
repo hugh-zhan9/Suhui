@@ -7,6 +7,12 @@ import { and, eq, isNull } from "drizzle-orm"
 
 import { isReplica } from "~/application/sync/replica-config"
 import { replicaCoordinator } from "~/application/sync/replica-coordinator"
+import {
+  getCoveredForYouGuids,
+  getIncomingXGuids,
+  reconcileXForYouDuplicates,
+} from "~/application/x/for-you-dedup"
+import { parseXSourceInput } from "~/ipc/services/feed-source-resolver"
 import { findDuplicateFeed, normalizeFeedUrlForDedup } from "~/ipc/services/rss-dedup"
 import {
   buildExistingEntryReuseIndex,
@@ -115,6 +121,8 @@ export class SubscriptionApplicationService {
     })
 
     const preview = await FeedRefreshService.buildPreviewData(feedUrl)
+    const xSource = parseXSourceInput(preview.feed.url)
+    const xGuids = xSource ? getIncomingXGuids(preview.entries) : []
     const duplicateFeed = findDuplicateFeed(
       existingFeeds as any,
       preview.feed.url,
@@ -131,6 +139,7 @@ export class SubscriptionApplicationService {
         })
         const reuseIndex = buildExistingEntryReuseIndex(existingEntries as any)
         const existingIds = new Set(existingEntries.map((entry) => entry.id))
+        const covered = await getCoveredForYouGuids(duplicateFeed.id, xSource, xGuids)
         const entriesToInsert = preview.entries.flatMap((entry) => {
           const id =
             resolveExistingEntryIdForRefresh(reuseIndex, entry as any) ||
@@ -138,7 +147,7 @@ export class SubscriptionApplicationService {
               ...entry,
               feedId: duplicateFeed.id,
             })
-          if (existingIds.has(id)) return []
+          if (existingIds.has(id) || covered.has(entry.guid)) return []
           existingIds.add(id)
           return [
             {
@@ -153,7 +162,7 @@ export class SubscriptionApplicationService {
         })
         // Include soft-deleted rows in identity matching, and only insert missing
         // articles: re-subscribing must not overwrite read state or cached bodies.
-        await EntryService.upsertMany(entriesToInsert as any)
+        if (entriesToInsert.length) await EntryService.upsertMany(entriesToInsert as any)
         await FeedService.patch(duplicateFeed.id, {
           url: preview.feed.url,
           updatedAt: Date.now(),
@@ -161,7 +170,7 @@ export class SubscriptionApplicationService {
           errorMessage: null,
         })
         await localReadingPipeline.processNewEntries(entriesToInsert.map((entry) => entry.id))
-        return this.resolveDuplicateFeedSubscription(db, duplicateFeed, payload)
+        return this.resolveDuplicateFeedSubscription(db, duplicateFeed, payload, xGuids)
       })
     }
 
@@ -188,13 +197,16 @@ export class SubscriptionApplicationService {
     }
     await SubscriptionService.upsertMany([subscription] as any)
 
-    const entries = preview.entries.map((entry) => ({
+    const covered = await getCoveredForYouGuids(feed.id, xSource, xGuids)
+    const previewEntries = preview.entries.filter((entry) => !covered.has(entry.guid))
+    const entries = previewEntries.map((entry) => ({
       ...entry,
       publishedAt: resolvePublishedAtMs(entry.publishedAt),
       insertedAt: toTimestampMs(entry.insertedAt) ?? Date.now(),
       readabilityUpdatedAt: toTimestampMs(entry.readabilityUpdatedAt),
     }))
-    await EntryService.upsertMany(entries as any)
+    if (entries.length) await EntryService.upsertMany(entries as any)
+    if (xGuids.length) await reconcileXForYouDuplicates({ guids: xGuids, broadcast: true })
     const fallback = await applyFeedPublishedAtFallbackAfterUpsert({
       feed: { url: feed.url, siteUrl: feed.siteUrl },
       entries: entries.map((entry) => ({
@@ -210,13 +222,13 @@ export class SubscriptionApplicationService {
 
     const responseEntries =
       fallback.correctedById.size > 0
-        ? preview.entries.map((entry) => {
+        ? previewEntries.map((entry) => {
             const correctedPublishedAt = fallback.correctedById.get(entry.id)
             return correctedPublishedAt !== undefined
               ? { ...entry, publishedAt: correctedPublishedAt }
               : entry
           })
-        : preview.entries
+        : previewEntries
 
     return {
       feed: { ...feed, type: "feed" as const },
@@ -229,6 +241,7 @@ export class SubscriptionApplicationService {
     db: ReturnType<typeof DBManager.getDB>,
     duplicateFeed: { id: string },
     payload: CreateSubscriptionPayload,
+    xGuids: string[],
   ) {
     const existingFeed = await db.query.feedsTable.findFirst({
       where: (feeds) => and(eq(feeds.id, duplicateFeed.id), isNull(feeds.deletedAt)),
@@ -262,6 +275,9 @@ export class SubscriptionApplicationService {
     if (!existingSubscription) {
       await SubscriptionService.upsertMany([subscription] as any)
     }
+
+    // Re-subscribing can reactivate a feed. Reconcile only once it is visible.
+    if (xGuids.length) await reconcileXForYouDuplicates({ guids: xGuids, broadcast: true })
 
     const entries = await db.query.entriesTable.findMany({
       where: (entries) => and(eq(entries.feedId, duplicateFeed.id), isNull(entries.deletedAt)),

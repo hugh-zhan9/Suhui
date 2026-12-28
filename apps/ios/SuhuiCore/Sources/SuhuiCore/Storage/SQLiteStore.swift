@@ -509,8 +509,13 @@ public actor SQLiteStore {
             arguments.append(.text(try json(excludedFeedIDs.sorted())))
         }
         return try db.rows("""
-            SELECT count(*), count(CASE WHEN e.read = 0 THEN 1 END)
-            FROM entries e WHERE \(filters.joined(separator: " AND "))
+            WITH deduped AS (
+                SELECT MAX(e.read) AS is_read
+                FROM entries e
+                WHERE \(filters.joined(separator: " AND "))
+                GROUP BY suhui_entry_dedup_key(e.id, e.url)
+            )
+            SELECT count(*), count(CASE WHEN is_read = 0 THEN 1 END) FROM deduped
             """, arguments) { (Int($0.integer(0)!), Int($0.integer(1)!)) }[0]
     }
 
@@ -620,14 +625,65 @@ public actor SQLiteStore {
             filters.append("e.published_at >= ? AND e.published_at < ?")
             arguments += [.integer(published.lowerBound), .integer(published.upperBound)]
         }
-        if onlyUnread { filters.append("e.read = 0") }
+        let foldXDuplicates = feedId == nil && !starredOnly
+        if onlyUnread && !foldXDuplicates { filters.append("e.read = 0") }
+        arguments.append(contentsOf: [.integer(Int64(max(0, limit))), .integer(Int64(max(0, offset)))])
+        if foldXDuplicates {
+            let rankedSorting: String
+            switch order {
+            case .newest: rankedSorting = "published_at DESC, inserted_at DESC, id DESC"
+            case .oldest: rankedSorting = "published_at ASC, inserted_at ASC, id ASC"
+            case .unreadFirst: rankedSorting = "effective_read ASC, published_at DESC, inserted_at DESC, id DESC"
+            }
+            let unreadWhere = onlyUnread ? " AND effective_read = 0" : ""
+            return try db.rows("""
+                WITH ranked AS (
+                    SELECT e.id, e.feed_id, e.title, e.url, e.description, e.author, e.published_at, e.inserted_at,
+                        MAX(e.read) OVER (PARTITION BY suhui_entry_dedup_key(e.id, e.url)) AS effective_read,
+                        e.has_readability, e.readability_updated_at, e.media_json,
+                        c.entry_id IS NOT NULL AS is_starred,
+                        e.content_cached_at IS NOT NULL AS is_cached,
+                        e.read_updated_at,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY suhui_entry_dedup_key(e.id, e.url)
+                            ORDER BY
+                                (c.entry_id IS NOT NULL) DESC,
+                                (EXISTS (
+                                    SELECT 1 FROM feeds f
+                                    WHERE f.id = e.feed_id
+                                      AND lower(COALESCE(json_extract(f.json, '$.url'), '')) NOT LIKE 'x://timeline/for-you%'
+                                )) DESC,
+                                (e.content_cached_at IS NOT NULL) DESC,
+                                e.published_at DESC,
+                                e.inserted_at ASC,
+                                e.id ASC
+                        ) AS rn
+                    FROM entries e
+                    LEFT JOIN collections c ON c.entry_id = e.id
+                    WHERE \(filters.joined(separator: " AND "))
+                )
+                SELECT id, feed_id, title, url, description, author, published_at, inserted_at,
+                    effective_read, has_readability, readability_updated_at, media_json, is_starred,
+                    is_cached, read_updated_at
+                FROM ranked
+                WHERE rn = 1\(unreadWhere)
+                ORDER BY \(rankedSorting) LIMIT ? OFFSET ?
+                """, arguments) {
+                    EntrySummary(
+                        id: $0.text(0)!, feedId: $0.text(1), title: $0.text(2), url: $0.text(3), description: $0.text(4),
+                        author: $0.text(5), publishedAt: $0.integer(6)!, insertedAt: $0.integer(7)!, read: $0.bool(8),
+                        readUpdatedAt: $0.integer(14), hasReadability: $0.bool(9), readabilityUpdatedAt: $0.integer(10),
+                        media: try $0.text(11).map { try decode([EntryMedia].self, $0) }, starred: $0.bool(12),
+                        hasCachedContent: $0.bool(13)
+                    )
+                }
+        }
         let sorting: String
         switch order {
         case .newest: sorting = "e.published_at DESC, e.inserted_at DESC, e.id DESC"
         case .oldest: sorting = "e.published_at ASC, e.inserted_at ASC, e.id ASC"
         case .unreadFirst: sorting = "e.read ASC, e.published_at DESC, e.inserted_at DESC, e.id DESC"
         }
-        arguments.append(contentsOf: [.integer(Int64(max(0, limit))), .integer(Int64(max(0, offset)))])
         return try db.rows("""
             SELECT e.id, e.feed_id, e.title, e.url, e.description, e.author, e.published_at, e.inserted_at,
                 e.read, e.has_readability, e.readability_updated_at, e.media_json, c.entry_id IS NOT NULL,
@@ -745,7 +801,26 @@ public actor SQLiteStore {
         if entryIds.isEmpty { return }
         try db.transaction {
             let now = Self.now
-            for id in entryIds {
+            var orderedIDs: [String] = []
+            var seenIDs = Set<String>()
+            var seenTweetIDs = Set<String>()
+            for id in entryIds where seenIDs.insert(id).inserted {
+                orderedIDs.append(id)
+                let tweetIDs = try db.rows(
+                    "SELECT suhui_x_tweet_id(url) FROM entries WHERE id = ? AND suhui_x_tweet_id(url) IS NOT NULL",
+                    [.text(id)]
+                ) { $0.text(0) }.compactMap { $0 }
+                for tweetID in tweetIDs where seenTweetIDs.insert(tweetID).inserted {
+                    let siblings = try db.rows(
+                        "SELECT id FROM entries WHERE suhui_x_tweet_id(url) = ? ORDER BY id",
+                        [.text(tweetID)]
+                    ) { $0.text(0)! }
+                    for sibling in siblings where seenIDs.insert(sibling).inserted {
+                        orderedIDs.append(sibling)
+                    }
+                }
+            }
+            for id in orderedIDs {
                 try db.run("""
                     UPDATE unread SET count = max(0, count + ?)
                     WHERE id = (SELECT feed_id FROM entries WHERE id = ? AND read <> ?)
@@ -754,7 +829,7 @@ public actor SQLiteStore {
                     .bool(read), .integer(now), .text(id),
                 ])
             }
-            if enqueue { try enqueuePendingOp(.init(action: .markRead(entryIds: entryIds, read: read))) }
+            if enqueue { try enqueuePendingOp(.init(action: .markRead(entryIds: orderedIDs, read: read))) }
         }
     }
 
@@ -2229,7 +2304,89 @@ private final class SQLiteConnection: @unchecked Sendable {
             sqlite3_result_int(context, searchRange(in: text, keyword: keyword) == nil ? 0 : 1)
         }, nil, nil, nil)
         if contains != SQLITE_OK { throw error(contains) }
+
+        let xTweetID = sqlite3_create_function_v2(handle, "suhui_x_tweet_id", 1, flags, nil, { context, _, args in
+            let value = args![0]
+            guard let bytes = sqlite3_value_text(value) else {
+                sqlite3_result_null(context)
+                return
+            }
+            let rawURL = String(decoding: UnsafeBufferPointer(start: bytes, count: Int(sqlite3_value_bytes(value))), as: UTF8.self)
+            guard let tweetID = extractCanonicalXTweetID(from: rawURL) else {
+                sqlite3_result_null(context)
+                return
+            }
+            tweetID.withCString {
+                sqlite3_result_text64(context, $0, UInt64(tweetID.utf8.count), sqliteTransient, UInt8(SQLITE_UTF8))
+            }
+        }, nil, nil, nil)
+        if xTweetID != SQLITE_OK { throw error(xTweetID) }
+
+        let dedupKey = sqlite3_create_function_v2(handle, "suhui_entry_dedup_key", 2, flags, nil, { context, _, args in
+            let values = args!
+            guard let idBytes = sqlite3_value_text(values[0]) else {
+                sqlite3_result_null(context)
+                return
+            }
+            let id = String(decoding: UnsafeBufferPointer(start: idBytes, count: Int(sqlite3_value_bytes(values[0]))), as: UTF8.self)
+            if let urlBytes = sqlite3_value_text(values[1]) {
+                let rawURL = String(decoding: UnsafeBufferPointer(start: urlBytes, count: Int(sqlite3_value_bytes(values[1]))), as: UTF8.self)
+                if let tweetID = extractCanonicalXTweetID(from: rawURL) {
+                    let key = "x:tweet:\(tweetID)"
+                    key.withCString {
+                        sqlite3_result_text64(context, $0, UInt64(key.utf8.count), sqliteTransient, UInt8(SQLITE_UTF8))
+                    }
+                    return
+                }
+            }
+            id.withCString {
+                sqlite3_result_text64(context, $0, UInt64(id.utf8.count), sqliteTransient, UInt8(SQLITE_UTF8))
+            }
+        }, nil, nil, nil)
+        if dedupKey != SQLITE_OK { throw error(dedupKey) }
     }
+}
+
+private let suhuiXStatusHosts: Set<String> = [
+    "x.com", "www.x.com", "mobile.x.com", "m.x.com",
+    "twitter.com", "www.twitter.com", "mobile.twitter.com", "m.twitter.com",
+]
+
+private func extractCanonicalXTweetID(from rawURL: String) -> String? {
+    guard rawURL.range(of: "/status/", options: [.caseInsensitive, .literal]) != nil else {
+        return nil
+    }
+    let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let url = URL(string: trimmed),
+          let scheme = url.scheme?.lowercased(),
+          scheme == "http" || scheme == "https",
+          let host = url.host?.lowercased(),
+          suhuiXStatusHosts.contains(host) else {
+        return nil
+    }
+    let segments = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
+    let statusIndex: Int?
+    if segments.count >= 3 && segments[1].caseInsensitiveCompare("status") == .orderedSame {
+        statusIndex = 1
+    } else if segments.count >= 4
+        && segments[0].caseInsensitiveCompare("i") == .orderedSame
+        && segments[1].caseInsensitiveCompare("web") == .orderedSame
+        && segments[2].caseInsensitiveCompare("status") == .orderedSame {
+        statusIndex = 2
+    } else if segments.count >= 3
+        && segments[0].caseInsensitiveCompare("i") == .orderedSame
+        && segments[1].caseInsensitiveCompare("status") == .orderedSame {
+        statusIndex = 1
+    } else {
+        statusIndex = nil
+    }
+    guard let idx = statusIndex, segments.indices.contains(idx + 1) else { return nil }
+    let candidate = segments[idx + 1]
+    guard (1...32).contains(candidate.count),
+          candidate.unicodeScalars.allSatisfy({ $0.value >= 0x30 && $0.value <= 0x39 }) else {
+        return nil
+    }
+    return candidate
 }
 
 private struct SQLRow {

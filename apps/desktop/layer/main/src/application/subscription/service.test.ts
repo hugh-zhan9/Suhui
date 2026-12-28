@@ -168,7 +168,7 @@ describe("SubscriptionApplicationService", () => {
         updatedAt: 1779980720051,
       }),
     ])
-    expect(EntryService.upsertMany).toHaveBeenCalledWith([])
+    expect(EntryService.upsertMany).not.toHaveBeenCalled()
     expect(SubscriptionService.upsertMany).toHaveBeenCalledWith([
       expect.objectContaining({
         id: "feed/local_feed_1",

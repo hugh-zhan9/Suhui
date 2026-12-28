@@ -10,6 +10,7 @@ import { backupApplicationService } from "~/application/backup/service"
 import { feedApplicationService } from "~/application/feed/service"
 import { isReplica } from "~/application/sync/replica-config"
 import { replicaCoordinator } from "~/application/sync/replica-coordinator"
+import { reconcileXForYouDuplicates } from "~/application/x/for-you-dedup"
 import { DBManager } from "~/manager/db"
 import { resolveEnvPaths } from "~/manager/env-loader"
 import { appendRefreshAuditLog } from "~/manager/refresh-audit-log"
@@ -191,6 +192,11 @@ export async function startSuhuiServer(
   try {
     await DBManager.init()
     await backupApplicationService.recoverPendingMainSettings()
+    try {
+      if (!isReplica()) await reconcileXForYouDuplicates({ broadcast: true })
+    } catch (error) {
+      runtime.logger.error("[Startup] X For You duplicate cleanup failed", error)
+    }
     const webRoot = staticWebDir ? path.resolve(staticWebDir) : undefined
     const remoteHtml = webRoot && path.join(webRoot, "remote.html")
     const useStaticWeb = webRoot && remoteHtml && existsSync(remoteHtml)

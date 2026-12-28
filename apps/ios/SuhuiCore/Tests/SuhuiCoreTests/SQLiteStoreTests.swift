@@ -727,6 +727,75 @@ final class SQLiteStoreTests: XCTestCase {
         let snapshot = try await store.loadSnapshot()
         XCTAssertEqual(snapshot.unread, [.init(id: "f", count: 1)])
     }
+
+    func testSummaryViewsFoldDuplicateXTweetsAndPropagateReadAcrossSiblingFeeds() async throws {
+        let temp = try TempDirectory()
+        let store = try SQLiteStore(url: temp.url.appending(path: "x-dedup.sqlite"))
+        try await store.applySyncDelta(.init(
+            serverTime: 200,
+            subscriptions: [
+                .init(id: "sub-follow", feedId: "fx-follow", userId: "u", view: 1, type: "feed"),
+                .init(id: "sub-foryou", feedId: "fx-foryou", userId: "u", view: 1, type: "feed"),
+            ],
+            feeds: [
+                .init(id: "fx-follow", title: "X · Following", url: "x://timeline/following?account=111"),
+                .init(id: "fx-foryou", title: "X · For You", url: "x://timeline/for-you?account=111"),
+            ],
+            unread: [
+                .init(id: "fx-follow", count: 1),
+                .init(id: "fx-foryou", count: 2),
+            ],
+            collections: [],
+            readingQueue: [],
+            entries: [
+                .init(
+                    id: "e-foryou-dup", feedId: "fx-foryou", title: "Shared Tweet",
+                    url: "https://twitter.com/Karpathy/status/1899000111",
+                    publishedAt: 100, insertedAt: 105, read: false
+                ),
+                .init(
+                    id: "e-follow-dup", feedId: "fx-follow", title: "Shared Tweet",
+                    url: "https://x.com/karpathy/status/1899000111",
+                    publishedAt: 100, insertedAt: 102, read: false
+                ),
+                .init(
+                    id: "e-foryou-only", feedId: "fx-foryou", title: "Recommended Only",
+                    url: "https://x.com/someone/status/1899000222",
+                    publishedAt: 90, insertedAt: 95, read: false
+                ),
+            ],
+            hasMoreEntries: false,
+            annotations: .init(notes: [], highlights: [])
+        ))
+
+        // Summary views fold duplicate X tweet status URLs and prefer Following over For You.
+        let socialAll = try await store.loadEntries(view: 1)
+        XCTAssertEqual(socialAll.map(\.id), ["e-follow-dup", "e-foryou-only"])
+        let countsBefore = try await store.timelineCounts(view: 1)
+        XCTAssertEqual(countsBefore.all, 2)
+        XCTAssertEqual(countsBefore.unread, 2)
+
+        // When fx-follow is hidden (e.g. stealth account filter), fx-foryou copy surfaces cleanly.
+        let stealthFiltered = try await store.loadEntries(view: 1, excludedFeedIDs: ["fx-follow"])
+        XCTAssertEqual(stealthFiltered.map(\.id), ["e-foryou-dup", "e-foryou-only"])
+
+        // Marking the Following copy read locally immediately marks the For You sibling read too.
+        try await store.markEntriesRead(entryIds: ["e-follow-dup"], read: true)
+
+        let socialUnread = try await store.loadEntries(view: 1, onlyUnread: true)
+        XCTAssertEqual(socialUnread.map(\.id), ["e-foryou-only"])
+        let countsAfter = try await store.timelineCounts(view: 1)
+        XCTAssertEqual(countsAfter.all, 2)
+        XCTAssertEqual(countsAfter.unread, 1)
+
+        // Even single-feed view on For You sees e-foryou-dup already marked read locally.
+        let forYouUnread = try await store.loadEntries(feedId: "fx-foryou", onlyUnread: true)
+        XCTAssertEqual(forYouUnread.map(\.id), ["e-foryou-only"])
+        let snapshot = try await store.loadSnapshot()
+        let unreadMap = Dictionary(uniqueKeysWithValues: snapshot.unread.map { ($0.id, $0.count) })
+        XCTAssertEqual(unreadMap["fx-follow"], 0)
+        XCTAssertEqual(unreadMap["fx-foryou"], 1)
+    }
 }
 
 final class TempDirectory {
