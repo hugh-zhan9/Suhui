@@ -3,6 +3,25 @@ import XCTest
 @testable import SuhuiCore
 
 final class APIClientTests: XCTestCase {
+    func testTranslationNetworkErrorPreservesURLCodeAndCaseMatching() async throws {
+        for code: URLError.Code in [.networkConnectionLost, .notConnectedToInternet, .timedOut, .cannotFindHost] {
+            let http = mockHTTP { _ in throw URLError(code) }
+            do {
+                _ = try await http.client().generateTranslation(entryId: "e", language: .zhCN)
+                XCTFail("Expected network error")
+            } catch SuhuiAPIError.networkError(let message, let actual) {
+                XCTAssertEqual(actual, code)
+                XCTAssertEqual(message, URLError(code).localizedDescription)
+                let error: Error = SuhuiAPIError.networkError(message, code: actual)
+                guard case SuhuiAPIError.networkError = error else { return XCTFail("Case mismatch") }
+            }
+            do {
+                _ = try await http.client().getPersistedTranslation(entryId: "e", language: .zhCN)
+                XCTFail("Expected network error")
+            } catch SuhuiAPIError.networkError {}
+        }
+    }
+
     func testNodeAndReadTimestampsDecodeWithLegacyPayloads() throws {
         let decoder = JSONDecoder()
         let caps = try decoder.decode(ServerCapabilities.self, from: Data("""

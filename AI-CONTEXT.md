@@ -1,7 +1,7 @@
 # AI-CONTEXT.md
 
 > 单一事实源（Single Source of Truth）
-> 最后更新时间：2026-12-28（X `For You` 与同账号 `Following`/`Bookmarks`/`List` 及公开 `@博主` 双向去重、iOS 汇总视图 X 同推文折叠与本地跨源已读联动，以及桌面端与 iOS 端视频下载保存支持）
+> 最后更新时间：2026-12-29（iOS 翻译后台续跑与断点恢复；此前 2026-12-28：X `For You` 与同账号 `Following`/`Bookmarks`/`List` 及公开 `@博主` 双向去重、iOS 汇总视图 X 同推文折叠与本地跨源已读联动，以及桌面端与 iOS 端视频下载保存支持）
 
 ## 上下文委派策略
 
@@ -442,6 +442,11 @@
 - **双端视频下载与保存（2026-12-28）**：
   - Desktop：文章头部批量下载（`DownloadEntryImagesButton` + `entry-images.ts` `extractEntryVideoUrls` + `batch-image-download.ts` `.mp4`/`.mov`/`.webm`/`.m4v`/`.ogv` 识别与 120s 视频超时）支持纯视频与图文视频混排条目一键批量下载并打开文件夹；内联 `VideoPreview`（`Media.tsx`）新增悬浮下载按钮，`VideoPlayer.tsx` 控制栏下载按钮在 Electron 内统一走主进程 `ipcServices.app.download`。
   - iOS：阅读器内联视频下方新增 `↓ 保存视频` 胶囊按钮（`reader-template.html`，采用 `data-suhui-ui="true"` 与伪元素文案确保零正文偏移、不影响高亮锚定与翻译段落）并在底栏 `...` 更多菜单提供「保存视频」入口（`EntryReaderView.swift`），流式下载至临时文件后弹出系统分享面板（支持一键「存储视频」到系统相册、`Info.plist` 已配置 `NSPhotoLibraryAddUsageDescription`）。
+- **iOS 翻译后台续跑与断点恢复（2026-12-29，代码与单测/无签名编译已验证，真机行为待验证）**：
+  - 后台执行（`TranslationBackgroundExecution.swift`，由 `AppState` 持有）：翻译期间关闭自动熄屏并申请 `beginBackgroundTask`；iOS 26+ 本机模式由用户主动发起时另提交 `BGContinuedProcessingTask`（标识 `io.suhui.ios.translation.*`，`UIBackgroundModes` 不需要 `processing`），只上报真实批次进度。系统收回与用户在实时活动中取消无法区分，两者都暂停并等待用户点「继续翻译」。
+  - 本机检查点：SQLite `local_translation_batches` 按实际送翻文本的 SHA-256 逐批保存，续翻只请求缺失批次；换模型/线路/术语表不失效（沿用 D-010），强制重翻、清缓存会清除，切换到不同服务器随文章级联删除。未译完时不写 `translations`，全部完成才在同一事务归档并删除检查点。整篇译完后的 `.blocks` 局部重译不建检查点。
+  - 自动恢复：仅当本次运行进过后台且全部失败均为断网/超时，回前台后自动补一轮；鉴权、HTTP、格式错误及纯前台超时不自动重试（`TranslationRecovery`）。
+  - 服务端模式不自动重发 POST（服务端写库失败时重发会重复消耗 token）：请求断开后等待 SSE，并在回前台与 SSE 重连时 GET 补查；强制重翻与局部重译须与发起前译文比较，避免把旧的完整译文当成新结果。
 
 ### 代码入口
 

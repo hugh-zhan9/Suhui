@@ -53,6 +53,11 @@ public actor SQLiteStore {
                 complete INTEGER NOT NULL, updated_at INTEGER NOT NULL, created_at TEXT,
                 completed_batches INTEGER, total_batches INTEGER, PRIMARY KEY(entry_id, language)
             );
+            CREATE TABLE IF NOT EXISTS local_translation_batches (
+                entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE, language TEXT NOT NULL,
+                target TEXT NOT NULL, source_hash TEXT NOT NULL, values_json TEXT NOT NULL,
+                PRIMARY KEY(entry_id, language, target, source_hash)
+            );
             CREATE TABLE IF NOT EXISTS pending_ops (
                 id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL,
                 retry_count INTEGER NOT NULL, last_error TEXT
@@ -380,6 +385,78 @@ public actor SQLiteStore {
                 content_cached_at = CASE WHEN NULLIF(content, '') IS NULL AND ? = '' THEN NULL ELSE ? END
             WHERE id = ?
             """, [.text(content), .bool(!content.isEmpty), .text(content), .integer(Self.now), .text(entryId)])
+    }
+
+    public func localTranslationBatches(
+        entryId: String, language: TranslationLanguage, target: TranslationTarget
+    ) throws -> [LocalTranslationBatch] {
+        try db.rows("""
+            SELECT target, source_hash, values_json FROM local_translation_batches
+            WHERE entry_id = ? AND language = ? AND target IN ('title', ?)
+            """, [.text(entryId), .text(language.rawValue), .text(target.rawValue)]) {
+                LocalTranslationBatch(target: $0.text(0)!, sourceHash: $0.text(1)!,
+                                      values: try decode([String].self, $0.text(2)!))
+            }
+    }
+
+    public func saveLocalTranslationBatches(
+        entryId: String, language: TranslationLanguage, batches: [LocalTranslationBatch]
+    ) throws {
+        try db.transaction {
+            for batch in batches {
+                try db.run("""
+                    INSERT INTO local_translation_batches VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(entry_id, language, target, source_hash) DO UPDATE SET values_json = excluded.values_json
+                    """, [.text(entryId), .text(language.rawValue), .text(batch.target),
+                          .text(batch.sourceHash), .text(try json(batch.values))])
+            }
+        }
+    }
+
+    public func deleteLocalTranslationBatches(
+        entryId: String, language: TranslationLanguage, target: TranslationTarget
+    ) throws {
+        try db.run("""
+            DELETE FROM local_translation_batches WHERE entry_id = ? AND language = ? AND target IN ('title', ?)
+            """, [.text(entryId), .text(language.rawValue), .text(target.rawValue)])
+    }
+
+    public func deleteLocalTranslationBatches(
+        entryId: String, language: TranslationLanguage, target: String, hashes: Set<String>
+    ) throws {
+        guard !hashes.isEmpty else { return }
+        let slots = Array(repeating: "?", count: hashes.count).joined(separator: ",")
+        try db.run("""
+            DELETE FROM local_translation_batches WHERE entry_id = ? AND language = ? AND target = ?
+            AND source_hash IN (\(slots))
+            """, [.text(entryId), .text(language.rawValue), .text(target)] + hashes.map { .text($0) })
+    }
+
+    public func archiveLocalTranslation(_ result: PersistedEntryTranslation, target: TranslationTarget) throws {
+        let column = target == .content ? "content" : "readability_content"
+        let html = target == .content ? result.content : result.readabilityContent
+        try db.transaction {
+            try db.run("""
+                INSERT INTO translations (entry_id, language, title, \(column), complete, updated_at,
+                                          completed_batches, total_batches)
+                VALUES (?, ?, ?, ?, 1, ?, ?, ?)
+                ON CONFLICT(entry_id, language) DO UPDATE SET title = excluded.title, \(column) = excluded.\(column),
+                    complete = 1, updated_at = excluded.updated_at, completed_batches = excluded.completed_batches,
+                    total_batches = excluded.total_batches
+                """, [.text(result.entryId), .text(result.language.rawValue), .text(result.title), .text(html),
+                      .integer(Self.now), .integer(result.completedBatches.map(Int64.init)),
+                      .integer(result.totalBatches.map(Int64.init))])
+            try deleteLocalTranslationBatches(entryId: result.entryId, language: result.language, target: target)
+        }
+    }
+
+    public func saveServerTranslation(_ result: PersistedEntryTranslation, target: TranslationTarget) throws {
+        try db.transaction {
+            try saveTranslation(result)
+            if result.complete {
+                try deleteLocalTranslationBatches(entryId: result.entryId, language: result.language, target: target)
+            }
+        }
     }
 
     public func saveTranslation(_ translation: PersistedEntryTranslation) throws {
@@ -1105,6 +1182,7 @@ public actor SQLiteStore {
             try db.execute("""
                 UPDATE entries SET content = NULL, readability_content = NULL, content_cached_at = NULL;
                 DELETE FROM translations;
+                DELETE FROM local_translation_batches;
                 """)
         }
     }

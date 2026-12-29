@@ -33,6 +33,7 @@
 		C6E259EC5E47AD5917176631 /* AddSubscriptionSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3ABD026D4486FD317D444885 /* AddSubscriptionSheet.swift */; };
 		CEC01AB6CBA71C7B264820E4 /* EntryListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6AB98DF5439AA81A1726B90 /* EntryListView.swift */; };
 		DCCFEE0026C28548328B411A /* ServerConnectView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A225C9CD0FFAC53E4C4AD17B /* ServerConnectView.swift */; };
+		DF52918428F2A10769B12560 /* TranslationBackgroundExecution.swift in Sources */ = {isa = PBXBuildFile; fileRef = 83F7DDB15AF2872D023E2C65 /* TranslationBackgroundExecution.swift */; };
 		E87049C68C4C5289F6949DCA /* XSourcesSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 55DBFF1A03DA0BB12D33F2FD /* XSourcesSection.swift */; };
 		E9CE9AF846EFE5A89FCE2BF1 /* VocabEchoPopoverSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F5E26D98A46E5084A1A752D /* VocabEchoPopoverSheet.swift */; };
 		E9FB0587F9B662211C1686C2 /* ReaderWebView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 58020D9D2A74CDFEE11FC993 /* ReaderWebView.swift */; };
@@ -66,6 +67,7 @@
 		81C510A078361147F4A2125A /* VocabReviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VocabReviewView.swift; sourceTree = "<group>"; };
 		82004EF0854982E3921236C8 /* ReaderAppearanceSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderAppearanceSheet.swift; sourceTree = "<group>"; };
 		8348799E831675778BCCC071 /* ReaderPreferences.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderPreferences.swift; sourceTree = "<group>"; };
+		83F7DDB15AF2872D023E2C65 /* TranslationBackgroundExecution.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranslationBackgroundExecution.swift; sourceTree = "<group>"; };
 		8935B95AF7B608BB375EF04A /* VocabSpeechPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VocabSpeechPlayer.swift; sourceTree = "<group>"; };
 		8D13D1A4F1EC3D3AF92B33F1 /* XLoginSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = XLoginSheet.swift; sourceTree = "<group>"; };
 		994FA1ACF56FA8DC0EFAD452 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
@@ -108,6 +110,7 @@
 			children = (
 				BB80AA640FF0699441D90D8C /* AppState.swift */,
 				8348799E831675778BCCC071 /* ReaderPreferences.swift */,
+				83F7DDB15AF2872D023E2C65 /* TranslationBackgroundExecution.swift */,
 				8935B95AF7B608BB375EF04A /* VocabSpeechPlayer.swift */,
 			);
 			path = State;
@@ -373,6 +376,7 @@
 				39947468469EC7A953AE791A /* SubscriptionsView.swift in Sources */,
 				84DDD1C074BA7E33298DBCF9 /* SuhuiApp.swift in Sources */,
 				9AE116700FAB08D4722E0CE4 /* SuhuiTheme.swift in Sources */,
+				DF52918428F2A10769B12560 /* TranslationBackgroundExecution.swift in Sources */,
 				7F0602DF971E18518F475FDA /* TranslationConfigView.swift in Sources */,
 				82A64F8600D553E3052FEFE6 /* TranslationGlossaryView.swift in Sources */,
 				E9CE9AF846EFE5A89FCE2BF1 /* VocabEchoPopoverSheet.swift in Sources */,

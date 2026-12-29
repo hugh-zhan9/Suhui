@@ -4,6 +4,108 @@ import XCTest
 @testable import SuhuiCore
 
 final class SQLiteStoreTests: XCTestCase {
+    func testCheckpointArchiveIsAtomicAndTargetScoped() async throws {
+        let temp = try TempDirectory()
+        let url = temp.url.appending(path: "checkpoints.sqlite")
+        let title = LocalTranslationBatch(target: "title", sourceHash: "h", values: ["标题"])
+        let body = LocalTranslationBatch(target: "content", sourceHash: "h", values: ["正文"])
+        let full = LocalTranslationBatch(target: "readabilityContent", sourceHash: "h", values: ["全文"])
+        do {
+            let store = try SQLiteStore(url: url)
+            try await store.applySyncDelta(makeDelta(entries: [summary("e")]))
+            try await store.saveTranslation(.init(entryId: "e", language: .zhCN, title: "old", description: "摘要",
+                                                  content: "rss", readabilityContent: "full", complete: false))
+            try await store.saveLocalTranslationBatches(entryId: "e", language: .zhCN, batches: [title, body, full])
+        }
+        let store = try SQLiteStore(url: url)
+        let reopened = try await store.localTranslationBatches(entryId: "e", language: .zhCN, target: .content)
+        XCTAssertEqual(reopened.map(\.target).sorted(), ["content", "title"])
+        let result = PersistedEntryTranslation(entryId: "e", language: .zhCN, title: "新标题", description: "ignored",
+                                               content: "新正文", readabilityContent: "ignored", complete: true)
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, """
+            CREATE TRIGGER deny_delete BEFORE DELETE ON local_translation_batches
+            BEGIN SELECT RAISE(ABORT, 'test rollback'); END;
+            """, nil, nil, nil), SQLITE_OK)
+        do {
+            try await store.archiveLocalTranslation(result, target: .content)
+            XCTFail("Expected rollback")
+        } catch is SQLiteStore.StoreError {}
+        let old = try await store.loadTranslation(entryId: "e", language: .zhCN)
+        XCTAssertEqual(old?.title, "old")
+        XCTAssertEqual(sqlite3_exec(db, "DROP TRIGGER deny_delete", nil, nil, nil), SQLITE_OK)
+        try await store.archiveLocalTranslation(result, target: .content)
+        let archived = try await store.loadTranslation(entryId: "e", language: .zhCN)
+        XCTAssertEqual(archived?.title, "新标题")
+        XCTAssertEqual(archived?.content, "新正文")
+        XCTAssertEqual(archived?.readabilityContent, "full")
+        XCTAssertEqual(archived?.description, "摘要")
+        XCTAssertEqual(archived?.complete, true)
+        let remaining = try await store.localTranslationBatches(entryId: "e", language: .zhCN, target: .readabilityContent)
+        XCTAssertEqual(remaining, [full])
+        let cleared = try await store.localTranslationBatches(entryId: "e", language: .zhCN, target: .content)
+        XCTAssertTrue(cleared.isEmpty)
+        try await store.archiveLocalTranslation(result, target: .readabilityContent)
+        let other = try await store.loadTranslation(entryId: "e", language: .zhCN)
+        XCTAssertEqual(other?.content, "新正文")
+        XCTAssertEqual(other?.readabilityContent, "ignored")
+    }
+
+    func testOnlyCompleteServerResultClearsLocalCheckpoints() async throws {
+        let temp = try TempDirectory()
+        let store = try SQLiteStore(url: temp.url.appending(path: "server.sqlite"))
+        try await store.applySyncDelta(makeDelta(entries: [summary("e")]))
+        let batches = ["title", "content", "readabilityContent"].map {
+            LocalTranslationBatch(target: $0, sourceHash: "hash", values: ["译文"])
+        }
+        try await store.saveLocalTranslationBatches(entryId: "e", language: .zhCN, batches: batches)
+        for complete in [false, true] {
+            let result = PersistedEntryTranslation(entryId: "e", language: .zhCN, content: "server", complete: complete)
+            try await store.saveServerTranslation(result, target: .content)
+            let saved = try await store.localTranslationBatches(entryId: "e", language: .zhCN, target: .content)
+            XCTAssertEqual(saved.count, complete ? 0 : 2)
+        }
+        let full = try await store.localTranslationBatches(entryId: "e", language: .zhCN, target: .readabilityContent)
+        XCTAssertEqual(full.map(\.target), ["readabilityContent"])
+    }
+
+    func testCheckpointDeletionClearAndCascade() async throws {
+        let temp = try TempDirectory()
+        let store = try SQLiteStore(url: temp.url.appending(path: "delete.sqlite"))
+        let batches = ["title", "content", "readabilityContent"].map {
+            LocalTranslationBatch(target: $0, sourceHash: "shared", values: ["译文"])
+        }
+        try await store.applySyncDelta(makeDelta(entries: [summary("e")]))
+        func seed() async throws {
+            try await store.saveLocalTranslationBatches(entryId: "e", language: .zhCN, batches: batches)
+        }
+        func check(_ target: TranslationTarget, _ expected: [String]) async throws {
+            let saved = try await store.localTranslationBatches(entryId: "e", language: .zhCN, target: target)
+            XCTAssertEqual(saved.map(\.target).sorted(), expected)
+        }
+        try await seed()
+        try await store.deleteLocalTranslationBatches(entryId: "e", language: .zhCN, target: "content", hashes: ["shared"])
+        try await check(.content, ["title"])
+        try await seed()
+        try await store.deleteLocalTranslationBatches(entryId: "e", language: .zhCN, target: .content)
+        try await check(.content, [])
+        try await check(.readabilityContent, ["readabilityContent"])
+        try await seed()
+        try await store.clearCachedContent()
+        try await check(.content, [])
+        try await check(.readabilityContent, [])
+        try await seed()
+        try await store.applyReadStates(["e": .init(read: false, deleted: true)])
+        try await check(.content, [])
+        try await store.applySyncDelta(makeDelta(entries: [summary("e")]))
+        try await seed()
+        try await store.resetAll()
+        try await check(.readabilityContent, [])
+        try await check(.content, [])
+    }
+
     func testMigratesExistingEntriesAndAcceptsLegacyReadsUntilTimestamped() async throws {
         let temp = try TempDirectory()
         let url = temp.url.appending(path: "legacy.sqlite")
@@ -22,6 +124,8 @@ final class SQLiteStoreTests: XCTestCase {
         XCTAssertEqual(sqlite3_close(db), SQLITE_OK)
 
         let store = try SQLiteStore(url: url)
+        let migrated = try await store.localTranslationBatches(entryId: "e", language: .zhCN, target: .content)
+        XCTAssertTrue(migrated.isEmpty)
         let legacy = try await store.loadEntries(feedId: "f")
         XCTAssertEqual(legacy.map(\.read), [false])
         XCTAssertNil(legacy.first?.readUpdatedAt)

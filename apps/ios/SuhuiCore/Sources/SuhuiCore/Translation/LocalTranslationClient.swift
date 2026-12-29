@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public enum LocalTranslationError: Error, LocalizedError, Sendable, Equatable {
@@ -9,6 +10,8 @@ public enum LocalTranslationError: Error, LocalizedError, Sendable, Equatable {
     case emptySelection
     case selectionTooLong(maxCharacters: Int)
     case networkError(String)
+    case connectionInterrupted(String)
+    case requestTimedOut(String)
 
     public var errorDescription: String? {
         switch self {
@@ -19,7 +22,7 @@ public enum LocalTranslationError: Error, LocalizedError, Sendable, Equatable {
         case let .invalidResponse(message): message
         case .emptySelection: "请先选择需要翻译的文本。"
         case let .selectionTooLong(max): "选区文本超过 \(max) 字符上限。"
-        case let .networkError(message): message
+        case let .networkError(message), let .connectionInterrupted(message), let .requestTimedOut(message): message
         }
     }
 
@@ -28,6 +31,52 @@ public enum LocalTranslationError: Error, LocalizedError, Sendable, Equatable {
             return status == 401 || status == 403
         }
         return false
+    }
+}
+
+public struct LocalTranslationBatch: Sendable, Equatable {
+    public let target: String
+    public let sourceHash: String
+    public let values: [String]
+
+    static func hash(_ texts: [String]) -> String {
+        // An array of strings always encodes as JSON, in input order.
+        let data = try! JSONEncoder().encode(texts)
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+public enum TranslationRecovery {
+    public static func shouldWaitForServer(code: URLError.Code?, enteredBackground: Bool) -> Bool {
+        code == .timedOut || (enteredBackground && (code == .networkConnectionLost || code == .notConnectedToInternet))
+    }
+
+    public enum ServerResult { case complete, partial, unchanged, ignore }
+
+    public static func serverResult(
+        _ saved: PersistedEntryTranslation, target: TranslationTarget, previous: PersistedEntryTranslation?,
+        requireChange: Bool, completed: Int, runCompleted: Int? = nil
+    ) -> ServerResult {
+        guard saved.complete else {
+            let minimum = runCompleted ?? (requireChange ? 0 : completed)
+            return (saved.completedBatches ?? 0) >= minimum ? .partial : .ignore
+        }
+        if requireChange, saved.title == previous?.title,
+           (target == .content ? saved.content == previous?.content : saved.readabilityContent == previous?.readabilityContent) {
+            return .unchanged
+        }
+        return .complete
+    }
+
+    public static func canResume(
+        failures: [Error], enteredBackground: Bool, userInitiated: Bool, active: Bool, online: Bool, sameContext: Bool
+    ) -> Bool {
+        enteredBackground && userInitiated && active && online && sameContext && !failures.isEmpty && failures.allSatisfy {
+            switch $0 as? LocalTranslationError {
+            case .connectionInterrupted, .requestTimedOut: true
+            default: false
+            }
+        }
     }
 }
 
@@ -208,6 +257,107 @@ public actor LocalTranslationClient {
         return outcome.translations.first ?? ""
     }
 
+    private struct ArticleRecovery {
+        let plan: HTMLTranslationPlan
+        let decodedTitle: String?
+        let titleHash: String?
+        let title: String?
+        let hashes: [String]
+        var units: [Int: String] = [:]
+        var missing: [Int] = []
+        var total: Int { plan.batches.count + (titleHash == nil ? 0 : 1) }
+        var completed: Int { total - missing.count - (titleHash != nil && title == nil ? 1 : 0) }
+
+        // Rendering tolerates missing <m> tags. A checkpoint must still contain every marker.
+        private static let markupTag = try! NSRegularExpression(
+            pattern: #"</m\s*>|<m\b[^>]*?\bid=["']?(\d+)["']?[^>]*>"#, options: .caseInsensitive
+        )
+
+        private static func valid(_ value: String, unit: Int, plan: HTMLTranslationPlan) -> Bool {
+            guard (try? plan.validateTranslatedUnit(value, at: unit)) != nil else { return false }
+            var ids = Set(plan.inlineMarkups(forUnitAt: unit).map(\.id))
+            guard !ids.isEmpty else { return true }
+            let string = value as NSString
+            var depth = 0
+            for tag in markupTag.matches(in: value, range: NSRange(location: 0, length: string.length)) {
+                let range = tag.range(at: 1)
+                if range.location == NSNotFound {
+                    depth -= 1
+                    if depth < 0 { return false }
+                } else {
+                    guard let id = Int(string.substring(with: range)), ids.remove(id) != nil else { return false }
+                    depth += 1
+                }
+            }
+            return depth == 0 && ids.isEmpty
+        }
+
+        init(title source: String?, html: String, target: TranslationTarget, existingTitle: String?,
+             saved: [LocalTranslationBatch]) {
+            plan = HTMLTranslationPlan(html: html)
+            decodedTitle = source.map { decodeHTMLEntities($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            let titles = saved.filter { $0.target == "title" }
+            if let decodedTitle, HTMLTranslationPlan.containsTranslatableCharacter(decodedTitle),
+               existingTitle == nil || !titles.isEmpty {
+                let hash = LocalTranslationBatch.hash([decodedTitle])
+                titleHash = hash
+                title = titles.first { $0.sourceHash == hash && $0.values.count == 1 }?.values.first
+            } else {
+                titleHash = nil
+                title = existingTitle
+            }
+
+            hashes = plan.batches.map { LocalTranslationBatch.hash($0.texts) }
+            var byHash: [String: [String]] = [:]
+            for batch in saved where batch.target == target.rawValue { byHash[batch.sourceHash] = batch.values }
+            for (index, batch) in plan.batches.enumerated() {
+                guard let values = byHash[hashes[index]], values.count == batch.texts.count,
+                      zip(batch.unitIndices, values).allSatisfy({ Self.valid($1, unit: $0, plan: plan) })
+                else {
+                    missing.append(index)
+                    continue
+                }
+                for (unit, text) in zip(batch.unitIndices, values) { units[unit] = text }
+            }
+        }
+    }
+
+    public func restoredArticle(
+        entryId: String, title: String?, html: String, target: TranslationTarget, language: TranslationLanguage,
+        existing: PersistedEntryTranslation?, saved: [LocalTranslationBatch]
+    ) -> PersistedEntryTranslation {
+        let restored = ArticleRecovery(title: title, html: html, target: target, existingTitle: existing?.title, saved: saved)
+        let body = restored.units.isEmpty ? nil : restored.plan.rebuildPartial(restored.units)
+        return .init(entryId: entryId, language: language, title: restored.title ?? existing?.title,
+                     description: existing?.description, content: target == .content ? body : existing?.content,
+                     readabilityContent: target == .readabilityContent ? body : existing?.readabilityContent,
+                     complete: false, completedBatches: restored.completed, totalBatches: restored.total)
+    }
+
+    private static func matchesTitle(_ decodedTitle: String?, term: String?) -> Bool {
+        guard let decodedTitle, HTMLTranslationPlan.containsTranslatableCharacter(decodedTitle),
+              let term = term?.trimmingCharacters(in: .whitespacesAndNewlines), !term.isEmpty else { return false }
+        return TranslationGlossaryMatcher.matchesTerm(in: decodedTitle, source: term)
+    }
+
+    public func matchingBatchHashes(
+        title: String?, html: String, existingHTML: String?, matchTerm: String, selectedParagraphText: String?
+    ) -> (title: Set<String>, body: Set<String>) {
+        let decoded = title.map { decodeHTMLEntities($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+        var titles = Set<String>()
+        if let decoded, Self.matchesTitle(decoded, term: matchTerm) {
+            titles.insert(LocalTranslationBatch.hash([decoded]))
+        }
+        var body = Set<String>()
+        if let blocks = HTMLBlockRetranslationPlan(sourceHTML: html, existingTranslatedHTML: existingHTML ?? html) {
+            for index in blocks.matchingBlockIndices(matchTerm: matchTerm, selectedParagraphText: selectedParagraphText) {
+                let plan = HTMLTranslationPlan(html: blocks.blocks[index].sourceHTML)
+                for batch in plan.batches { body.insert(LocalTranslationBatch.hash(batch.texts)) }
+            }
+        }
+        return (titles, body)
+    }
+
     public func translateArticle(
         entryId: String,
         title: String?,
@@ -222,6 +372,9 @@ public actor LocalTranslationClient {
         category: String? = nil,
         articleTitle: String? = nil,
         glossaryEntries: [TranslationGlossaryEntry] = [],
+        saved: [LocalTranslationBatch] = [],
+        onBatchesCompleted: (@Sendable ([LocalTranslationBatch]) async -> Void)? = nil,
+        onBatchFailed: (@Sendable (Error) async -> Void)? = nil,
         onProgress: (@Sendable (GeneratedEntryTranslation) async -> Void)? = nil
     ) async throws -> GeneratedEntryTranslation {
         let profiles = config.activeProfiles
@@ -232,18 +385,14 @@ public actor LocalTranslationClient {
             try validateProfile(profile)
         }
 
-        let plan = HTMLTranslationPlan(html: html)
-        let decodedTitle = title.map { decodeHTMLEntities($0) }?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let restored = ArticleRecovery(title: title, html: html, target: target,
+                                       existingTitle: force ? nil : existing?.title, saved: force ? [] : saved)
+        let plan = restored.plan
+        let decodedTitle = restored.decodedTitle
         let contextArticleTitle = articleTitle
             .map { decodeHTMLEntities($0).trimmingCharacters(in: .whitespacesAndNewlines) }
             .flatMap { $0.isEmpty ? nil : $0 }
             ?? ((decodedTitle?.isEmpty == false) ? decodedTitle : nil)
-        let existingTitle = force ? nil : existing?.title
-        let shouldTranslateTitle: Bool = {
-            guard existingTitle == nil, let decodedTitle, !decodedTitle.isEmpty else { return false }
-            return HTMLTranslationPlan.containsTranslatableCharacter(decodedTitle)
-        }()
-
         let sessionId = UUID().uuidString
         let preservedDescription = existing?.description
         let preservedOtherContent = target == .readabilityContent ? existing?.content : nil
@@ -261,12 +410,13 @@ public actor LocalTranslationClient {
         }
 
         var items: [WorkItem] = []
-        if shouldTranslateTitle, let decodedTitle {
+        if restored.titleHash != nil, restored.title == nil, let decodedTitle {
             items.append(.title(decodedTitle))
         }
 
-        if plan.batches.count <= 3 {
-            for (idx, batch) in plan.batches.enumerated() {
+        if restored.missing.count <= 3 {
+            for idx in restored.missing {
+                let batch = plan.batches[idx]
                 items.append(.singleBody(IndexedBatch(batchIndex: idx, batch: batch)))
             }
         } else {
@@ -284,9 +434,10 @@ public actor LocalTranslationClient {
                 currentGroupUTF16 = 0
             }
 
-            for (idx, batch) in plan.batches.enumerated() {
+            for (offset, idx) in restored.missing.enumerated() {
+                let batch = plan.batches[idx]
                 let entry = IndexedBatch(batchIndex: idx, batch: batch)
-                if idx < 2 {
+                if offset < 2 {
                     items.append(.singleBody(entry))
                     continue
                 }
@@ -313,7 +464,7 @@ public actor LocalTranslationClient {
             flushCoalescedGroup()
         }
 
-        let totalBatches = (shouldTranslateTitle ? 1 : 0) + plan.batches.count
+        let totalBatches = restored.total
         if totalBatches == 0 {
             let result = GeneratedEntryTranslation(
                 batchState: TranslationBatchState(
@@ -326,7 +477,7 @@ public actor LocalTranslationClient {
                 ),
                 entryId: entryId,
                 language: language,
-                title: existingTitle ?? decodedTitle,
+                title: restored.title ?? decodedTitle,
                 description: preservedDescription,
                 content: target == .content ? html : preservedOtherContent,
                 readabilityContent: target == .readabilityContent ? html : preservedOtherReadability
@@ -336,7 +487,7 @@ public actor LocalTranslationClient {
         }
 
         struct SucceededBodyBatch: Sendable {
-            let unitIndices: [Int]
+            let batchIndex: Int
             let translations: [String]
         }
 
@@ -396,14 +547,14 @@ public actor LocalTranslationClient {
                 context: context,
                 validateItem: validator
             )
-            return SucceededBodyBatch(unitIndices: batch.unitIndices, translations: outcome.translations)
+            return SucceededBodyBatch(batchIndex: entry.batchIndex, translations: outcome.translations)
         }
 
         let concurrencyLimit = max(1, min(maxConcurrency, items.count))
         let groupResult: GroupResult = await withTaskGroup(of: WorkOutcome.self) { group in
-            var translatedTitle: String? = existingTitle
-            var translatedUnits: [Int: String] = [:]
-            var completedBatches = 0
+            var translatedTitle = restored.title
+            var translatedUnits = restored.units
+            var completedBatches = restored.completed
             var failures: [TranslationBatchState.Failure] = []
             var firstError: (any Error)?
             var revision = 0
@@ -548,7 +699,7 @@ public actor LocalTranslationClient {
                             )
                             let succeeded = entries.enumerated().map { offset, entry in
                                 SucceededBodyBatch(
-                                    unitIndices: entry.batch.unitIndices,
+                                    batchIndex: entry.batchIndex,
                                     translations: offset < outcome.translations.count ? [outcome.translations[offset]] : []
                                 )
                             }
@@ -577,48 +728,21 @@ public actor LocalTranslationClient {
                             }
 
                             let salvaged = partial.salvagedByIndex
-                            if !partial.allowSingleFallback {
-                                let isFatal = partial.underlying.isFatalAuthFailure
-                                var succeeded: [SucceededBodyBatch] = []
-                                var failed: [FailedLogicalBatch] = []
-                                for (offset, entry) in entries.enumerated() {
-                                    if let salvagedText = salvaged[offset] {
-                                        succeeded.append(SucceededBodyBatch(
-                                            unitIndices: entry.batch.unitIndices,
-                                            translations: [salvagedText]
-                                        ))
-                                    } else {
-                                        failed.append(FailedLogicalBatch(
-                                            target: target.rawValue,
-                                            batchIndex: entry.batchIndex,
-                                            error: partial.underlying
-                                        ))
-                                    }
-                                }
-                                return WorkOutcome(
-                                    wasCancelled: false,
-                                    sawFatalAuth: isFatal,
-                                    translatedTitle: nil,
-                                    succeededBodyBatches: succeeded,
-                                    failures: failed
-                                )
-                            }
-
                             var succeeded: [SucceededBodyBatch] = []
                             var failed: [FailedLogicalBatch] = []
                             var sawFatal = false
                             var lastFatalError: Error?
-
+                            // Collect all salvaged segments before the first cancellable single request.
                             for (offset, entry) in entries.enumerated() {
-                                if let salvagedText = salvaged[offset] {
-                                    succeeded.append(SucceededBodyBatch(
-                                        unitIndices: entry.batch.unitIndices,
-                                        translations: [salvagedText]
-                                    ))
-                                    continue
+                                if let text = salvaged[offset] {
+                                    succeeded.append(.init(batchIndex: entry.batchIndex, translations: [text]))
                                 }
-                                if Task.isCancelled {
-                                    return WorkOutcome(wasCancelled: true, sawFatalAuth: sawFatal, translatedTitle: nil, succeededBodyBatches: [], failures: [])
+                            }
+                            for (offset, entry) in entries.enumerated() where salvaged[offset] == nil {
+                                if !partial.allowSingleFallback {
+                                    sawFatal = partial.underlying.isFatalAuthFailure
+                                    failed.append(.init(target: target.rawValue, batchIndex: entry.batchIndex, error: partial.underlying))
+                                    continue
                                 }
                                 if let fatalErr = lastFatalError {
                                     failed.append(FailedLogicalBatch(target: target.rawValue, batchIndex: entry.batchIndex, error: fatalErr))
@@ -628,7 +752,7 @@ public actor LocalTranslationClient {
                                     let singleResult = try await translateSingleBody(entry)
                                     succeeded.append(singleResult)
                                 } catch is CancellationError {
-                                    return WorkOutcome(wasCancelled: true, sawFatalAuth: sawFatal, translatedTitle: nil, succeededBodyBatches: [], failures: [])
+                                    return WorkOutcome(wasCancelled: true, sawFatalAuth: sawFatal, translatedTitle: nil, succeededBodyBatches: succeeded, failures: failed)
                                 } catch {
                                     if (error as? LocalTranslationError)?.isFatalAuthFailure == true {
                                         sawFatal = true
@@ -650,6 +774,7 @@ public actor LocalTranslationClient {
                 }
             }
 
+            if restored.completed > 0 { await onProgress?(makeSnapshot()) }
             for _ in 0..<concurrencyLimit {
                 scheduleNext()
             }
@@ -658,22 +783,26 @@ public actor LocalTranslationClient {
                 if Task.isCancelled || outcome.wasCancelled {
                     wasCancelled = true
                     group.cancelAll()
-                    break
                 }
-                if let titleText = outcome.translatedTitle {
+                var completed: [LocalTranslationBatch] = []
+                if let titleText = outcome.translatedTitle, let hash = restored.titleHash {
                     translatedTitle = titleText
-                    completedBatches += 1
+                    completed.append(.init(target: "title", sourceHash: hash, values: [titleText]))
                 }
-                for bodyBatch in outcome.succeededBodyBatches {
-                    completedBatches += 1
-                    for (offset, unitIndex) in bodyBatch.unitIndices.enumerated() where offset < bodyBatch.translations.count {
-                        translatedUnits[unitIndex] = bodyBatch.translations[offset]
+                for body in outcome.succeededBodyBatches {
+                    let index = body.batchIndex
+                    completed.append(.init(target: target.rawValue, sourceHash: restored.hashes[index], values: body.translations))
+                    for (unit, text) in zip(plan.batches[index].unitIndices, body.translations) {
+                        translatedUnits[unit] = text
                     }
                 }
+                completedBatches += completed.count
+                if !completed.isEmpty { await onBatchesCompleted?(completed) }
                 if outcome.sawFatalAuth {
                     fatalAuthStopped = true
                 }
                 for failure in outcome.failures {
+                    await onBatchFailed?(failure.error)
                     if firstError == nil { firstError = failure.error }
                     failures.append(TranslationBatchState.Failure(
                         id: "\(failure.target)-\(failure.batchIndex)",
@@ -721,6 +850,8 @@ public actor LocalTranslationClient {
         articleTitle: String? = nil,
         glossaryEntries: [TranslationGlossaryEntry] = [],
         maxConcurrency: Int = 4,
+        onBatchesCompleted: (@Sendable ([LocalTranslationBatch]) async -> Void)? = nil,
+        onBatchFailed: (@Sendable (Error) async -> Void)? = nil,
         onProgress: (@Sendable (GeneratedEntryTranslation) async -> Void)? = nil
     ) async throws -> RetranslateEntryMatchesResult {
         let profiles = config.activeProfiles
@@ -748,6 +879,8 @@ public actor LocalTranslationClient {
                 category: category,
                 articleTitle: articleTitle,
                 glossaryEntries: glossaryEntries,
+                onBatchesCompleted: onBatchesCompleted,
+                onBatchFailed: onBatchFailed,
                 onProgress: onProgress
             )
             return RetranslateEntryMatchesResult(
@@ -768,16 +901,7 @@ public actor LocalTranslationClient {
             selectedParagraphText: selectedParagraphText
         )
 
-        let shouldRetranslateTitle: Bool = {
-            guard let decodedTitle,
-                  !decodedTitle.isEmpty,
-                  HTMLTranslationPlan.containsTranslatableCharacter(decodedTitle),
-                  let term = matchTerm?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !term.isEmpty else {
-                return false
-            }
-            return TranslationGlossaryMatcher.matchesTerm(in: decodedTitle, source: term)
-        }()
+        let shouldRetranslateTitle = Self.matchesTitle(decodedTitle, term: matchTerm)
 
         let sessionId = UUID().uuidString
         let preservedDescription = existing?.description
@@ -1172,7 +1296,22 @@ public actor LocalTranslationClient {
         } else if allInvalidResponse {
             combinedError = .invalidResponse("全部翻译线路均返回无效响应：\n\(summary)")
         } else {
-            combinedError = .networkError("全部翻译线路均失败：\n\(summary)")
+            let message = "全部翻译线路均失败：\n\(summary)"
+            let errors = attempts.map { $0.error as? LocalTranslationError }
+            if errors.allSatisfy({ error in
+                switch error {
+                case .connectionInterrupted, .requestTimedOut: true
+                default: false
+                }
+            }) {
+                let timedOut = errors.contains {
+                    if case .requestTimedOut = $0 { return true }
+                    return false
+                }
+                combinedError = timedOut ? .requestTimedOut(message) : .connectionInterrupted(message)
+            } else {
+                combinedError = .networkError(message)
+            }
         }
 
         if context.segmentBatch && (allSegmentFormatErrors || !bestSalvaged.isEmpty) {
@@ -1516,7 +1655,7 @@ public actor LocalTranslationClient {
                    !isHTML, http.statusCode != 404, http.statusCode != 405 {
                     setCachedResolvedEndpoint(key: epKey, url: fallback)
                 }
-                let errorData = try await collectData(from: bytes, limit: Self.maxErrorBodyBytes)
+                let errorData = try await collectData(from: bytes, apiKey: apiKey, limit: Self.maxErrorBodyBytes)
                 let error = Self.makeHTTPError(
                     provider: "在线 AI",
                     status: http.statusCode,
@@ -1549,7 +1688,7 @@ public actor LocalTranslationClient {
                     apiKey: apiKey
                 )
             } else {
-                let data = try await collectData(from: bytes, limit: 8 * 1024 * 1024)
+                let data = try await collectData(from: bytes, apiKey: apiKey, limit: 8 * 1024 * 1024)
                 parsedOutput = try Self.parseOpenAIJSONResponse(
                     data: data,
                     useResponses: useResponses,
@@ -1799,7 +1938,7 @@ public actor LocalTranslationClient {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            throw LocalTranslationError.networkError(Self.redact(error.localizedDescription, apiKey: apiKey))
+            throw Self.networkFailure(error, apiKey: apiKey)
         }
 
         if !accumulator.doneSeen {
@@ -2128,12 +2267,8 @@ public actor LocalTranslationClient {
     private func performDataRequest(_ request: URLRequest, apiKey: String) async throws -> (Data, URLResponse) {
         do {
             return try await session.data(for: request)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch let error as URLError where error.code == .cancelled {
-            throw CancellationError()
         } catch {
-            throw LocalTranslationError.networkError(Self.redact(error.localizedDescription, apiKey: apiKey))
+            throw Self.networkFailure(error, apiKey: apiKey)
         }
     }
 
@@ -2143,22 +2278,31 @@ public actor LocalTranslationClient {
     ) async throws -> (URLSession.AsyncBytes, URLResponse) {
         do {
             return try await session.bytes(for: request)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch let error as URLError where error.code == .cancelled {
-            throw CancellationError()
         } catch {
-            throw LocalTranslationError.networkError(Self.redact(error.localizedDescription, apiKey: apiKey))
+            throw Self.networkFailure(error, apiKey: apiKey)
         }
     }
 
-    private func collectData(from bytes: URLSession.AsyncBytes, limit: Int) async throws -> Data {
+    private static func networkFailure(_ error: Error, apiKey: String) -> Error {
+        if error is CancellationError { return error }
+        let message = redact(error.localizedDescription, apiKey: apiKey)
+        switch (error as? URLError)?.code {
+        case .cancelled: return CancellationError()
+        case .networkConnectionLost, .notConnectedToInternet: return LocalTranslationError.connectionInterrupted(message)
+        case .timedOut: return LocalTranslationError.requestTimedOut(message)
+        default: return LocalTranslationError.networkError(message)
+        }
+    }
+
+    private func collectData(from bytes: URLSession.AsyncBytes, apiKey: String, limit: Int) async throws -> Data {
         var data = Data()
-        for try await byte in bytes {
-            try Task.checkCancellation()
-            if data.count < limit {
-                data.append(byte)
+        do {
+            for try await byte in bytes {
+                try Task.checkCancellation()
+                if data.count < limit { data.append(byte) }
             }
+        } catch {
+            throw Self.networkFailure(error, apiKey: apiKey)
         }
         return data
     }

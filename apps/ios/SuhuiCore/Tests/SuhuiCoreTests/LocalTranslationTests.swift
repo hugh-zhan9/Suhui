@@ -1512,6 +1512,7 @@ private struct MockTranslationResponse: Sendable {
     let status: Int
     let contentType: String
     let body: String
+    var streamError: URLError.Code? = nil
 }
 
 private final class TranslationMockHTTP: URLProtocol, @unchecked Sendable {
@@ -1545,7 +1546,11 @@ private final class TranslationMockHTTP: URLProtocol, @unchecked Sendable {
                     protoClient?.urlProtocol(self, didLoad: bytes.subdata(in: offset..<end))
                     offset = end
                 }
-                protoClient?.urlProtocolDidFinishLoading(self)
+                if let error = reply.streamError {
+                    protoClient?.urlProtocol(self, didFailWithError: URLError(error))
+                } else {
+                    protoClient?.urlProtocolDidFinishLoading(self)
+                }
             } catch {
                 protoClient?.urlProtocol(self, didFailWithError: error)
             }
@@ -1561,4 +1566,373 @@ private func mockTranslationHTTP(_ handler: @escaping TranslationMockHTTP.Handle
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [TranslationMockHTTP.self]
     return (URL(string: "https://\(host)")!, URLSession(configuration: configuration))
+}
+
+private func modelInput(_ request: URLRequest) throws -> String {
+    let messages = try XCTUnwrap(requestBody(request)["messages"] as? [[String: Any]])
+    let raw = try XCTUnwrap(messages.last?["content"] as? String)
+    let input = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
+    return try XCTUnwrap((input["text"] ?? input["segments"]) as? String)
+}
+
+private func modelReply(_ text: String) throws -> MockTranslationResponse {
+    .init(status: 200, contentType: "application/json",
+          body: #"{"choices":[{"finish_reason":"stop","message":{"content":\#(try jsonStringLiteral(text))}}]}"#)
+}
+
+private func modelProfile(_ url: URL, _ model: String = "model-one") -> LocalTranslationProfile {
+    .defaultOpenAI(baseUrl: url.appendingPathComponent("v1").absoluteString, apiKey: "sk-test-12345678", model: model)
+}
+
+extension LocalTranslationTests {
+    func testResumeOutOfOrderWithDifferentModelAndChangedSource() async throws {
+        let calls = Locked<[String]>([])
+        let saved = Locked<[LocalTranslationBatch]>([])
+        let failures = Locked<[LocalTranslationError]>([])
+        let gate = DispatchSemaphore(value: 0)
+        let mock = mockTranslationHTTP { request in
+            let input = try modelInput(request)
+            let first = calls.withValue { list in
+                let first = !list.contains(input)
+                list.append(input)
+                return first
+            }
+            if first && input == "One" {
+                XCTAssertEqual(gate.wait(timeout: .now() + 5), .success)
+                throw URLError(.networkConnectionLost)
+            }
+            return try modelReply("译" + input)
+        }
+        let client = LocalTranslationClient(session: mock.session)
+        let html = "<p>One</p><p>Two</p><p>Three</p>"
+        let save: @Sendable ([LocalTranslationBatch]) async -> Void = { batches in
+            saved.withValue { $0 += batches }
+            if batches.first?.values == ["译Three"] { gate.signal() }
+        }
+        let partial = try await client.translateArticle(
+            entryId: "e", title: "A &amp; B", html: html, target: .content, language: .zhCN,
+            config: .init(profiles: [modelProfile(mock.url)]), maxConcurrency: 4,
+            onBatchesCompleted: save, onBatchFailed: { error in
+                if let failure = error as? LocalTranslationError { failures.withValue { $0.append(failure) } }
+            }, onProgress: { progress in
+                XCTAssertEqual(progress.batchState?.completedBatches, saved.withValue { $0.count })
+            })
+        XCTAssertEqual(partial.batchState?.completedBatches, 3)
+        XCTAssertEqual(calls.withValue { $0.sorted() }, ["A & B", "One", "Three", "Two"])
+        guard case .connectionInterrupted = failures.withValue({ $0.first }) else { return XCTFail("Missing loss") }
+        let snapshot = await client.restoredArticle(entryId: "e", title: "A &amp; B", html: html, target: .content,
+            language: .zhCN, existing: nil, saved: saved.withValue { $0 })
+        XCTAssertEqual(snapshot.title, "译A & B")
+        XCTAssertEqual(snapshot.content, "<p>One</p><p>译Two</p><p>译Three</p>")
+        XCTAssertEqual(snapshot.completedBatches, 3)
+        XCTAssertEqual(snapshot.totalBatches, 4)
+        XCTAssertFalse(snapshot.complete)
+        XCTAssertEqual(calls.withValue { $0.count }, 4)
+        let config = LocalTranslationConfig(profiles: [modelProfile(mock.url, "model-two")])
+        let counts = Locked<[Int]>([])
+        let resumed = try await client.translateArticle(
+            entryId: "e", title: "A &amp; B", html: html, target: .content, language: .zhCN, config: config,
+            existing: snapshot, saved: saved.withValue { $0 }, onBatchesCompleted: save,
+            onProgress: { progress in counts.withValue { $0.append(progress.batchState!.completedBatches) } })
+        XCTAssertEqual(counts.withValue { $0 }, [3, 4])
+        XCTAssertEqual(resumed.content, "<p>译One</p><p>译Two</p><p>译Three</p>")
+        _ = try await client.translateArticle(
+            entryId: "e", title: "A &amp; B", html: html.replacingOccurrences(of: "Two", with: "Changed"),
+            target: .content, language: .zhCN, config: config, saved: saved.withValue { $0 })
+        XCTAssertEqual(calls.withValue { Array($0.dropFirst(4)) }, ["One", "Changed"])
+        let hashes = await client.matchingBatchHashes(title: "A &amp; B", html: html, existingHTML: resumed.content,
+                                                       matchTerm: "Two", selectedParagraphText: "译Three")
+        XCTAssertEqual(hashes.body, Set(saved.withValue { $0.filter { ["译Two","译Three"].contains($0.values[0]) }.map(\.sourceHash) }))
+        _ = try await client.translateArticle(entryId: "e", title: "A &amp; B", html: html, target: .content,
+            language: .zhCN, config: config, force: true, saved: saved.withValue { $0 })
+        XCTAssertEqual(calls.withValue { $0.dropFirst(6).sorted() }, ["A & B", "One", "Three", "Two"])
+    }
+
+    func testRejectDamagedInlineAndWrongCountCheckpoints() async throws {
+        let calls = Locked<[String]>([])
+        let mock = mockTranslationHTTP { request in
+            let text = try modelInput(request)
+            calls.withValue { $0.append(text) }
+            return try modelReply("译" + text)
+        }
+        let text = #"Run <code id="0">git</code>"#
+        let markup = #"A <m id="0">link</m>"#
+        let saved = [
+            LocalTranslationBatch(target: "content", sourceHash: LocalTranslationBatch.hash([markup]), values: ["缺少链接"]),
+            LocalTranslationBatch(target: "content", sourceHash: LocalTranslationBatch.hash([text]), values: ["丢失代码"]),
+            LocalTranslationBatch(target: "content", sourceHash: LocalTranslationBatch.hash(["Next"]), values: ["a", "b"])
+        ]
+        _ = try await LocalTranslationClient(session: mock.session).translateArticle(
+            entryId: "e", title: nil, html: "<p>Run <code>git</code></p><p>Next</p><p>A <em>link</em></p>", target: .content,
+            language: .zhCN, config: .init(profiles: [modelProfile(mock.url)]), saved: saved)
+        XCTAssertEqual(calls.withValue { $0.sorted() }, [markup, "Next", text])
+    }
+
+    func testCancelledSegmentRepairPreservesEarlierAndLaterSalvage() async throws {
+        let calls = Locked<[String]>([])
+        let saved = Locked<[LocalTranslationBatch]>([])
+        let repairing = expectation(description: "Second single repair started")
+        let release = DispatchSemaphore(value: 0)
+        let mock = mockTranslationHTTP { request in
+            let input = try modelInput(request)
+            let first = calls.withValue { list in
+                let first = !list.contains(input)
+                list.append(input)
+                return first
+            }
+            if input.hasPrefix("<seg") { return try modelReply(#"<seg id="0">三</seg><seg id="3">六</seg>"#) }
+            if input == "P5" && first {
+                repairing.fulfill()
+                _ = release.wait(timeout: .now() + 5)
+                throw URLError(.cancelled)
+            }
+            return try modelReply("译" + input)
+        }
+        let client = LocalTranslationClient(session: mock.session)
+        let html = (1...6).map { "<p>P\($0)</p>" }.joined()
+        let config = LocalTranslationConfig(profiles: [modelProfile(mock.url)])
+        let task = Task {
+            try await client.translateArticle(entryId: "e", title: nil, html: html, target: .content,
+                language: .zhCN, config: config, maxConcurrency: 1,
+                onBatchesCompleted: { batches in saved.withValue { $0 += batches } })
+        }
+        await fulfillment(of: [repairing], timeout: 5)
+        task.cancel()
+        release.signal()
+        do {
+            _ = try await task.value
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
+        XCTAssertEqual(saved.withValue { $0.count }, 5)
+        let result = try await client.translateArticle(entryId: "e", title: nil, html: html, target: .content,
+            language: .zhCN, config: config, saved: saved.withValue { $0 })
+        XCTAssertEqual(calls.withValue { $0 }, ["P1", "P2", (3...6).map { "<seg id=\"\($0-3)\">P\($0)</seg>" }.joined(separator: "\n"), "P4", "P5", "P5"])
+        XCTAssertEqual(result.content, "<p>译P1</p><p>译P2</p><p>三</p><p>译P4</p><p>译P5</p><p>六</p>")
+    }
+
+    func testTransportFailuresAndZeroSuccessCallback() async throws {
+        for code: URLError.Code in [.networkConnectionLost, .notConnectedToInternet, .timedOut, .cannotFindHost, .cancelled] {
+            let mock = mockTranslationHTTP { _ in throw URLError(code) }
+            for profile in [modelProfile(mock.url), .defaultDeepL(baseUrl: mock.url.absoluteString, apiKey: "key")] {
+                let errors = Locked<[LocalTranslationError]>([])
+                do {
+                    _ = try await LocalTranslationClient(session: mock.session).translateArticle(
+                        entryId: "e", title: nil, html: "<p>Test</p>", target: .content, language: .zhCN,
+                        config: .init(profiles: [profile]), onBatchFailed: { error in
+                            if let failure = error as? LocalTranslationError { errors.withValue { $0.append(failure) } }
+                        })
+                    XCTFail("Expected failure")
+                } catch is CancellationError {
+                    XCTAssertEqual(code, .cancelled)
+                } catch let error as LocalTranslationError {
+                    XCTAssertEqual(errors.withValue { $0 }, [error])
+                    switch (code, error) {
+                    case (.networkConnectionLost, .connectionInterrupted), (.notConnectedToInternet, .connectionInterrupted),
+                         (.timedOut, .requestTimedOut), (.cannotFindHost, .networkError): break
+                    default: XCTFail("Unexpected \(error) for \(code)")
+                    }
+                }
+            }
+        }
+        for type in ["text/event-stream", "application/json"] {
+            let mock = mockTranslationHTTP { _ in
+                .init(status: 200, contentType: type, body: "data: {\"choices\":[", streamError: .networkConnectionLost)
+            }
+            do {
+                _ = try await LocalTranslationClient(session: mock.session).translateSelection(
+                    text: "Test", language: .zhCN, config: .init(profiles: [modelProfile(mock.url)]))
+                XCTFail("Expected interrupted stream")
+            } catch LocalTranslationError.connectionInterrupted {}
+        }
+    }
+
+    func testMixedRoutesAndHTTPFailures() async throws {
+        let lost = mockTranslationHTTP { _ in throw URLError(.networkConnectionLost) }
+        let timeout = mockTranslationHTTP { _ in throw URLError(.timedOut) }
+        let unauthorized = mockTranslationHTTP { _ in .init(status: 401, contentType: "application/json", body: "{}") }
+        let offline = mockTranslationHTTP { _ in throw URLError(.notConnectedToInternet) }
+        for (index, urls) in [[unauthorized.url], [lost.url, timeout.url], [lost.url, unauthorized.url], [lost.url, offline.url]].enumerated() {
+            do {
+                _ = try await LocalTranslationClient(session: lost.session).translateSelection(
+                    text: "Test", language: .zhCN, config: .init(profiles: urls.map { modelProfile($0) }))
+                XCTFail("Expected failure")
+            } catch let error as LocalTranslationError {
+                switch (index, error) {
+                case (0, .httpError(401, _)), (1, .requestTimedOut), (2, .networkError), (3, .connectionInterrupted): break
+                default: XCTFail("Unexpected \(error) for \(index)")
+                }
+            }
+        }
+    }
+
+    func testOnlyMissingParagraphsCoalesceAndSelectiveFullCheckpoints() async throws {
+        let calls = Locked<[String]>([])
+        let checkpoints = Locked<[LocalTranslationBatch]>([])
+        let mock = mockTranslationHTTP { request in
+            let input = try modelInput(request)
+            calls.withValue { $0.append(input) }
+            return try modelReply(input)
+        }
+        let client = LocalTranslationClient(session: mock.session)
+        let config = LocalTranslationConfig(profiles: [modelProfile(mock.url)])
+        let html = (1...7).map { "<p>P\($0)</p>" }.joined()
+        let result = try await client.retranslateArticleMatches(
+            entryId: "e", title: nil, html: html, existingHTML: nil, target: .content,
+            language: .zhCN, config: config, matchTerm: "P2", maxConcurrency: 1,
+            onBatchesCompleted: { batches in checkpoints.withValue { $0 += batches } })
+        XCTAssertEqual(result.mode, .full)
+        XCTAssertEqual(checkpoints.withValue { $0.count }, 7)
+        let saved = checkpoints.withValue { $0.filter { ["P1", "P4", "P6"].contains($0.values[0]) } }
+        calls.withValue { $0.removeAll() }
+        let existing = PersistedEntryTranslation(entryId: "e", language: .zhCN, title: "旧标题", complete: true)
+        let snapshot = await client.restoredArticle(entryId: "e", title: "Original", html: html, target: .content,
+                                                     language: .zhCN, existing: existing, saved: saved)
+        XCTAssertEqual(snapshot.title, "旧标题")
+        XCTAssertEqual(snapshot.completedBatches, 3)
+        let resumed = try await client.translateArticle(entryId: "e", title: "Original", html: html, target: .content,
+            language: .zhCN, config: config, existing: existing, maxConcurrency: 1, saved: saved)
+        XCTAssertEqual(resumed.batchState?.completedBatches, 7)
+        XCTAssertEqual(calls.withValue { $0 }, ["P2", "P3", "<seg id=\"0\">P5</seg>\n<seg id=\"1\">P7</seg>"])
+        calls.withValue { $0.removeAll() }
+        let blocks = try await client.retranslateArticleMatches(
+            entryId: "e", title: nil, html: html, existingHTML: html, target: .content, language: .zhCN,
+            config: config, matchTerm: "P2", onBatchesCompleted: { _ in XCTFail("Blocks must not checkpoint") })
+        XCTAssertEqual(blocks.mode, .blocks)
+        XCTAssertEqual(calls.withValue { $0 }, ["P2"])
+    }
+
+    func testResumeAfterSelectiveInvalidationReusesNewlyTranslatedBatch() async throws {
+        let temp = try TempDirectory()
+        let store = try SQLiteStore(url: temp.url.appending(path: "resume.sqlite"))
+        try await store.applySyncDelta(makeDelta(entries: [summary("e")]))
+        let html = "<p>Update</p><p>Keep</p><p>Missing</p>"
+        let existing = "<p>旧译</p><p>保留</p><p>Missing</p>"
+        try await store.saveLocalTranslationBatches(entryId: "e", language: .zhCN, batches: [
+            .init(target: "content", sourceHash: LocalTranslationBatch.hash(["Update"]), values: ["旧译"]),
+            .init(target: "content", sourceHash: LocalTranslationBatch.hash(["Keep"]), values: ["保留"])
+        ])
+        let calls = Locked<[String]>([])
+        let mock = mockTranslationHTTP { request in
+            let input = try modelInput(request)
+            let first = calls.withValue { list in
+                let first = !list.contains(input)
+                list.append(input)
+                return first
+            }
+            if input == "Missing" && first { throw URLError(.timedOut) }
+            return try modelReply(input == "Update" ? "新译" : "补译")
+        }
+        let client = LocalTranslationClient(session: mock.session)
+        let config = LocalTranslationConfig(profiles: [modelProfile(mock.url)])
+        let matched = await client.matchingBatchHashes(title: nil, html: html, existingHTML: existing,
+                                                       matchTerm: "Update", selectedParagraphText: nil)
+        try await store.deleteLocalTranslationBatches(entryId: "e", language: .zhCN, target: "content", hashes: matched.body)
+        func resume() async throws -> GeneratedEntryTranslation {
+            let saved = try await store.localTranslationBatches(entryId: "e", language: .zhCN, target: .content)
+            return try await client.translateArticle(
+                entryId: "e", title: nil, html: html, target: .content, language: .zhCN, config: config,
+                force: false, maxConcurrency: 1, saved: saved, onBatchesCompleted: { batches in
+                    do {
+                        try await store.saveLocalTranslationBatches(entryId: "e", language: .zhCN, batches: batches)
+                    } catch {
+                        XCTFail(error.localizedDescription)
+                    }
+                })
+        }
+        let partial = try await resume()
+        XCTAssertEqual(partial.content, "<p>新译</p><p>保留</p><p>Missing</p>")
+        let finished = try await resume()
+        XCTAssertEqual(finished.content, "<p>新译</p><p>保留</p><p>补译</p>")
+        XCTAssertEqual(calls.withValue { $0 }, ["Update", "Missing", "Missing"])
+    }
+
+    func testPartialBlockRetranslationArchivesSuccessfulEditsAndKeepsOldBlocks() async throws {
+        let temp = try TempDirectory()
+        let url = temp.url.appending(path: "blocks.sqlite")
+        let store = try SQLiteStore(url: url)
+        try await store.applySyncDelta(makeDelta(entries: [summary("e")]))
+        let existing = PersistedEntryTranslation(entryId: "e", language: .zhCN, title: "标题",
+            content: "<p>旧一</p><p>旧二</p><p>未命中</p>", complete: true)
+        try await store.saveTranslation(existing)
+        let mock = mockTranslationHTTP { request in
+            let input = try modelInput(request)
+            if input == "Term two" { throw URLError(.timedOut) }
+            XCTAssertEqual(input, "Term one")
+            return try modelReply("新一")
+        }
+        let result = try await LocalTranslationClient(session: mock.session).retranslateArticleMatches(
+            entryId: "e", title: nil, html: "<p>Term one</p><p>Term two</p><p>Other</p>",
+            existingHTML: existing.content, target: .content, language: .zhCN,
+            config: .init(profiles: [modelProfile(mock.url)]), existing: existing, matchTerm: "Term")
+        XCTAssertEqual(result.mode, .blocks)
+        let batch = try XCTUnwrap(result.translation.batchState)
+        XCTAssertEqual(batch.completedBatches, 1)
+        XCTAssertEqual(batch.failedBatches.count, 1)
+        try await store.archiveLocalTranslation(.init(
+            entryId: "e", language: .zhCN, title: result.translation.title, content: result.translation.content,
+            complete: false, completedBatches: batch.completedBatches, totalBatches: batch.totalBatches), target: .content)
+        let reopened = try SQLiteStore(url: url)
+        let archived = try await reopened.loadTranslation(entryId: "e", language: .zhCN)
+        XCTAssertEqual(archived?.complete, true)
+        XCTAssertEqual(archived?.content, "<p>新一</p><p>旧二</p><p>未命中</p>")
+    }
+
+    func testServerWaitOnlyAcceptsCurrentTargetChangesOrNonregressingPartial() {
+        func result(_ title: String = "old", _ content: String = "rss", _ full: String = "full",
+                    complete: Bool = true, count: Int = 4) -> PersistedEntryTranslation {
+            .init(entryId: "e", language: .zhCN, title: title, content: content, readabilityContent: full,
+                  complete: complete, completedBatches: count, totalBatches: 4)
+        }
+        func evaluate(_ saved: PersistedEntryTranslation, _ target: TranslationTarget = .content,
+                      change: Bool = true, runCompleted: Int? = nil) -> TranslationRecovery.ServerResult {
+            TranslationRecovery.serverResult(saved, target: target, previous: result(), requireChange: change,
+                                             completed: 2, runCompleted: runCompleted)
+        }
+        XCTAssertEqual(evaluate(result(), change: false), .complete)
+        XCTAssertEqual(evaluate(result()), .unchanged)
+        XCTAssertEqual(evaluate(result("new")), .complete)
+        XCTAssertEqual(evaluate(result("old", "new"), .readabilityContent), .unchanged)
+        XCTAssertEqual(evaluate(result("old", "rss", "new"), .readabilityContent), .complete)
+        XCTAssertEqual(evaluate(result(complete: false, count: 0)), .partial)
+        XCTAssertEqual(evaluate(result(complete: false, count: 1)), .partial)
+        XCTAssertEqual(evaluate(result(complete: false, count: 3)), .partial)
+        for change in [false, true] {
+            XCTAssertEqual(evaluate(result(complete: false, count: 1), change: change, runCompleted: 1), .partial)
+            XCTAssertEqual(evaluate(result(complete: false, count: 2), change: change, runCompleted: 3), .ignore)
+            XCTAssertEqual(evaluate(result(complete: false, count: 3), change: change, runCompleted: 2), .partial)
+        }
+        XCTAssertEqual(evaluate(result(complete: false, count: 1), change: false), .ignore)
+        XCTAssertEqual(evaluate(result(complete: false, count: 2), change: false), .partial)
+        XCTAssertEqual(evaluate(result(complete: false, count: 3), change: false), .partial)
+    }
+
+    func testResumeAndServerWaitConditions() {
+        func resume(_ failures: [LocalTranslationError], background: Bool = false, user: Bool = true,
+                    active: Bool = true, online: Bool = true, same: Bool = true) -> Bool {
+            TranslationRecovery.canResume(failures: failures, enteredBackground: background, userInitiated: user,
+                                          active: active, online: online, sameContext: same)
+        }
+        let loss = LocalTranslationError.connectionInterrupted("lost")
+        let timeout = LocalTranslationError.requestTimedOut("timeout")
+        for failures in [[timeout], [loss], [loss, timeout]] {
+            XCTAssertFalse(resume(failures, background: false))
+            XCTAssertTrue(resume(failures, background: true))
+        }
+        XCTAssertFalse(resume([], background: true))
+        XCTAssertFalse(resume([timeout], background: true, user: false))
+        XCTAssertFalse(resume([timeout], background: true, active: false))
+        XCTAssertFalse(resume([timeout], background: true, online: false))
+        XCTAssertFalse(resume([timeout], background: true, same: false))
+        for other: LocalTranslationError in [.httpError(status: 401, message: ""), .networkError(""), .invalidResponse("")] {
+            XCTAssertFalse(resume([timeout, other], background: true))
+        }
+        for background in [true, false] {
+            XCTAssertTrue(TranslationRecovery.shouldWaitForServer(code: .timedOut, enteredBackground: background))
+            for code: URLError.Code in [.networkConnectionLost, .notConnectedToInternet] {
+                XCTAssertEqual(TranslationRecovery.shouldWaitForServer(code: code, enteredBackground: background), background)
+            }
+            XCTAssertFalse(TranslationRecovery.shouldWaitForServer(code: .cannotConnectToHost, enteredBackground: background))
+            XCTAssertFalse(TranslationRecovery.shouldWaitForServer(code: nil, enteredBackground: background))
+        }
+    }
 }

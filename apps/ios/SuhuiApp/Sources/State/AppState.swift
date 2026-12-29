@@ -31,6 +31,7 @@ final class AppState {
     private let keychain = KeychainCredentialsStore(service: "io.suhui.ios")
     private let translationConfigStore = KeychainTranslationConfigStore(service: "io.suhui.ios", account: "local-translation-config")
     private let translationGlossaryStore = UserDefaultsTranslationGlossaryStore()
+    let translationBackground = TranslationBackgroundExecution()
     let localTranslationClient = LocalTranslationClient()
     private(set) var localTranslationConfig = LocalTranslationConfig()
     private(set) var translationGlossaryEntries: [TranslationGlossaryEntry] = []
@@ -1373,7 +1374,7 @@ final class AppState {
         case let SuhuiAPIError.httpError(403, code, message):
             forbiddenMessage(code) ?? forbiddenMessage(message) ?? message ?? "服务器返回 HTTP 403。"
         case let SuhuiAPIError.httpError(status, _, message): message ?? "服务器返回 HTTP \(status)。"
-        case let SuhuiAPIError.networkError(message), let SuhuiAPIError.decodingError(message): message
+        case let SuhuiAPIError.networkError(message, _), let SuhuiAPIError.decodingError(message): message
         case let error as LocalTranslationError: error.localizedDescription
         case let error as OfflineDictionaryError: error.localizedDescription
         case let error as XSourceURLError: error.localizedDescription

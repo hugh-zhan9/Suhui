@@ -6,7 +6,7 @@ public enum SuhuiAPIError: Error, Sendable, Equatable {
     case forbidden(String)
     case httpError(statusCode: Int, code: String?, message: String?)
     case decodingError(String)
-    case networkError(String)
+    case networkError(String, code: URLError.Code? = nil)
 }
 
 public struct EndpointProbeResult: Sendable, Equatable {
@@ -671,7 +671,7 @@ public struct SuhuiAPIClient: Sendable {
             (bytes, response) = try await session.data(for: request)
         } catch {
             try Task.checkCancellation()
-            throw SuhuiAPIError.networkError(error.localizedDescription)
+            throw SuhuiAPIError.networkError(error.localizedDescription, code: (error as? URLError)?.code)
         }
         try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse else {

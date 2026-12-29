@@ -6,6 +6,7 @@ import UIKit
 struct EntryReaderView: View {
     @Environment(AppState.self) private var state
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
     @State private var entryID: String
     let navigationIDs: [String]
@@ -42,7 +43,51 @@ struct EntryReaderView: View {
     @State private var mode: ReaderPreferences.TranslationDisplayMode?
     @State private var translation: PersistedEntryTranslation?
     @State private var showTranslation = true
-    @State private var translationRequest: String?
+    private struct TranslationContext: Equatable {
+        let entry: String
+        let language: TranslationLanguage
+        let target: TranslationTarget
+        let session: UUID
+        let mode: TranslationExecutionMode
+    }
+
+    private var translationContext: TranslationContext {
+        .init(entry: entryID, language: selectedLanguage, target: target, session: state.sessionID,
+              mode: state.localTranslationConfig.executionMode)
+    }
+
+    private struct SelectionRetry {
+        let term: String
+        let paragraph: String?
+    }
+
+    @MainActor
+    private final class TranslationRun {
+        let id = UUID().uuidString
+        let context: TranslationContext
+        let userInitiated: Bool
+        let previous: PersistedEntryTranslation?
+        let requireChange: Bool
+        var enteredBackground = false
+        var paused = false
+        var failures: [Error] = []
+        var writeError: String?
+        var serverProgress: PersistedEntryTranslation?
+
+        init(context: TranslationContext, userInitiated: Bool, previous: PersistedEntryTranslation?, requireChange: Bool) {
+            self.context = context
+            self.userInitiated = userInitiated
+            self.previous = previous
+            self.requireChange = requireChange
+        }
+    }
+
+    @State private var activeRun: TranslationRun?
+    @State private var pendingResume: TranslationRun?
+    @State private var serverWait: TranslationRun?
+    @State private var retrySelection: SelectionRetry?
+    @State private var pausedTranslation = false
+    @State private var serverLookup: Task<Void, Never>?
     @State private var translationTask: Task<Void, Never>?
     @State private var translateNewLanguage = false
     @State private var translationError: String?
@@ -644,17 +689,32 @@ struct EntryReaderView: View {
         .task(id: vocabEchoTaskKey) {
             await computeVocabEchoTargets()
         }
-        .task(id: [detail?.id ?? "", selectedLanguage.rawValue, target.rawValue, String(state.canUseServer)]) {
+        .onChange(of: state.sessionID) { _, _ in resetTranslation() }
+        .onChange(of: state.localTranslationConfig.executionMode) { _, _ in resetTranslation() }
+        .onChange(of: selectedLanguage) { _, _ in resetTranslation() }
+        .task(id: [detail?.id ?? "", selectedLanguage.rawValue, target.rawValue, state.sessionID.uuidString,
+                   state.localTranslationConfig.executionMode.rawValue, String(state.canUseServer)]) {
             if detail != nil {
                 let startIfMissing = translateNewLanguage
                 translateNewLanguage = false
                 await restoreTranslation(startIfMissing: startIfMissing)
             }
         }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { activeRun?.enteredBackground = true }
+            if phase == .active {
+                resumeIfReady()
+                checkServerResult()
+            }
+        }
+        .onChange(of: state.isOnline) { _, online in
+            if online { resumeIfReady() }
+        }
+        .onChange(of: state.sseConnected) { _, connected in
+            if connected { checkServerResult() }
+        }
         .onChange(of: state.latestTranslationProgress) { _, progress in
-            guard let progress, progress.entryId == entryID, progress.language == selectedLanguage,
-                  progress.requestId == translationRequest, progress.translation.batchState?.target == target else { return }
-            translation = snapshot(progress.translation)
+            if let progress { receiveServerProgress(progress) }
         }
         .onChange(of: showingTranslationConfig) { wasPresented, isPresented in
             if wasPresented && !isPresented &&
@@ -667,8 +727,7 @@ struct EntryReaderView: View {
         .onDisappear {
             xRepliesCacheTask?.cancel()
             xRepliesCacheTask = nil
-            translationTask?.cancel()
-            translationTask = nil
+            cancelTranslation()
             copiedToastTask?.cancel()
             copiedToastTask = nil
             cancelVideoDownload()
@@ -708,7 +767,7 @@ struct EntryReaderView: View {
                     .accessibilityLabel("翻译")
             } else {
                 tool("翻译", icon: "globe") { startTranslation() }
-                    .disabled(translationRequest != nil)
+                    .disabled(activeRun != nil)
                     .contextMenu { translationMenu }
             }
             tool("笔记与高亮", icon: "note.text") {
@@ -849,9 +908,9 @@ struct EntryReaderView: View {
         Button("纠正译法…", systemImage: "character.book.closed") {
             correctionDraft = CorrectionDraft(quote: "", paragraphText: nil)
         }
-        .disabled(translationRequest != nil)
+        .disabled(activeRun != nil)
         Button("重新翻译全文", systemImage: "arrow.clockwise") { startTranslation(force: true) }
-            .disabled(translationRequest != nil)
+            .disabled(activeRun != nil)
         Button("隐藏译文", systemImage: "eye.slash") {
             showTranslation = false
             translationError = nil
@@ -865,18 +924,17 @@ struct EntryReaderView: View {
     }
 
     @ViewBuilder private var translationStatus: some View {
-        if showTranslation && (translationRequest != nil || translationError != nil || translationNotice != nil || translation?.complete == false) {
+        if showTranslation && (activeRun != nil || translationError != nil || translationNotice != nil || translation?.complete == false) {
             let p = state.preferences.palette
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
-                    if translationRequest != nil { ProgressView().controlSize(.small) }
-                    if let total = translation?.totalBatches, total > 0, translationRequest != nil || translation?.complete == false {
+                    if activeRun != nil { ProgressView().controlSize(.small) }
+                    if let total = translation?.totalBatches, total > 0, activeRun != nil || translation?.complete == false {
                         Text("\(translation?.completedBatches ?? 0) / \(total)").monospacedDigit()
-                    } else if translationRequest != nil {
+                    } else if activeRun != nil {
                         Text("正在翻译")
-                    } else if let translationNotice {
-                        Text(translationNotice).foregroundStyle(.secondary)
                     }
+                    if let translationNotice { Text(translationNotice).foregroundStyle(.secondary) }
                     Spacer(minLength: 0)
                     ForEach(ReaderPreferences.TranslationDisplayMode.allCases, id: \.self) { display in
                         Button(display.label) { mode = display }
@@ -885,7 +943,7 @@ struct EntryReaderView: View {
                             .background(translationMode == display ? p.accent.opacity(0.16) : .clear, in: .capsule)
                     }
                     Button("关闭提示", systemImage: "xmark") {
-                        if translationRequest == nil && translationError == nil && translation?.complete != false {
+                        if activeRun == nil && translationError == nil && translation?.complete != false {
                             translationNotice = nil
                         } else {
                             showTranslation = false
@@ -898,15 +956,18 @@ struct EntryReaderView: View {
                     HStack(spacing: 12) {
                         Button("复制错误", systemImage: "doc.on.doc") { UIPasteboard.general.string = translationError }
                         Button("重试", systemImage: "arrow.clockwise") {
-                            startTranslation()
+                            retryTranslation()
                         }
-                        .disabled(translationRequest != nil)
+                        .disabled(activeRun != nil)
                         Button("配置线路", systemImage: "slider.horizontal.3") {
                             showingTranslationConfig = true
                         }
                     }
-                } else if translation?.complete == false, translationRequest == nil {
-                    Button("继续翻译", systemImage: "play") { startTranslation() }
+                } else if activeRun == nil && (translation?.complete == false || pausedTranslation ||
+                                                       serverWait?.requireChange == false) {
+                    Button("继续翻译", systemImage: "play") {
+                        if pausedTranslation { retryTranslation() } else { startTranslation() }
+                    }
                 }
             }
             .font(.footnote).padding(.horizontal, 12).padding(.vertical, 8)
@@ -1048,157 +1109,364 @@ struct EntryReaderView: View {
         selectSource(full: highlight.source == "readability", highlight: highlight)
     }
 
-    private func resetTranslation() {
+    private func cancelTranslation() {
         translationTask?.cancel()
-        translationTask = nil
+        serverLookup?.cancel()
+        serverLookup = nil
+        if let run = activeRun { state.translationBackground.end(run.id, success: false) }
+        activeRun = nil
+        pendingResume = nil
+        if serverWait != nil, translationNotice == "等待服务端结果" || translationNotice == "服务端可能仍在处理" {
+            translationNotice = nil
+        }
+        serverWait = nil
+    }
+
+    private func resetTranslation() {
+        cancelTranslation()
+        retrySelection = nil
+        pausedTranslation = false
         translation = nil
-        translationRequest = nil
         translationError = nil
         translationNotice = nil
         showTranslation = true
+    }
+
+    private func sourceHTML(_ detail: EntryDetail) -> String {
+        showingFullText ? (fullText ?? "")
+            : ((detail.content?.allSatisfy(\.isWhitespace) == false ? detail.content : detail.description) ?? "")
     }
 
     private func restoreTranslation(startIfMissing: Bool) async {
-        let id = entryID
-        let language = selectedLanguage
-        let target = target
-        let session = state.sessionID
-        guard let store = state.sqliteStore, translationRequest == nil else { return }
-        let useServer = state.localTranslationConfig.executionMode == .server
-        let client = useServer && state.canUseServer && state.capabilities?.translation == true ? state.apiClient : nil
+        let context = translationContext
         let previous = translation
-        async let remote = client?.getPersistedTranslation(entryId: id, language: language, target: target)
+        func current() -> Bool {
+            !Task.isCancelled && context == translationContext && activeRun == nil && serverWait == nil &&
+                pendingResume == nil && !pausedTranslation
+        }
+        guard let store = state.sqliteStore, let detail, current() else { return }
+        await translationTask?.value
+        guard current(), translation == previous else { return }
+        let client = context.mode == .server && state.canUseServer && state.capabilities?.translation == true
+            ? state.apiClient : nil
+        async let remote = client?.getPersistedTranslation(entryId: context.entry, language: context.language, target: context.target)
         do {
-            let cached = try await store.loadTranslation(entryId: id, language: language)
-            guard !Task.isCancelled, id == entryID, language == selectedLanguage, target == self.target,
-                  translationRequest == nil, translation == previous else { return }
+            let cached = try await store.loadTranslation(entryId: context.entry, language: context.language)
+            guard current(), translation == previous else { return }
+            if context.mode == .local {
+                let saved = try await store.localTranslationBatches(entryId: context.entry, language: context.language,
+                                                                    target: context.target)
+                guard current(), translation == previous else { return }
+                if saved.contains(where: { $0.target == context.target.rawValue }) {
+                    let restored = await state.localTranslationClient.restoredArticle(
+                        entryId: context.entry, title: detail.title, html: sourceHTML(detail), target: context.target,
+                        language: context.language, existing: cached, saved: saved)
+                    guard current(), translation == previous else { return }
+                    translation = restored
+                    if startIfMissing { startTranslation(force: false) }
+                    return
+                }
+            }
             translation = cached
             if client != nil {
                 let saved = try await remote
-                guard !Task.isCancelled, id == entryID, language == selectedLanguage, target == self.target,
-                      session == state.sessionID, translationRequest == nil, translation == cached else { return }
+                guard current(), translation == cached else { return }
                 translation = saved
-                if let saved { try await store.saveTranslation(saved) }
+                if let saved { try await store.saveServerTranslation(saved, target: context.target) }
             }
-            if startIfMissing && translatedHTML == nil { startTranslation() }
+            if current(), startIfMissing, translatedHTML == nil { startTranslation() }
         } catch SuhuiAPIError.networkError {
             // Keep the SQLite translation visible when the server is unreachable.
         } catch {
-            if !Task.isCancelled, id == entryID, language == selectedLanguage, target == self.target {
-                translationError = AppState.message(for: error)
-            }
+            if current() { translationError = AppState.message(for: error) }
         }
     }
 
-    private func startTranslation(force: Bool = false) {
+    private func retryTranslation() {
+        if let selection = retrySelection {
+            startSelectiveRetranslation(matchTerm: selection.term, paragraphText: selection.paragraph)
+        } else {
+            startTranslation()
+        }
+    }
+
+    private func startSelectiveRetranslation(matchTerm: String, paragraphText: String?) {
+        startTranslation(selection: SelectionRetry(term: matchTerm, paragraph: paragraphText))
+    }
+
+    private func startTranslation(force: Bool = false, selection: SelectionRetry? = nil, userInitiated: Bool = true) {
         showTranslation = true
-        guard translationRequest == nil else { return }
-        let localConfig = state.localTranslationConfig
-
-        if localConfig.executionMode == .local {
-            guard let detail else { return }
-            guard localConfig.isLocallyConfigured else {
-                translationError = "本机翻译尚未配置，请先添加并启用模型与 API Key。"
-                return
-            }
-            let request = UUID().uuidString
-            let id = entryID
-            let language = selectedLanguage
-            let target = target
-            let session = state.sessionID
-            let sourceHTML = showingFullText
-                ? (fullText ?? "")
-                : ((detail.content?.allSatisfy(\.isWhitespace) == false ? detail.content : detail.description) ?? "")
-            let sourceTitle = detail.title
-            let feedId = detail.feedId
-            let category = state.subscriptionCategory(feedId: feedId)
-            let glossaryEntries = state.translationGlossaryEntries
-            let existing = translation
-            let client = state.localTranslationClient
-
-            translationRequest = request
-            translationError = nil
-            translationNotice = nil
-            translationTask?.cancel()
-            translationTask = Task {
-                defer {
-                    if translationRequest == request {
-                        translationRequest = nil
-                        translationTask = nil
-                    }
-                }
-                do {
-                    let generated = try await client.translateArticle(
-                        entryId: id,
-                        title: sourceTitle,
-                        html: sourceHTML,
-                        target: target,
-                        language: language,
-                        config: localConfig,
-                        existing: existing,
-                        force: force,
-                        feedId: feedId,
-                        category: category,
-                        articleTitle: sourceTitle,
-                        glossaryEntries: glossaryEntries,
-                        onProgress: { progress in
-                            await MainActor.run {
-                                guard session == state.sessionID, translationRequest == request else { return }
-                                translation = snapshot(progress)
-                            }
-                        }
-                    )
-                    guard !Task.isCancelled, session == state.sessionID, translationRequest == request else { return }
-                    let result = snapshot(generated)
-                    translation = result
-                    try await state.sqliteStore?.saveTranslation(result)
-                    if let failures = generated.batchState?.failedBatches, !failures.isEmpty {
-                        translationError = formatBatchFailures(failures)
-                    }
-                } catch is CancellationError {
-                    return
-                } catch {
-                    if translationRequest == request { translationError = AppState.message(for: error) }
-                }
-            }
+        guard activeRun == nil, let detail else { return }
+        let config = state.localTranslationConfig
+        let local = config.executionMode == .local
+        retrySelection = selection
+        pendingResume = nil
+        pausedTranslation = false
+        translationError = nil
+        translationNotice = nil
+        if local && !config.isLocallyConfigured {
+            translationError = (selection == nil ? "" : "已保存术语，但") + "本机翻译尚未配置，请先添加并启用模型与 API Key。"
             return
         }
-
-        guard state.canUseServer else {
+        guard local || state.canUseServer else {
             translationError = AppError.offline.localizedDescription
             return
         }
-        let request = UUID().uuidString
-        let id = entryID
-        let language = selectedLanguage
-        let target = target
-        let session = state.sessionID
-        translationRequest = request
-        translationError = nil
-        translationNotice = nil
-        translationTask?.cancel()
+        guard let store = state.sqliteStore else {
+            translationError = AppError.disconnected.localizedDescription
+            return
+        }
+
+        serverLookup?.cancel()
+        serverLookup = nil
+        serverWait = nil
+        let run = TranslationRun(context: translationContext, userInitiated: userInitiated, previous: translation,
+                                 requireChange: force || selection != nil)
+        activeRun = run
+        state.translationBackground.begin(run.id, local: local, userInitiated: userInitiated) {
+            guard activeRun === run else { return }
+            run.paused = true
+            translationTask?.cancel()
+            pausedTranslation = true
+            translationError = nil
+            translationNotice = "翻译已暂停，可继续翻译"
+        }
+        let previousTask = translationTask
         translationTask = Task {
+            // A cancelled predecessor may still be draining successful batches.
+            await previousTask?.value
+            var succeeded = false
             defer {
-                if translationRequest == request {
-                    translationRequest = nil
+                state.translationBackground.end(run.id, success: succeeded)
+                if activeRun === run {
+                    activeRun = nil
                     translationTask = nil
+                    if serverWait === run {
+                        checkServerResult()
+                        if let progress = run.serverProgress, progress.complete { finishServerWait(run, result: progress) }
+                    }
+                    if let writeError = run.writeError {
+                        translationError = [translationError, writeError].compactMap { $0 }.joined(separator: "\n")
+                    }
+                    if local, !Task.isCancelled, !run.paused, run.userInitiated, !run.failures.isEmpty {
+                        pendingResume = run
+                        resumeIfReady()
+                    }
                 }
             }
+            guard !Task.isCancelled, activeRun === run, run.context == translationContext else { return }
             do {
-                let generated = try await state.requireClient().generateTranslation(entryId: id, language: language,
-                                                                                    withContent: true, target: target,
-                                                                                    force: force, requestId: request)
-                guard !Task.isCancelled, session == state.sessionID, translationRequest == request else { return }
-                let result = snapshot(generated)
-                translation = result
-                try await state.sqliteStore?.saveTranslation(result)
-                if let failures = generated.batchState?.failedBatches, !failures.isEmpty {
+                let result: RetranslateEntryMatchesResult
+                if local {
+                    result = try await translateLocally(run, detail: detail, config: config, store: store,
+                                                        force: force, selection: selection)
+                } else {
+                    do {
+                        result = try await translateOnServer(run, force: force, selection: selection)
+                    } catch SuhuiAPIError.networkError(_, let code) where TranslationRecovery.shouldWaitForServer(
+                        code: code, enteredBackground: run.enteredBackground
+                    ) {
+                        guard !Task.isCancelled, activeRun === run, run.context == translationContext else { return }
+                        serverWait = run
+                        translationNotice = "等待服务端结果"
+                        return
+                    }
+                }
+                guard !Task.isCancelled, activeRun === run, run.context == translationContext else { return }
+                let persisted = snapshot(result.translation)
+                translation = persisted
+                if let failures = result.translation.batchState?.failedBatches, !failures.isEmpty {
                     translationError = formatBatchFailures(failures)
+                }
+                if local {
+                    // Failed blocks still contain the previous translation.
+                    if result.mode == .blocks || (persisted.complete && result.mode != .none) {
+                        try await store.archiveLocalTranslation(persisted, target: run.context.target)
+                    }
+                } else {
+                    run.serverProgress = persisted
+                    try await store.saveServerTranslation(persisted, target: run.context.target)
+                }
+                guard !Task.isCancelled, activeRun === run, run.context == translationContext else { return }
+                succeeded = persisted.complete
+                if let selection, succeeded {
+                    switch result.mode {
+                    case .none: translationNotice = "已保存术语「\(selection.term)」（当前文章未匹配到需重译的段落）"
+                    case .full: translationNotice = "已保存术语并重译全文"
+                    case .blocks, .batches: translationNotice = "已保存术语并重译 \(result.matchedBatches) 处匹配段落"
+                    }
                 }
             } catch is CancellationError {
                 return
             } catch {
-                if translationRequest == request { translationError = AppState.message(for: error) }
+                if !Task.isCancelled, activeRun === run, run.context == translationContext {
+                    translationError = AppState.message(for: error)
+                }
+            }
+        }
+    }
+
+    private func translateLocally(
+        _ run: TranslationRun, detail: EntryDetail, config: LocalTranslationConfig, store: SQLiteStore,
+        force: Bool, selection: SelectionRetry?
+    ) async throws -> RetranslateEntryMatchesResult {
+        let context = run.context
+        let id = context.entry
+        let language = context.language
+        let target = context.target
+        let html = sourceHTML(detail)
+        let client = state.localTranslationClient
+        let category = state.subscriptionCategory(feedId: detail.feedId)
+        let glossary = state.translationGlossaryEntries
+        let saved: [LocalTranslationBatch]
+        if force {
+            try await store.deleteLocalTranslationBatches(entryId: id, language: language, target: target)
+            saved = []
+        } else {
+            saved = try await store.localTranslationBatches(entryId: id, language: language, target: target)
+        }
+        try Task.checkCancellation()
+        let save: @Sendable ([LocalTranslationBatch]) async -> Void = { batches in
+            guard await state.sessionID == context.session else { return }
+            do {
+                try await store.saveLocalTranslationBatches(entryId: id, language: language, batches: batches)
+            } catch {
+                await MainActor.run {
+                    if run.writeError == nil { run.writeError = AppState.message(for: error) }
+                }
+            }
+        }
+        let failed: @Sendable (Error) async -> Void = { error in
+            await MainActor.run { run.failures.append(error) }
+        }
+        let progress: @Sendable (GeneratedEntryTranslation) async -> Void = { generated in
+            await MainActor.run {
+                guard activeRun === run, context == translationContext else { return }
+                translation = snapshot(generated)
+                if let batch = generated.batchState {
+                    state.translationBackground.updateProgress(run.id, completed: batch.completedBatches, total: batch.totalBatches)
+                }
+            }
+        }
+        var remaining = saved
+        var existing = run.previous
+        if let selection {
+            if !saved.contains(where: { $0.target == target.rawValue }) {
+                return try await client.retranslateArticleMatches(
+                    entryId: id, title: detail.title, html: html, existingHTML: translatedHTML, target: target,
+                    language: language, config: config, existing: existing, matchTerm: selection.term,
+                    selectedParagraphText: selection.paragraph, feedId: detail.feedId, category: category,
+                    articleTitle: detail.title, glossaryEntries: glossary, onBatchesCompleted: save,
+                    onBatchFailed: failed, onProgress: progress)
+            }
+            let matched = await client.matchingBatchHashes(title: detail.title, html: html, existingHTML: translatedHTML,
+                matchTerm: selection.term, selectedParagraphText: selection.paragraph)
+            try Task.checkCancellation()
+            try await store.deleteLocalTranslationBatches(entryId: id, language: language, target: "title", hashes: matched.title)
+            try await store.deleteLocalTranslationBatches(entryId: id, language: language, target: target.rawValue, hashes: matched.body)
+            if activeRun === run { retrySelection = nil }
+            remaining.removeAll { ($0.target == "title" ? matched.title : matched.body).contains($0.sourceHash) }
+            if !matched.title.isEmpty { existing = nil }
+        }
+        try Task.checkCancellation()
+        let generated = try await client.translateArticle(
+            entryId: id, title: detail.title, html: html, target: target, language: language, config: config,
+            existing: existing, force: force, feedId: detail.feedId, category: category, articleTitle: detail.title,
+            glossaryEntries: glossary, saved: remaining, onBatchesCompleted: save, onBatchFailed: failed, onProgress: progress)
+        return .init(translation: generated, matchedBatches: generated.batchState?.completedBatches ?? 0, mode: .full)
+    }
+
+    private func resumeIfReady() {
+        guard let run = pendingResume, activeRun == nil else { return }
+        let active = UIApplication.shared.applicationState == .active
+        if TranslationRecovery.canResume(failures: run.failures, enteredBackground: run.enteredBackground,
+            userInitiated: run.userInitiated, active: active, online: state.isOnline, sameContext: run.context == translationContext) {
+            pendingResume = nil
+            startTranslation(userInitiated: false)
+            activeRun?.writeError = run.writeError
+        } else if active && state.isOnline {
+            pendingResume = nil
+        }
+    }
+
+    private func translateOnServer(
+        _ run: TranslationRun, force: Bool, selection: SelectionRetry?
+    ) async throws -> RetranslateEntryMatchesResult {
+        let context = run.context
+        let client = try state.requireClient()
+        if let selection {
+            let input = RetranslateEntryMatchesInput(requestId: run.id, entryId: context.entry, language: context.language,
+                target: context.target, matchTerm: selection.term, selectedParagraphText: selection.paragraph)
+            return try await client.retranslateEntryMatches(entryId: context.entry, input: input)
+        }
+        let generated = try await client.generateTranslation(entryId: context.entry, language: context.language,
+            withContent: true, target: context.target, force: force, requestId: run.id)
+        return .init(translation: generated, matchedBatches: 0, mode: .full)
+    }
+
+    private func receiveServerProgress(_ progress: TranslationProgressEvent) {
+        guard let run = serverWait ?? activeRun, run.context == translationContext, run.context.mode == .server,
+              progress.entryId == entryID, progress.language == selectedLanguage, progress.requestId == run.id else { return }
+        guard let batch = progress.translation.batchState else {
+            if serverWait === run { checkServerResult() }
+            return
+        }
+        guard batch.target == target else { return }
+        let result = snapshot(progress.translation)
+        guard (result.completedBatches ?? 0) >= (run.serverProgress?.completedBatches ?? 0) else { return }
+        run.serverProgress = result
+        translation = result
+        if serverWait === run && result.complete { finishServerWait(run, result: result) }
+    }
+
+    private func checkServerResult() {
+        guard let run = serverWait, run.context == translationContext, let client = state.apiClient else { return }
+        let context = run.context
+        serverLookup?.cancel()
+        serverLookup = Task {
+            do {
+                let saved = try await client.getPersistedTranslation(entryId: context.entry, language: context.language,
+                                                                     target: context.target)
+                guard !Task.isCancelled, serverWait === run, context == translationContext, let saved else { return }
+                switch TranslationRecovery.serverResult(saved, target: context.target, previous: run.previous,
+                    requireChange: run.requireChange, completed: translation?.completedBatches ?? 0,
+                    runCompleted: run.serverProgress?.completedBatches) {
+                case .complete:
+                    finishServerWait(run, result: saved)
+                case .unchanged:
+                    translationNotice = "服务端可能仍在处理"
+                case .partial:
+                    run.serverProgress = saved
+                    translation = saved
+                case .ignore:
+                    break
+                }
+            } catch is CancellationError {
+                return
+            } catch SuhuiAPIError.networkError {
+                // Keep waiting for SSE or the next foreground/reconnect event.
+            } catch {
+                if serverWait === run, context == translationContext { translationError = AppState.message(for: error) }
+            }
+        }
+    }
+
+    private func finishServerWait(_ run: TranslationRun, result: PersistedEntryTranslation) {
+        guard serverWait === run, let store = state.sqliteStore else { return }
+        serverWait = nil
+        serverLookup?.cancel()
+        serverLookup = nil
+        translationNotice = nil
+        translationError = nil
+        translation = result
+        translationTask = Task {
+            guard !Task.isCancelled, run.context == translationContext else { return }
+            do {
+                try await store.saveServerTranslation(result, target: run.context.target)
+            } catch {
+                if !Task.isCancelled, run.context == translationContext, activeRun == nil {
+                    translationError = AppState.message(for: error)
+                }
             }
         }
     }
@@ -1223,134 +1491,6 @@ struct EntryReaderView: View {
         }
 
         startSelectiveRetranslation(matchTerm: input.source, paragraphText: paragraphText)
-    }
-
-    private func startSelectiveRetranslation(matchTerm: String, paragraphText: String?) {
-        showTranslation = true
-        guard translationRequest == nil, let detail else { return }
-        let localConfig = state.localTranslationConfig
-        let request = UUID().uuidString
-        let id = entryID
-        let language = selectedLanguage
-        let target = target
-        let session = state.sessionID
-        let currentTranslatedHTML = translatedHTML
-
-        if localConfig.executionMode == .local {
-            guard localConfig.isLocallyConfigured else {
-                translationError = "已保存术语，但本机翻译尚未配置，请先添加并启用模型与 API Key。"
-                return
-            }
-            let sourceHTML = showingFullText
-                ? (fullText ?? "")
-                : ((detail.content?.allSatisfy(\.isWhitespace) == false ? detail.content : detail.description) ?? "")
-            let sourceTitle = detail.title
-            let feedId = detail.feedId
-            let category = state.subscriptionCategory(feedId: feedId)
-            let glossaryEntries = state.translationGlossaryEntries
-            let existing = translation
-            let client = state.localTranslationClient
-
-            translationRequest = request
-            translationError = nil
-            translationNotice = nil
-            translationTask?.cancel()
-            translationTask = Task {
-                defer {
-                    if translationRequest == request {
-                        translationRequest = nil
-                        translationTask = nil
-                    }
-                }
-                do {
-                    let result = try await client.retranslateArticleMatches(
-                        entryId: id,
-                        title: sourceTitle,
-                        html: sourceHTML,
-                        existingHTML: currentTranslatedHTML,
-                        target: target,
-                        language: language,
-                        config: localConfig,
-                        existing: existing,
-                        matchTerm: matchTerm,
-                        selectedParagraphText: paragraphText,
-                        feedId: feedId,
-                        category: category,
-                        articleTitle: sourceTitle,
-                        glossaryEntries: glossaryEntries,
-                        onProgress: { progress in
-                            await MainActor.run {
-                                guard session == state.sessionID, translationRequest == request else { return }
-                                translation = snapshot(progress)
-                            }
-                        }
-                    )
-                    guard !Task.isCancelled, session == state.sessionID, translationRequest == request else { return }
-                    let persisted = snapshot(result.translation)
-                    translation = persisted
-                    try await state.sqliteStore?.saveTranslation(persisted)
-                    if let failures = result.translation.batchState?.failedBatches, !failures.isEmpty {
-                        translationError = formatBatchFailures(failures)
-                    } else if result.mode == .none {
-                        translationNotice = "已保存术语「\(matchTerm)」（当前文章未匹配到需重译的段落）"
-                    } else if result.mode == .full {
-                        translationNotice = "已保存术语并重译全文"
-                    } else {
-                        translationNotice = "已保存术语并重译 \(result.matchedBatches) 处匹配段落"
-                    }
-                } catch is CancellationError {
-                    return
-                } catch {
-                    if translationRequest == request { translationError = AppState.message(for: error) }
-                }
-            }
-            return
-        }
-
-        guard state.canUseServer else {
-            translationError = AppError.offline.localizedDescription
-            return
-        }
-        let payload = RetranslateEntryMatchesInput(
-            requestId: request,
-            entryId: id,
-            language: language,
-            target: target,
-            matchTerm: matchTerm,
-            selectedParagraphText: paragraphText
-        )
-        translationRequest = request
-        translationError = nil
-        translationNotice = nil
-        translationTask?.cancel()
-        translationTask = Task {
-            defer {
-                if translationRequest == request {
-                    translationRequest = nil
-                    translationTask = nil
-                }
-            }
-            do {
-                let result = try await state.requireClient().retranslateEntryMatches(entryId: id, input: payload)
-                guard !Task.isCancelled, session == state.sessionID, translationRequest == request else { return }
-                let persisted = snapshot(result.translation)
-                translation = persisted
-                try await state.sqliteStore?.saveTranslation(persisted)
-                if let failures = result.translation.batchState?.failedBatches, !failures.isEmpty {
-                    translationError = formatBatchFailures(failures)
-                } else if result.mode == .none {
-                    translationNotice = "已保存术语「\(matchTerm)」（当前文章未匹配到需重译的段落）"
-                } else if result.mode == .full {
-                    translationNotice = "已保存术语并重译全文"
-                } else {
-                    translationNotice = "已保存术语并重译 \(result.matchedBatches) 处匹配段落"
-                }
-            } catch is CancellationError {
-                return
-            } catch {
-                if translationRequest == request { translationError = AppState.message(for: error) }
-            }
-        }
     }
 
     private func formatBatchFailures(_ failures: [TranslationBatchState.Failure]) -> String {
